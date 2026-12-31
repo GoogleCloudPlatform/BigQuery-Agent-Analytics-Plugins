@@ -315,7 +315,7 @@ COMPLETED_MAX_ROWS = 20_000
 ROW_ID_HEX = 24
 # The content digest of a row is this many hex digits of SHA-256 of its NDJSON line (64 bits).
 ROW_DIGEST_HEX = 16
-# The structural metadata digest of a row (event_type, status, has_error, latency_ms; 32 bits).
+# The structural metadata digest of a row (event_type, status, has_error, latency_ms, model, usage; 32 bits).
 ROW_META_DIGEST_HEX = 8
 # Dot-prefixed claim file used to close cleanup/rewrite races against outbox recovery.
 CLAIM_PREFIX = ".load_claim-"
@@ -375,7 +375,9 @@ _OUTBOX_BATCH_ANCHOR_RE = re.compile(
 # ``spool.quarantine_rows`` and parked ``load-uncertain/`` filenames embed
 # nanosecond timestamps as 20 decimal digits.
 _SPOOL_DL_NS_RE = re.compile(r"^dl-([0-9]{20})-[0-9]+-[0-9a-f]{8}\.json\Z", re.ASCII)
-_PARKED_LU_NS_RE = re.compile(r"^lu-([0-9]{20})-[0-9a-f]{32}\.json\Z", re.ASCII)
+_PARKED_LU_NS_RE = re.compile(
+    r"^lu-([0-9]{20})(?:-p([0-9]{6,}))?-[0-9a-f]{32}\.json\Z", re.ASCII
+)
 _NUMBERED_COPY_BASE_RE = re.compile(
     r"^((?:dl|lu)-[0-9a-f]{32})(?:-[0-9]*[1-9][0-9]*)?\.json\Z", re.ASCII
 )
@@ -556,6 +558,7 @@ class _Aside:
     batch_seq: int = -1  # chronological index in ``self.ended`` (oldest first)
     privacy_known: bool = True  # False for pre-upgrade v2 entries lacking metadata_only_ids
     origin_seq: int = -1  # earliest batch_seq of this row across re-quarantines
+    meta_digests: frozenset[str] | None = None  # structural digests when row_meta_digests exists
 
     def lists(
         self, line: bytes | None, pending_prefix: str | None, *, row: Any = None
@@ -564,7 +567,8 @@ class _Aside:
 
         It is when its content digest matches, or when it comes from the same
         outbox batch across a privacy-mode switch (``metadata_only`` vs non-``metadata_only``)
-        or without an NDJSON digest to compare (``line is None``). Same-privacy
+        or without an NDJSON digest to compare (``line is None``) while sharing a
+        sealed structural digest when ``row_meta_digests`` was recorded. Same-privacy
         distinct-digest siblings from the same outbox batch are NOT matched so
         split or multi-chunk siblings are never dropped when an earlier version
         fails or ends uncertain. An entry without digests knows ids alone for
@@ -578,9 +582,19 @@ class _Aside:
         if line is not None and _row_digest(line) in self.digests:
             return True
         if self.shares_batch(pending_prefix):
-            if line is None or not self.privacy_known:
+            if (
+                line is None
+                or not self.privacy_known
+                or self.metadata_only != (_row_privacy_mode(row) == "metadata_only")
+            ):
+                if (
+                    self.meta_digests is not None
+                    and isinstance(row, Mapping)
+                    and _row_meta_digest(row) not in self.meta_digests
+                ):
+                    return False
                 return True
-            return self.metadata_only != (_row_privacy_mode(row) == "metadata_only")
+            return False
         return False
 
     def has_place_for(
@@ -646,6 +660,8 @@ class _ListedRows:
     loaded_non_meta_struct_digests: dict[str, set[str]] = dataclasses.field(default_factory=dict)
     loaded_non_meta_without_struct: set[str] = dataclasses.field(default_factory=set)
     loaded_metadata_only_from_replay: set[str] = dataclasses.field(default_factory=set)
+    loaded_meta_prefixes: dict[str, set[str]] = dataclasses.field(default_factory=dict)
+    loaded_non_meta_prefixes: dict[str, set[str]] = dataclasses.field(default_factory=dict)
 
 
 def _is_int(value: Any) -> bool:
@@ -887,18 +903,25 @@ def _uncertain_name(entry: Mapping[str, Any], job_id: str) -> str:
     return f"lu-{hashlib.sha256(identity).hexdigest()[:32]}.json"
 
 
-def _parked_uncertain_name(entry: Mapping[str, Any], job_id: str, parked_at: float) -> str:
+def _parked_uncertain_name(
+    entry: Mapping[str, Any], job_id: str, parked_at: float, *, order: int = 0
+) -> str:
     """The file name of an alternate-version copy parked behind an uncertain job.
 
     Embeds ``parked_at`` as 20-digit nanoseconds so a later replay preserves
     when the alternate version was parked even after ``spool.replay_dead_letters``
-    strips ``quarantined_at``. Uses a NUL-separated ``"\\0other"`` identity so
-    it never collides with ``_uncertain_name`` primary copies.
+    strips ``quarantined_at``. When ``order > 0``, also embeds a monotonic
+    per-layer ordinal (``-p<06d>``) that sorts after hex digests and breaks
+    same-tick replay ties in write order. Uses a NUL-separated ``"\\0other"``
+    identity so it never collides with ``_uncertain_name`` primary copies.
     """
     identity = (entry["name"] + "\0other").encode("utf-8", "surrogatepass") + b"\0"
     identity += entry["rows_sha256"].encode("ascii") + b"\0" + job_id.encode("ascii")
     ts_ns = int(round(max(0.0, float(parked_at)) * 1_000_000_000))
-    return f"lu-{ts_ns:020d}-{hashlib.sha256(identity).hexdigest()[:32]}.json"
+    hex32 = hashlib.sha256(identity).hexdigest()[:32]
+    if order > 0:
+        return f"lu-{ts_ns:020d}-p{order:06d}-{hex32}.json"
+    return f"lu-{ts_ns:020d}-{hex32}.json"
 
 
 def _uncertain_envelope(
@@ -1017,19 +1040,107 @@ def _norm_latency_meta(value: Any) -> Any:
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+# Safe numeric token-usage keys preserved verbatim under metadata_only mode.
+_META_USAGE_KEYS: frozenset[str] = frozenset(
+    {
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "thinking_tokens",
+        "thoughts_token_count",
+        "reasoning_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "max_tokens",
+        "prompt_token_count",
+        "uncached_input_token_count",
+        "cached_content_token_count",
+        "total_token_count",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "cache_creation_input_token_count",
+        "candidates_token_count",
+        "token_count",
+        "tokens",
+    }
+)
+
+
+def _norm_usage_map(value: Any) -> dict[str, int | float] | None:
+    """Canonical finite numeric usage counters extracted from a mapping."""
+    if not isinstance(value, Mapping):
+        return None
+    out: dict[str, int | float] = {}
+    for k in sorted(k for k in value if isinstance(k, str) and k in _META_USAGE_KEYS):
+        v = value[k]
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+            out[k] = v
+    return out or None
+
+
+def _norm_attrs_meta(value: Any) -> tuple[str | None, dict[str, int | float] | None]:
+    """Canonical privacy-safe ``(model, usage_counters)`` extracted from ``attributes``."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return None, None
+    if not isinstance(value, Mapping):
+        return None, None
+    raw_model = value.get("model")
+    model = raw_model if isinstance(raw_model, str) and raw_model else None
+    usage = _norm_usage_map(value.get("usage_metadata"))
+    if usage is None:
+        usage = _norm_usage_map(value.get("usage"))
+    top_usage = _norm_usage_map(value)
+    if top_usage is not None:
+        merged = dict(top_usage)
+        if usage is not None:
+            merged.update(usage)
+        usage = merged
+    return model, usage
+
+
+_ROW_META_UNKNOWN = "0" * ROW_META_DIGEST_HEX
+
+
+def _row_attrs_truncated(row: Mapping[str, Any]) -> bool:
+    """Whether ``row['attributes']`` lost structural keys due to byte-cap truncation."""
+    raw_attrs = row.get("attributes")
+    if isinstance(raw_attrs, str):
+        try:
+            parsed = json.loads(raw_attrs)
+        except (ValueError, RecursionError):
+            parsed = None
+    elif isinstance(raw_attrs, Mapping):
+        parsed = raw_attrs
+    else:
+        parsed = None
+    if isinstance(parsed, Mapping) and parsed.get("truncated") is True:
+        return True
+    return row.get("is_truncated") is True and (not isinstance(parsed, Mapping) or not parsed)
+
+
 def _row_meta_digest(row: Any) -> str:
     """Compact privacy-safe structural digest over fields invariant under ``metadata_only``."""
     if not isinstance(row, Mapping):
-        payload: list[Any] = [None, None, False, None]
+        payload: list[Any] = [None, None, False, None, None, None]
     else:
+        if _row_attrs_truncated(row):
+            return _ROW_META_UNKNOWN
         event_type = row.get("event_type")
         status = row.get("status")
         err = row.get("error_message")
+        model, usage = _norm_attrs_meta(row.get("attributes"))
         payload = [
             event_type if isinstance(event_type, str) else None,
             status if isinstance(status, str) else None,
             isinstance(err, str) and bool(err),
             _norm_latency_meta(row.get("latency_ms")),
+            model,
+            usage,
         ]
     try:
         encoded = json.dumps(
@@ -1037,11 +1148,13 @@ def _row_meta_digest(row: Any) -> str:
         ).encode("utf-8", "surrogatepass")
     except (RecursionError, TypeError, ValueError):
         encoded = json.dumps(
-            [payload[0], payload[1], payload[2], None],
+            [payload[0], payload[1], payload[2], None, payload[4], payload[5]],
             ensure_ascii=False,
             separators=(",", ":"),
+            sort_keys=True,
         ).encode("utf-8", "surrogatepass")
-    return hashlib.sha256(encoded).hexdigest()[:ROW_META_DIGEST_HEX]
+    digest = hashlib.sha256(encoded).hexdigest()[:ROW_META_DIGEST_HEX]
+    return "00000001" if digest == _ROW_META_UNKNOWN else digest
 
 
 def _split_meta_digests(joined: str) -> list[str]:
@@ -1102,6 +1215,16 @@ def _asides(
             _split_ids(entry["row_ids"]), _split_digests(entry["row_digests"])
         ):
             digests.setdefault(row_id, set()).add(digest)
+    meta_digests: dict[str, set[str]] = {}
+    meta_unknown: set[str] = set()
+    if "row_meta_digests" in entry:
+        for row_id, meta_digest in zip(
+            _split_ids(entry["row_ids"]), _split_meta_digests(entry["row_meta_digests"])
+        ):
+            if meta_digest == _ROW_META_UNKNOWN:
+                meta_unknown.add(row_id)
+            else:
+                meta_digests.setdefault(row_id, set()).add(meta_digest)
     privacy_known = "metadata_only_ids" in entry
     meta_ids = set(_split_ids(entry["metadata_only_ids"])) if privacy_known else set()
     prefix = _outbox_batch_prefix(entry["name"])
@@ -1120,6 +1243,11 @@ def _asides(
                 origin_seqs.get(row_id, fallback_origin_seq)
                 if origin_seqs is not None
                 else fallback_origin_seq
+            ),
+            meta_digests=(
+                frozenset(meta_digests[row_id])
+                if row_id in meta_digests and row_id not in meta_unknown
+                else None
             ),
         )
         for row_id, count in need.items()
@@ -1434,6 +1562,33 @@ def _envelope_quarantined_at(
             if match is not None:
                 parsed.append(int(match.group(1)) / 1_000_000_000.0)
     return min(parsed) if parsed else None
+
+
+def _envelope_parked_order(
+    envelope: Mapping[str, Any] | None, *, filename: str | None = None
+) -> int:
+    """Return the per-layer parked ordinal for the earliest ``lu-<ts>`` source, else 0."""
+    if envelope is None:
+        return 0
+    sources: list[Any] = list(_envelope_replay_sources(envelope))
+    if isinstance(filename, str) and filename:
+        sources.append(filename)
+    earliest_ts: int | None = None
+    best_order = 0
+    for source in sources:
+        if not isinstance(source, str):
+            continue
+        match = _PARKED_LU_NS_RE.match(source)
+        if match is None:
+            continue
+        ts_ns = int(match.group(1))
+        order = int(match.group(2)) if match.group(2) is not None else 0
+        if earliest_ts is None or ts_ns < earliest_ts:
+            earliest_ts = ts_ns
+            best_order = order
+        elif ts_ns == earliest_ts and order > best_order:
+            best_order = order
+    return best_order
 
 
 def _authorizes_uncertain(
@@ -3554,7 +3709,10 @@ class _Run:
                                             loaded_metadata_only_from_replay.add(row_id)
                                         else:
                                             loaded_metadata_only_from_replay.discard(row_id)
-                                    if entry_meta_digests is not None:
+                                    if (
+                                        entry_meta_digests is not None
+                                        and entry_meta_digests[idx] != _ROW_META_UNKNOWN
+                                    ):
                                         loaded_meta_struct_digests.setdefault(
                                             row_id, set()
                                         ).add(entry_meta_digests[idx])
@@ -3571,7 +3729,10 @@ class _Run:
                                     prev_pos = loaded_non_metadata_only_pos.get(row_id)
                                     if prev_pos is None or pos > prev_pos:
                                         loaded_non_metadata_only_pos[row_id] = pos
-                                    if entry_meta_digests is not None:
+                                    if (
+                                        entry_meta_digests is not None
+                                        and entry_meta_digests[idx] != _ROW_META_UNKNOWN
+                                    ):
                                         loaded_non_meta_struct_digests.setdefault(
                                             row_id, set()
                                         ).add(entry_meta_digests[idx])
@@ -3662,38 +3823,47 @@ class _Run:
                 return found.digests <= loaded_digests.get(row_id, set())
 
             blocked_prefixes: dict[str, set[str]] = {}
+            uncertain_blocked_prefixes: dict[str, set[str]] = {}
             for row_id, founds in aside.items():
                 for found in founds:
                     if found.prefix is None or row_id in loaded_any:
                         continue
+                    is_blocked = False
                     if found.digests is None:
                         file_key = (found.entry["rows_sha256"], found.entry["row_ids"])
                         if found.batch["outcome"] == "uncertain" or (
                             file_key not in loaded_file_hashes
                         ):
-                            blocked_prefixes.setdefault(row_id, set()).add(found.prefix)
+                            is_blocked = True
                     elif not (found.digests <= loaded_digests.get(row_id, set())):
+                        is_blocked = True
+                    if is_blocked:
                         blocked_prefixes.setdefault(row_id, set()).add(found.prefix)
+                        if found.batch["outcome"] == "uncertain":
+                            uncertain_blocked_prefixes.setdefault(row_id, set()).add(found.prefix)
+            all_loaded_meta_prefixes: dict[str, set[str]] = {
+                row_id: set(prefixes)
+                for row_id, prefixes in loaded_meta_prefixes.items()
+                if prefixes
+            }
+            all_loaded_non_meta_prefixes: dict[str, set[str]] = {
+                row_id: set(prefixes)
+                for row_id, prefixes in loaded_non_meta_prefixes.items()
+                if prefixes
+            }
+            loaded_metadata_only_outbox_ids = set(all_loaded_meta_prefixes)
+            loaded_non_metadata_only_outbox_ids = {
+                row_id
+                for row_id, prefixes in all_loaded_non_meta_prefixes.items()
+                if prefixes - uncertain_blocked_prefixes.get(row_id, set())
+            }
             for row_id, blocked in blocked_prefixes.items():
                 prefixes = loaded_prefixes.get(row_id)
                 if prefixes:
                     prefixes.difference_update(blocked)
-                meta_prefixes = loaded_meta_prefixes.get(row_id)
-                if meta_prefixes:
-                    meta_prefixes.difference_update(blocked)
-                non_meta_prefixes = loaded_non_meta_prefixes.get(row_id)
-                if non_meta_prefixes:
-                    non_meta_prefixes.difference_update(blocked)
                 legacy_row_prefixes = loaded_legacy_prefixes.get(row_id)
                 if legacy_row_prefixes:
                     legacy_row_prefixes.difference_update(blocked)
-
-            loaded_metadata_only_outbox_ids = {
-                row_id for row_id, prefixes in loaded_meta_prefixes.items() if prefixes
-            }
-            loaded_non_metadata_only_outbox_ids = {
-                row_id for row_id, prefixes in loaded_non_meta_prefixes.items() if prefixes
-            }
             loaded_metadata_only_at = {
                 row_id: pos[0] for row_id, pos in loaded_metadata_only_pos.items()
             }
@@ -3729,6 +3899,8 @@ class _Run:
                 loaded_non_meta_struct_digests=loaded_non_meta_struct_digests,
                 loaded_non_meta_without_struct=loaded_non_meta_without_struct,
                 loaded_metadata_only_from_replay=loaded_metadata_only_from_replay,
+                loaded_meta_prefixes=all_loaded_meta_prefixes,
+                loaded_non_meta_prefixes=all_loaded_non_meta_prefixes,
             )
         return self.ended_rows
 
@@ -4019,17 +4191,51 @@ class _Run:
             return "loaded"
         if line is not None and _row_digest(line) in listed.loaded_digests.get(row_id, ()):
             return "loaded"
-        if (
-            line is None
-            and pending_prefix is not None
-            and pending_prefix in listed.loaded_prefixes.get(row_id, ())
-        ):
-            return "loaded"
         pm = _row_privacy_mode(row)
         outbox_allowed = (
             pending_prefix is not None
             and pending_prefix not in listed.blocked_prefixes.get(row_id, ())
         )
+        same_prefix_meta = (
+            not on_purpose
+            and pending_prefix is not None
+            and pending_prefix in listed.loaded_meta_prefixes.get(row_id, ())
+        )
+        same_prefix_non_meta = (
+            not on_purpose
+            and pending_prefix is not None
+            and pending_prefix in listed.loaded_non_meta_prefixes.get(row_id, ())
+        )
+        if (
+            line is None
+            and pending_prefix is not None
+            and pending_prefix in listed.loaded_prefixes.get(row_id, ())
+        ):
+            cross_prefix_loaded = (
+                pm != "metadata_only"
+                and pending_prefix in listed.loaded_meta_prefixes.get(row_id, ())
+            ) or (
+                pm == "metadata_only"
+                and pending_prefix in listed.loaded_non_meta_prefixes.get(row_id, ())
+            )
+            if not cross_prefix_loaded:
+                known_same_struct = (
+                    listed.loaded_meta_struct_digests.get(row_id)
+                    if pm == "metadata_only"
+                    else listed.loaded_non_meta_struct_digests.get(row_id)
+                )
+                without_same_struct = (
+                    row_id in listed.loaded_meta_without_struct
+                    if pm == "metadata_only"
+                    else row_id in listed.loaded_non_meta_without_struct
+                )
+                if not (
+                    isinstance(row, Mapping)
+                    and not without_same_struct
+                    and known_same_struct
+                    and _row_meta_digest(row) not in known_same_struct
+                ):
+                    return "loaded"
         if (
             not on_purpose
             and outbox_allowed
@@ -4055,7 +4261,7 @@ class _Run:
             row_id in listed.loaded_metadata_only
             and pm != "metadata_only"
             and meta_at is not None
-            and (latest_is_meta or on_purpose)
+            and (latest_is_meta or on_purpose or same_prefix_meta)
         ):
             exempt, matched_pre_switch_dl = _Run._matches_cross_privacy_aside(
                 row_id,
@@ -4081,12 +4287,15 @@ class _Run:
                 and not post_load_quarantined
                 and (latest_is_meta or quarantined_at is not None or matched_pre_switch_dl)
             )
-            if on_purpose_allowed or (
+            outbox_meta_applies = (
                 not on_purpose
-                and latest_is_meta
-                and outbox_allowed
-                and row_id in listed.loaded_metadata_only_outbox_ids
-            ):
+                and pending_prefix is not None
+                and (
+                    same_prefix_meta
+                    or (latest_is_meta and row_id in listed.loaded_metadata_only_outbox_ids)
+                )
+            )
+            if on_purpose_allowed or outbox_meta_applies:
                 known_meta_struct = listed.loaded_meta_struct_digests.get(row_id)
                 if (
                     isinstance(row, Mapping)
@@ -4095,11 +4304,17 @@ class _Run:
                     and _row_meta_digest(row) not in known_meta_struct
                 ):
                     return "project_metadata_only"
+                if outbox_meta_applies and not outbox_allowed:
+                    if any(
+                        f.batch["outcome"] == "uncertain" and f.shares_batch(pending_prefix)
+                        for f in listed.aside.get(row_id, ())
+                    ):
+                        return "project_metadata_only"
                 return "loaded"
         if (
             pm == "metadata_only"
             and non_meta_at is not None
-            and (latest_is_non_meta or on_purpose)
+            and (latest_is_non_meta or on_purpose or same_prefix_non_meta)
         ):
             known_struct = listed.loaded_non_meta_struct_digests.get(row_id)
             if (
@@ -4132,12 +4347,18 @@ class _Run:
                 and not post_load_quarantined
                 and (latest_is_non_meta or quarantined_at is not None or matched_pre_switch_dl)
             )
-            if on_purpose_allowed or (
+            outbox_non_meta_applies = (
                 not on_purpose
-                and latest_is_non_meta
                 and outbox_allowed
-                and row_id in listed.loaded_non_metadata_only_outbox_ids
-            ):
+                and (
+                    same_prefix_non_meta
+                    or (
+                        latest_is_non_meta
+                        and row_id in listed.loaded_non_metadata_only_outbox_ids
+                    )
+                )
+            )
+            if on_purpose_allowed or outbox_non_meta_applies:
                 return "loaded"
         return "keep"
 
@@ -4369,11 +4590,18 @@ class _Run:
         the event, and later it is a new row as well.
 
         ``sealing``: the file is read for a batch. When one load job carries
-        the rows that are left (see ``_loadable``), a row whose id an earlier
-        row of the file has is taken out too: one job must not load an event
-        twice, and the file on disk must hold what the batch is sealed from.
-        A file that insertAll takes keeps such a row: there a row that is
-        refused must not have taken the place of a good one.
+        the rows that are left (see ``_loadable``), duplicate same-id rows with
+        identical content digests are dropped, while distinct-digest versions of
+        the same ``event_id`` overflow into a deterministic sibling pending file
+        (see ``_write_split_pending``) so one job never loads an event twice and
+        later batches still carry each version in order. A file that insertAll
+        takes keeps such a row: there a row that is refused must not have taken
+        the place of a good one. When a non-``metadata_only`` structural
+        correction arrives for an event already loaded in ``metadata_only``
+        mode, it is projected to privacy-safe ``metadata_only`` form before
+        loading, parking, or deferring (rewriting the pending file on disk even
+        when deferred or batch-full so withheld payload text is never left
+        behind).
 
         Raises ``OSError`` when the file cannot be read again, written or
         removed, or a copy or the record cannot be read or written: the call
@@ -4804,13 +5032,15 @@ class _Run:
         )
         if is_replay:
             candidates = []
-            replay_base: str | None = None
+            replay_bases: list[str] = []
             raw_stem = path.name[:-5] if path.name.endswith(".json") else path.name
             if _REPLAY_COMPACT_SPLIT_RE.match(raw_stem) is None:
+                if base.startswith(_REPLAY_PREFIX):
+                    replay_bases.append(base)
                 clipped = base.encode("utf-8", "surrogatepass")[:160].decode("utf-8", "ignore")
-                if clipped.startswith(_REPLAY_PREFIX):
-                    replay_base = clipped
-            if replay_base is not None:
+                if clipped.startswith(_REPLAY_PREFIX) and clipped not in replay_bases:
+                    replay_bases.append(clipped)
+            for replay_base in replay_bases:
                 for cand in (
                     f"{replay_base}.s-{seq_tag}-{digest[:16]}.json",
                     f"{replay_base}.s-{seq_tag}-{digest[:8]}.json",
@@ -4857,13 +5087,24 @@ class _Run:
                 )
             )
         else:
-            candidates = [
-                f"{base_stem}.s-{seq_tag}-{digest[:16]}.json",
-                f"{base_stem}.s-{seq_tag}-{digest[:8]}.json",
-                f"{base_stem}.s-{seq_tag}-{digest[:4]}.json",
-                f"s-{digest[:8]}.json",
-                f"s-{digest[:4]}.json",
-            ]
+            non_outbox_bases = [base] if base else []
+            if base_stem not in non_outbox_bases:
+                non_outbox_bases.append(base_stem)
+            candidates = []
+            for stem_cand in non_outbox_bases:
+                candidates.extend(
+                    (
+                        f"{stem_cand}.s-{seq_tag}-{digest[:16]}.json",
+                        f"{stem_cand}.s-{seq_tag}-{digest[:8]}.json",
+                        f"{stem_cand}.s-{seq_tag}-{digest[:4]}.json",
+                    )
+                )
+            candidates.extend(
+                (
+                    f"s-{digest[:8]}.json",
+                    f"s-{digest[:4]}.json",
+                )
+            )
         for name in candidates:
             target = self.dest / name
             if os.path.lexists(target):
@@ -4890,7 +5131,7 @@ class _Run:
         for _ in range(8):
             if is_replay:
                 rand_list: list[str] = []
-                if replay_base is not None:
+                for replay_base in replay_bases:
                     cand = f"{replay_base}.s-{seq_tag}-{secrets.token_hex(4)}.json"
                     if _outbox_batch_prefix(cand) is None:
                         rand_list.append(cand)
@@ -4917,11 +5158,17 @@ class _Run:
                 )
                 random_names = tuple(rand_list)
             else:
-                random_names = (
-                    f"{base_stem}.s-{seq_tag}-{secrets.token_hex(4)}.json",
-                    f"s-{secrets.token_hex(4)}.json",
-                    f"s-{secrets.token_hex(2)}.json",
+                rand_list = [
+                    f"{stem_cand}.s-{seq_tag}-{secrets.token_hex(4)}.json"
+                    for stem_cand in non_outbox_bases
+                ]
+                rand_list.extend(
+                    (
+                        f"s-{secrets.token_hex(4)}.json",
+                        f"s-{secrets.token_hex(2)}.json",
+                    )
                 )
+                random_names = tuple(rand_list)
             for name in random_names:
                 target = self.dest / name
                 if os.path.lexists(target):
@@ -5088,14 +5335,30 @@ class _Run:
         )
         folder = uncertain_dir(self.dest)
         _spool.ensure_secure_dir(folder, root_boundary=self.dest)
-        for layer in layers:
+        ts_ns = int(round(max(0.0, float(parked_at)) * 1_000_000_000))
+        ts_prefix = f"lu-{ts_ns:020d}-"
+        next_order = 0
+        try:
+            for existing_name in os.listdir(folder):
+                if not existing_name.startswith(ts_prefix):
+                    continue
+                match = _PARKED_LU_NS_RE.match(existing_name)
+                if match is not None:
+                    existing_order = int(match.group(2)) if match.group(2) is not None else 0
+                    if existing_order >= next_order:
+                        next_order = existing_order + 1
+        except OSError:
+            pass
+        for layer_idx, layer in enumerate(layers):
             part = {
                 "name": entry["name"],
                 "rows_sha256": hashlib.sha256(b"".join(text for _, text, _ in layer)).hexdigest(),
             }
             _write_uncertain(
                 folder,
-                _parked_uncertain_name(part, m["job_id"], parked_at),
+                _parked_uncertain_name(
+                    part, m["job_id"], parked_at, order=next_order + layer_idx
+                ),
                 _uncertain_envelope(
                     envelope,
                     [row for _, _, row in layer],
@@ -5589,7 +5852,7 @@ class _Run:
         (every newer co-pending ``metadata_only`` replay precedes any older
         non-``metadata_only`` replay for the same row that is not a primary
         copy of an active unresolved non-``metadata_only`` ``uncertain`` batch),
-        using a min-heap keyed by ``(origin_at, origin_seq, slot_idx)`` for
+        using a min-heap keyed by ``(origin_at, origin_seq, parked_order, slot_idx)`` for
         ready nodes so multi-step cross-row downgrade chains never upload stale
         pre-downgrade payloads ahead of their blocking ``metadata_only`` rows.
         """
@@ -5601,6 +5864,7 @@ class _Run:
                 int,
                 Path,
                 float | None,
+                int,
                 int,
                 list[tuple[tuple[str, str, str], str, bool, bool]],
                 set[tuple[tuple[str, str, str], str]],
@@ -5648,6 +5912,7 @@ class _Run:
             lines = _lines(rows)
             ids = _row_ids(destination, rows, lines)
             origin_at, origin_seq = self._envelope_origin(envelope, filename=path.name)
+            parked_order = _envelope_parked_order(envelope, filename=path.name)
             sources = _envelope_replay_sources(envelope, filename=path.name)
             env_has_q = "quarantined_at" in envelope
             env_job_id = envelope.get("job_id") if env_has_q else None
@@ -5689,27 +5954,43 @@ class _Run:
                             authorizes_active_uncertain = True
                             break
                 row_infos.append((dest_table, row_id, is_meta, authorizes_active_uncertain))
-            entries.append((slot_idx, path, origin_at, origin_seq, row_infos, seen_meta_rows))
+            entries.append(
+                (slot_idx, path, origin_at, origin_seq, parked_order, row_infos, seen_meta_rows)
+            )
         n = len(entries)
         if n < 2:
             return todo
 
-        def _priority(idx: int) -> tuple[int, float, int, int]:
-            slot_idx, _path, origin_at, origin_seq, _row_infos, _own_meta = entries[idx]
+        def _priority(idx: int) -> tuple[int, float, int, int, int]:
+            (
+                slot_idx,
+                _path,
+                origin_at,
+                origin_seq,
+                parked_order,
+                _row_infos,
+                _own_meta,
+            ) = entries[idx]
             if downgrade_only:
-                return (0, 0.0, 0, slot_idx)
+                return (0, 0.0, 0, 0, slot_idx)
             if origin_at is None:
-                return (1, 0.0, -1, slot_idx)
-            return (0, origin_at, origin_seq, slot_idx)
+                return (1, 0.0, -1, 0, slot_idx)
+            return (0, origin_at, origin_seq, parked_order, slot_idx)
 
         # Group non-meta consumers by (dest_table, row_id) so we only allocate
         # suffix-chain virtual nodes for rows with at least one downgrade edge.
         consumers_by_row: dict[
             tuple[tuple[str, str, str], str], list[tuple[tuple[float, int, int], int]]
         ] = {}
-        for idx, (_slot, _path, origin_at, origin_seq, row_infos, own_meta_rows) in enumerate(
-            entries
-        ):
+        for idx, (
+            _slot,
+            _path,
+            origin_at,
+            origin_seq,
+            _parked_order,
+            row_infos,
+            own_meta_rows,
+        ) in enumerate(entries):
             own_key = (
                 (origin_at, 0, origin_seq) if origin_at is not None else (-math.inf, 0, -1)
             )
@@ -5764,7 +6045,7 @@ class _Run:
             return todo
 
         priorities = [_priority(idx) for idx in range(n)]
-        heap: list[tuple[tuple[int, float, int, int], int]] = [
+        heap: list[tuple[tuple[int, float, int, int, int], int]] = [
             (priorities[idx], idx) for idx in range(n) if in_deg[idx] == 0
         ]
         heapq.heapify(heap)

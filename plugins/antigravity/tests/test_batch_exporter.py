@@ -16468,7 +16468,10 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertEqual(res.delegate, ())
             self.assertEqual(res.rows_already_loaded, 1)
             self.assertEqual(self._pending_names(), [])
-            self.assertEqual([copy["rows"] for copy in self._uncertain()], [[full_v2]])
+            expected_proj = batch_exporter._project_metadata_only_row(full_v2)
+            parked = [copy["rows"] for copy in self._uncertain()]
+            self.assertEqual(parked, [[expected_proj]])
+            self.assertNotIn("full-v2", json.dumps(parked))
 
         # Non-outbox CLI metadata_only backfill followed by fresh full outbox must NOT drop.
         for enabled in (False, True):
@@ -16969,7 +16972,14 @@ class ChangedContentTest(_ExporterTestBase):
             self._envelope(f"20261231T032100Z-bid1-b000-{'1' * 16}.json", [full_v1])
             self.assertEqual(self._run(force=True), _DONE)
             self.assertEqual(len(self._uploads()), 2)
-            self._envelope(f"20261231T032100Z-bid2-b000-{'2' * 16}.json", [meta_v2])
+            meta_same_struct = _row(
+                "ev-osc",
+                content=None,
+                attributes=json.dumps(
+                    {"model": "test-model", "privacy_mode": "metadata_only", "tag": "stale"}
+                ),
+            )
+            self._envelope(f"20261231T032100Z-bid2-b000-{'2' * 16}.json", [meta_same_struct])
             res = self._run(force=True)
             self.assertEqual(res, _DONE)
             self.assertEqual(res.rows_already_loaded, 1)
@@ -17006,7 +17016,9 @@ class ChangedContentTest(_ExporterTestBase):
         meta_stale = _row(
             "ev-osc-dl",
             content=None,
-            attributes=json.dumps({"model": "stale-model", "privacy_mode": "metadata_only"}),
+            attributes=json.dumps(
+                {"model": "test-model", "privacy_mode": "metadata_only", "tag": "stale"}
+            ),
         )
         meta_live = _row(
             "ev-osc-dl",
@@ -17718,7 +17730,9 @@ class ChangedContentTest(_ExporterTestBase):
             meta_v2 = _row(
                 "ev-prov",
                 content=None,
-                attributes=json.dumps({"model": "v2-model", "privacy_mode": "metadata_only"}),
+                attributes=json.dumps(
+                    {"model": "test-model", "privacy_mode": "metadata_only", "tag": "v2"}
+                ),
             )
             # Remove primary copy so meta_v2 loads cleanly, leaving meta_v2 loaded while
             # restoring primary copy to simulate active unresolved uncertain metadata_only batch.
@@ -18106,7 +18120,7 @@ class ChangedContentTest(_ExporterTestBase):
                     tampered.append(True)
                     env = json.loads(p_meta.read_bytes())
                     env["rows"][0]["attributes"] = json.dumps(
-                        {"model": "mutated-model", "privacy_mode": "metadata_only"}
+                        {"model": "test-model", "privacy_mode": "metadata_only", "tampered": True}
                     )
                     p_meta.write_bytes(json.dumps(env).encode("utf-8"))
                 return sealed
@@ -18264,7 +18278,11 @@ class ChangedContentTest(_ExporterTestBase):
                         tampered.append(True)
                         env = json.loads(p_meta.read_bytes())
                         env["rows"][0]["attributes"] = json.dumps(
-                            {"model": "mutated-during-create", "privacy_mode": "metadata_only"}
+                            {
+                                "model": "test-model",
+                                "privacy_mode": "metadata_only",
+                                "tampered": "during-create",
+                            }
                         )
                         p_meta.write_bytes(json.dumps(env).encode("utf-8"))
                     return out
@@ -21128,7 +21146,8 @@ class ChangedContentTest(_ExporterTestBase):
                 n for n in self._pending_names() if n not in (cjk_name, "99_innocent.json")
             ]
             self.assertEqual(len(split_names), 1, self._pending_names())
-            self.assertTrue(split_names[0].startswith(("\u4e2d" * 53) + ".s-"), split_names)
+            self.assertTrue(split_names[0].startswith(("\u4e2d" * 70) + ".s-"), split_names)
+            self.assertLess(cjk_name, split_names[0])
             self.server.running_gets = 0
             self.server.reply_done = True
             res = self._until_quiet(force=True)
@@ -23359,13 +23378,11 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertEqual(
                 json.loads(projected["attributes"]), {"privacy_mode": "metadata_only"}
             )
-            self.assertEqual(projected["status"], "ERROR")
+            self.assertEqual(projected["event_type"], full_err["event_type"])
+            self.assertEqual(projected["status"], full_err["status"])
+            self.assertEqual(projected["latency_ms"], full_err["latency_ms"])
             self.assertTrue(
                 batch_exporter._FILTERED_ERROR_RE.fullmatch(projected["error_message"] or "")
-            )
-            self.assertEqual(
-                batch_exporter._row_meta_digest(projected),
-                batch_exporter._row_meta_digest(full_err),
             )
             for s in secrets_list:
                 self.assertNotIn(s, json.dumps(projected))
@@ -24025,6 +24042,859 @@ class ChangedContentTest(_ExporterTestBase):
             self._until_quiet(force=True)
             with self.server.lock:
                 self.assertIn("ev-nonload-healthy", [r["event_id"] for r in self.server.table])
+
+    def test_split_dead_letter_preserves_metadata_only_privacy_and_blocked_prefix_projection(
+        self,
+    ) -> None:
+        """Blocked split/sibling prefixes never bypass metadata_only projection or drop updates."""
+        with self.subTest(case="split_dead_letter_preserves_loaded_metadata_only_outbox_ids"):
+            self._fresh()
+            bid1 = "20261231T140000Z-splitdl1"
+            bid2 = "20261231T140100Z-splitdl2"
+            meta_ok = _row(
+                "ev-split-dl-priv",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+            )
+            meta_err = _row(
+                "ev-split-dl-priv",
+                content=None,
+                status="ERROR",
+                error_message="[REDACTED: 12 bytes]",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+            )
+            full_ok = _row(
+                "ev-split-dl-priv",
+                content=json.dumps({"text": "SECRET_SPLIT_DL_UNCHANGED"}),
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            full_new_lat = _row(
+                "ev-split-dl-priv",
+                content=json.dumps({"text": "SECRET_SPLIT_DL_LAT"}),
+                status="OK",
+                latency_ms=json.dumps({"total_ms": 333}),
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            self._envelope(f"{bid1}-b000-{'0' * 16}.json", [meta_ok, meta_err])
+            fatal = ("status", 400, _error(400, "Invalid schema", "invalid"))
+            self.server.reply_done = True
+            self.server.faults["upload"].extend([None, fatal])
+            self._run(force=True)
+            self.server.faults.clear()
+            self.assertEqual(
+                [b["outcome"] for b in self._record()["batches"]], ["loaded", "dead_letter"]
+            )
+
+            self._envelope(f"{bid2}-b000-{'1' * 16}.json", [full_ok])
+            res_dup = self._run(force=True)
+            self.assertEqual(res_dup.rows_already_loaded, 1)
+            self.assertEqual(self._pending_names(), [])
+            with self.server.lock:
+                self.assertEqual(len(self.server.table), 1)
+                self.assertNotIn("SECRET_SPLIT_DL_UNCHANGED", json.dumps(self.server.table))
+
+            self._envelope(f"{bid2}-b001-{'2' * 16}.json", [full_new_lat])
+            res_lat = self._run(force=True)
+            self.assertEqual(res_lat.rows_already_loaded, 0)
+            with self.server.lock:
+                self.assertEqual(len(self.server.table), 2)
+                self.assertNotIn("SECRET_SPLIT_DL_LAT", json.dumps(self.server.table))
+                self.assertEqual(self.server.table[1]["latency_ms"], {"total_ms": 333})
+
+        with self.subTest(case="split_dead_letter_preserves_non_meta_outbox_dedup"):
+            self._fresh()
+            bid1 = "20261231T140200Z-splitnm1"
+            bid2 = "20261231T140300Z-splitnm2"
+            full_v1 = _row(
+                "ev-split-dl-nm",
+                content=json.dumps({"text": "full-v1"}),
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            full_v2 = _row(
+                "ev-split-dl-nm",
+                content=json.dumps({"text": "full-v2"}),
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            meta_ok = _row(
+                "ev-split-dl-nm",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+            )
+            self._envelope(f"{bid1}-b000-{'0' * 16}.json", [full_v1, full_v2])
+            fatal = ("status", 400, _error(400, "Invalid schema", "invalid"))
+            self.server.reply_done = True
+            self.server.faults["upload"].extend([None, fatal])
+            self._run(force=True)
+            self.server.faults.clear()
+            self.assertEqual(
+                [b["outcome"] for b in self._record()["batches"]], ["loaded", "dead_letter"]
+            )
+            self._envelope(f"{bid2}-b000-{'1' * 16}.json", [meta_ok])
+            res = self._run(force=True)
+            self.assertEqual(res.rows_already_loaded, 1)
+            with self.server.lock:
+                self.assertEqual(len(self.server.table), 1)
+
+        with self.subTest(
+            case="blocked_dead_letter_prefix_projects_structural_correction_and_skips_unchanged"
+        ):
+            self._fresh()
+            bid1 = "20261231T140400Z-blkdl1"
+            bid2 = "20261231T140500Z-blkdl2"
+            full_ok = _row(
+                "ev-blk-dl",
+                content=json.dumps({"text": "SECRET_BLK_OK"}),
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            meta_ok = _row(
+                "ev-blk-dl",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+            )
+            full_err = _row(
+                "ev-blk-dl",
+                content=json.dumps({"text": "SECRET_BLK_ERR_BODY"}),
+                status="ERROR",
+                error_message="SECRET_BLK_RAW_ERR",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            self._envelope(f"{bid1}-b000-{'0' * 16}.json", [full_ok])
+            self.server.reply_done = True
+            self.server.faults["upload"].append(("status", 400, _error(400, "Invalid", "invalid")))
+            self._run(force=True)
+            self.server.faults.clear()
+            self.clock.advance(5)
+            self._envelope(f"{bid2}-b000-{'1' * 16}.json", [meta_ok])
+            self._run(force=True)
+            self.clock.advance(5)
+            self._envelope(f"{bid1}-b001-{'2' * 16}.json", [full_err])
+            self._run(force=True)
+            with self.server.lock:
+                self.assertEqual(len(self.server.table), 2)
+                self.assertEqual([r["status"] for r in self.server.table], ["OK", "ERROR"])
+                serialized = json.dumps(self.server.table)
+                self.assertNotIn("SECRET_BLK_ERR_BODY", serialized)
+                self.assertNotIn("SECRET_BLK_RAW_ERR", serialized)
+                self.assertEqual(
+                    self.server.table[1]["attributes"]["privacy_mode"], "metadata_only"
+                )
+            # Same-prefix unchanged full row must be skipped without leaking.
+            self._envelope(f"{bid1}-b002-{'3' * 16}.json", [full_ok])
+            res_same = self._run(force=True)
+            self.assertEqual(res_same.rows_already_loaded, 1)
+            with self.server.lock:
+                self.assertEqual(len(self.server.table), 2)
+                self.assertNotIn("SECRET_BLK_OK", json.dumps(self.server.table))
+
+        with self.subTest(
+            case="blocked_uncertain_prefix_parks_projected_row_and_replay_stays_metadata_only"
+        ):
+            self._fresh()
+            bid0 = "20261231T140600Z-blku0"
+            bid1 = "20261231T140700Z-blku1"
+            meta_ok = _row(
+                "ev-blk-unc",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+            )
+            full_err = _row(
+                "ev-blk-unc",
+                content=json.dumps({"text": "SECRET_UNC_BODY"}),
+                status="ERROR",
+                error_message="SECRET_UNC_RAW_ERR",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            self.server.reply_done = True
+            self._envelope(f"{bid0}-b000-{'0' * 16}.json", [meta_ok])
+            self._run(force=True)
+            self.clock.advance(5)
+            ob1_name = f"{bid1}-b000-{'1' * 16}.json"
+            self._envelope(ob1_name, [full_err])
+            denied = ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+            self.server.faults["upload"].append(_UNAVAILABLE)
+            self.server.faults["job"].extend([denied] * 40)
+            self._run(max_retry_age_s=1500, force=True)
+            os.unlink(self.dest / ob1_name)
+            for _ in range(4):
+                self.clock.advance(700)
+                self._run(max_retry_age_s=1500, force=True)
+            self.server.faults.clear()
+            self.assertEqual(
+                [b["outcome"] for b in self._record()["batches"]], ["loaded", "uncertain"]
+            )
+            self.assertEqual(self._record()["batches"][1]["files"][0].get("copied"), "")
+
+            self._envelope(ob1_name, [full_err])
+            self._run(enabled=False)
+            parked_rows = [r for copy in self._uncertain() for r in copy["rows"]]
+            self.assertEqual(len(parked_rows), 1)
+            self.assertEqual(parked_rows[0]["status"], "ERROR")
+            self.assertEqual(
+                json.loads(parked_rows[0]["attributes"])["privacy_mode"], "metadata_only"
+            )
+            self.assertNotIn("SECRET_UNC_BODY", json.dumps(parked_rows))
+            self.assertNotIn("SECRET_UNC_RAW_ERR", json.dumps(parked_rows))
+
+            udir = batch_exporter.uncertain_dir(self.dest)
+            dldir = spool.dead_letter_dir(self.dest)
+            dldir.mkdir(parents=True, exist_ok=True)
+            for f in sorted(udir.iterdir()):
+                f.rename(dldir / f.name)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            self.clock.advance(5)
+            self._run(force=True)
+            with self.server.lock:
+                self.assertEqual([r["status"] for r in self.server.table], ["OK", "ERROR"])
+                serialized = json.dumps(self.server.table)
+                self.assertNotIn("SECRET_UNC_BODY", serialized)
+                self.assertNotIn("SECRET_UNC_RAW_ERR", serialized)
+
+        with self.subTest(
+            case="blocked_uncertain_prefix_same_struct_projects_instead_of_dropping"
+        ):
+            self._fresh()
+            bid0 = "20261231T140720Z-blkus0"
+            bid1 = "20261231T140730Z-blkus1"
+            meta_ok = _row(
+                "ev-blk-unc-same",
+                user_id="user-v1",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+            )
+            full_err = _row(
+                "ev-blk-unc-same",
+                user_id="user-v1",
+                content=json.dumps({"text": "SECRET_UNC_ERR_PRE"}),
+                status="ERROR",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            full_ok_v2 = _row(
+                "ev-blk-unc-same",
+                user_id="user-v2",
+                content=json.dumps({"text": "SECRET_UNC_SAME_STRUCT_V2"}),
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            self.server.reply_done = True
+            self._envelope(f"{bid0}-b000-{'0' * 16}.json", [meta_ok])
+            self._run(force=True)
+            self.clock.advance(5)
+            ob1_name = f"{bid1}-b000-{'1' * 16}.json"
+            self._envelope(ob1_name, [full_err])
+            denied = ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+            self.server.faults["upload"].append(_UNAVAILABLE)
+            self.server.faults["job"].extend([denied] * 40)
+            self._run(max_retry_age_s=1500, force=True)
+            for _ in range(4):
+                self.clock.advance(700)
+                self._run(max_retry_age_s=1500, force=True)
+            self.server.faults.clear()
+            self.clock.advance(5)
+            self._envelope(f"{bid1}-b001-{'2' * 16}.json", [full_ok_v2])
+            self._run(enabled=False)
+            parked_rows = [r for copy in self._uncertain() for r in copy["rows"]]
+            self.assertEqual(len(parked_rows), 2)
+            self.assertNotIn("SECRET_UNC_ERR_PRE", json.dumps(parked_rows))
+            self.assertNotIn("SECRET_UNC_SAME_STRUCT_V2", json.dumps(parked_rows))
+            self.assertEqual(
+                sorted(r["user_id"] for r in parked_rows),
+                ["user-v1", "user-v2"],
+            )
+            self.assertTrue(
+                all(
+                    json.loads(r["attributes"]).get("privacy_mode") == "metadata_only"
+                    and "text" not in json.loads(r["content"] or "{}")
+                    for r in parked_rows
+                ),
+                parked_rows,
+            )
+
+        with self.subTest(
+            case="blocked_uncertain_prefix_preserves_distinct_projected_sibling_chunk"
+        ):
+            self._fresh()
+            bid0 = "20261231T140800Z-sib0"
+            bid1 = "20261231T140900Z-sib1"
+            meta_ok = _row(
+                "ev-unc-sib",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+            )
+            full_err_1 = _row(
+                "ev-unc-sib",
+                content=json.dumps({"text": "SECRET_SIB_1"}),
+                status="ERROR",
+                latency_ms=json.dumps({"total_ms": 100}),
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            full_err_2 = _row(
+                "ev-unc-sib",
+                content=json.dumps({"text": "SECRET_SIB_2"}),
+                status="ERROR",
+                latency_ms=json.dumps({"total_ms": 400}),
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            self.server.reply_done = True
+            self._envelope(f"{bid0}-b000-{'0' * 16}.json", [meta_ok])
+            self._run(force=True)
+            self.clock.advance(5)
+            self._envelope(f"{bid1}-b000-{'1' * 16}.json", [full_err_1])
+            denied = ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+            self.server.faults["upload"].append(_UNAVAILABLE)
+            self.server.faults["job"].extend([denied] * 40)
+            self._run(max_retry_age_s=1500, force=True)
+            for _ in range(4):
+                self.clock.advance(700)
+                self._run(max_retry_age_s=1500, force=True)
+            self.server.faults.clear()
+            self._envelope(f"{bid1}-b001-{'2' * 16}.json", [full_err_2])
+            self._run(enabled=False)
+            parked_rows = [r for copy in self._uncertain() for r in copy["rows"]]
+            self.assertEqual(len(parked_rows), 2)
+            latencies = sorted(json.loads(r["latency_ms"])["total_ms"] for r in parked_rows)
+            self.assertEqual(latencies, [100, 400])
+            self.assertNotIn("SECRET_SIB_1", json.dumps(parked_rows))
+            self.assertNotIn("SECRET_SIB_2", json.dumps(parked_rows))
+
+    def test_same_prefix_non_loadable_structural_correction_and_long_stem_split_order(
+        self,
+    ) -> None:
+        """Same-prefix non-loadable corrections survive and long split stems keep parent order."""
+        with self.subTest(case="same_prefix_content_parts_structural_correction_projects_and_loads"):
+            self._fresh()
+            bid = "20261231T141000Z-nlcorr"
+            meta_ok = _row(
+                "ev-nl-corr",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+            )
+            full_err_parts = _row(
+                "ev-nl-corr",
+                content=json.dumps({"text": "SECRET_NL_CORR"}),
+                content_parts=[{"text": "SECRET_NL_PART"}],
+                status="ERROR",
+                error_message="SECRET_NL_ERR",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            full_ok_parts = _row(
+                "ev-nl-corr",
+                content=json.dumps({"text": "SECRET_NL_DUP"}),
+                content_parts=[{"text": "SECRET_NL_DUP_PART"}],
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            self.server.reply_done = True
+            self._envelope(f"{bid}-b000-{'0' * 16}.json", [meta_ok])
+            self._run(force=True)
+            self.clock.advance(5)
+            # Unchanged same-prefix content_parts duplicate is still skipped.
+            self._envelope(f"{bid}-b001-{'1' * 16}.json", [full_ok_parts])
+            res_dup = self._run(force=True)
+            self.assertEqual(res_dup.rows_already_loaded, 1)
+            self.assertEqual(res_dup.delegate, ())
+            # Structural correction with content_parts projects to loadable metadata_only.
+            self._envelope(f"{bid}-b002-{'2' * 16}.json", [full_err_parts])
+            res_err = self._run(force=True)
+            self.assertEqual(res_err.rows_already_loaded, 0)
+            self.assertEqual(res_err.delegate, ())
+            with self.server.lock:
+                self.assertEqual([r["status"] for r in self.server.table], ["OK", "ERROR"])
+                self.assertEqual(self.server.table[1]["content_parts"], [])
+                serialized = json.dumps(self.server.table)
+                self.assertNotIn("SECRET_NL_CORR", serialized)
+                self.assertNotIn("SECRET_NL_PART", serialized)
+                self.assertNotIn("SECRET_NL_ERR", serialized)
+
+        with self.subTest(
+            case="same_prefix_non_loadable_latency_structural_correction_delegates_projected"
+        ):
+            self._fresh()
+            bid = "20261231T141100Z-nllat"
+            meta_ok = _row(
+                "ev-nl-lat",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+            )
+            full_err_lat = _row(
+                "ev-nl-lat",
+                content=json.dumps({"text": "SECRET_NL_LAT"}),
+                status="ERROR",
+                latency_ms=120,
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            self.server.reply_done = True
+            self._envelope(f"{bid}-b000-{'0' * 16}.json", [meta_ok])
+            self._run(force=True)
+            p_lat = self._envelope(f"{bid}-b001-{'1' * 16}.json", [full_err_lat])
+            res = self._run(force=True)
+            self.assertEqual(res.delegate, (p_lat,))
+            self.assertEqual(res.rows_already_loaded, 0)
+            disk_text = p_lat.read_text(encoding="utf-8")
+            self.assertNotIn("SECRET_NL_LAT", disk_text)
+            disk_row = json.loads(disk_text)["rows"][0]
+            self.assertEqual(
+                json.loads(disk_row["attributes"])["privacy_mode"], "metadata_only"
+            )
+            self.assertEqual(disk_row["latency_ms"], 120)
+
+        with self.subTest(case="same_prefix_same_mode_non_loadable_structural_correction_kept"):
+            self._fresh()
+            bid = "20261231T141200Z-nlsame"
+            full_ok = _row(
+                "ev-nl-same",
+                content=json.dumps({"text": "ok"}),
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            full_err_parts = _row(
+                "ev-nl-same",
+                content=json.dumps({"text": "err"}),
+                content_parts=[{"text": "part"}],
+                status="ERROR",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            self.server.reply_done = True
+            self._envelope(f"{bid}-b000-{'0' * 16}.json", [full_ok])
+            self._run(force=True)
+            p_err = self._envelope(f"{bid}-b001-{'1' * 16}.json", [full_err_parts])
+            res = self._run(force=True)
+            self.assertEqual(res.delegate, (p_err,))
+            self.assertEqual(res.rows_already_loaded, 0)
+
+        for label, stem in (
+            ("non_outbox_170", "a" * 160 + "z" * 10),
+            ("replay_170", "replay-" + "a" * 153 + "z" * 10),
+        ):
+            with self.subTest(case=f"long_stem_preserves_parent_before_split_{label}"):
+                self._fresh()
+                fname = f"{stem}.json"
+                v1, v2 = self._version("v1"), self._version("v2")
+                self._envelope(fname, [v1, v2])
+                self.server.faults["upload"].append(_UNAVAILABLE)
+                self._run(force=True)
+                names = sorted(self._pending_names())
+                self.assertEqual(len(names), 2, names)
+                self.assertEqual(names[0], fname)
+                self.assertTrue(names[1].startswith(f"{stem}.s-"), names)
+                self.assertLess(names[0], names[1])
+                self.server.faults.clear()
+                self.server.reply_done = True
+                self._until_quiet(force=True)
+                with self.server.lock:
+                    self.assertEqual([self._text(r) for r in self.server.table], ["v1", "v2"])
+
+        with self.subTest(case="overlong_cjk_74_chars_falls_back_to_utf8_160_clip"):
+            self._fresh()
+            # 74 CJK chars = 222 UTF-8 bytes: input file temp name fits NAME_MAX (255),
+            # while even the shortest unclipped split temp filename (. + 222 + .s-0001-xxxx.json
+            # + .pid.hex.tmp >= 258 bytes) exceeds 255 bytes and falls back to 53 CJK chars.
+            cjk74 = ("\u4e2d" * 74) + ".json"
+            v1, v2 = self._version("v1"), self._version("v2")
+            self._envelope(cjk74, [v1, v2])
+            self.server.faults["upload"].append(_UNAVAILABLE)
+            self._run(force=True)
+            split_names = [n for n in self._pending_names() if n != cjk74]
+            self.assertEqual(len(split_names), 1, self._pending_names())
+            self.assertTrue(split_names[0].startswith(("\u4e2d" * 53) + ".s-"), split_names)
+
+        with self.subTest(case="enametoolong_falls_back_from_unclipped_to_160_clip"):
+            for label, stem in (
+                ("non_outbox", "a" * 160 + "z" * 10),
+                ("replay", "replay-" + "a" * 153 + "z" * 10),
+            ):
+                self._fresh()
+                fname = f"{stem}.json"
+                v1, v2 = self._version("v1"), self._version("v2")
+                self._envelope(fname, [v1, v2])
+                real_write = spool._write_bytes_atomic
+
+                def capped_write(dest: Path, name: str, data: bytes) -> Path:
+                    # 170-char unclipped candidates are 187..199 bytes (> 185);
+                    # 160-char clipped candidates shrink to 181 bytes (<= 185).
+                    if len(name.encode("utf-8")) > 185:
+                        raise OSError(errno.ENAMETOOLONG, "File name too long", name)
+                    return real_write(dest, name, data)
+
+                self.server.faults["upload"].append(_UNAVAILABLE)
+                with mock.patch.object(spool, "_write_bytes_atomic", side_effect=capped_write):
+                    self._run(force=True)
+                split_names = [n for n in self._pending_names() if n != fname]
+                self.assertEqual(len(split_names), 1, (label, self._pending_names()))
+                self.assertTrue(split_names[0].startswith(stem[:160] + ".s-"), split_names)
+
+    def test_sealing_multi_file_projected_row_rewrites_on_defer_and_batch_full(self) -> None:
+        """Projected rows in a deferred or batch-full second file rewrite on disk without secrets."""
+        bid_meta = "20261231T142000Z-projdf0"
+        bid_1 = "20261231T142100Z-projdf1"
+        bid_2 = "20261231T142200Z-projdf2"
+        meta_ok = _row(
+            "ev-proj-defer",
+            content=None,
+            status="OK",
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+        meta_v2 = _row(
+            "ev-proj-defer",
+            content=None,
+            status="OK",
+            latency_ms=json.dumps({"total_ms": 50}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+        full_err = _row(
+            "ev-proj-defer",
+            content=json.dumps({"text": "SECRET_DEFER_REWRITE"}),
+            status="ERROR",
+            error_message="SECRET_DEFER_ERR",
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+
+        with self.subTest(case="projected_second_file_rewritten_when_deferred_by_taken"):
+            self._fresh()
+            self.server.reply_done = True
+            self._envelope(f"{bid_meta}-b000-{'0' * 16}.json", [meta_ok])
+            self._run(force=True)
+            self._envelope(f"{bid_1}-b000-{'1' * 16}.json", [meta_v2])
+            p2 = self._envelope(f"{bid_2}-b000-{'2' * 16}.json", [full_err])
+            self.server.reply_done = False
+            self.server.running_gets = 100
+            self._run(force=True, deadline_in=40)
+            # Batch 1 took bid_1; bid_2 was deferred by taken, yet MUST already be projected on disk.
+            self.assertTrue(p2.exists())
+            disk_text = p2.read_text(encoding="utf-8")
+            self.assertNotIn("SECRET_DEFER_REWRITE", disk_text)
+            self.assertNotIn("SECRET_DEFER_ERR", disk_text)
+            self.assertEqual(
+                json.loads(json.loads(disk_text)["rows"][0]["attributes"])["privacy_mode"],
+                "metadata_only",
+            )
+            self.server.running_gets = 0
+            self.server.reply_done = True
+            self._until_quiet(force=True)
+            with self.server.lock:
+                self.assertEqual([r["status"] for r in self.server.table], ["OK", "OK", "ERROR"])
+                self.assertNotIn("SECRET_DEFER_REWRITE", json.dumps(self.server.table))
+
+        with self.subTest(case="projected_second_file_rewritten_when_batch_full"):
+            self._fresh()
+            self.server.reply_done = True
+            self._envelope(f"{bid_meta}-b000-{'0' * 16}.json", [meta_ok])
+            self._run(force=True)
+            big_other = _row("ev-proj-filler", content=json.dumps({"text": "x" * 65_000}))
+            self._envelope("00_filler.json", [big_other])
+            p2 = self._envelope(f"{bid_2}-b000-{'2' * 16}.json", [full_err])
+            self.server.reply_done = False
+            self.server.running_gets = 100
+            prev_max = self.cfg.load_job_max_bytes
+            try:
+                # Batch byte limit fits 00_filler.json (~65.3KB) but not p2 as well -> _BATCH_FULL.
+                self.cfg.load_job_max_bytes = batch_exporter.MIN_MAX_BYTES
+                self._run(force=True, deadline_in=40)
+                self.assertEqual(
+                    [f["name"] for f in self._manifest()["files"]], ["00_filler.json"]
+                )
+                self.assertTrue(p2.exists())
+                disk_text = p2.read_text(encoding="utf-8")
+                self.assertNotIn("SECRET_DEFER_REWRITE", disk_text)
+                self.assertNotIn("SECRET_DEFER_ERR", disk_text)
+                self.assertEqual(
+                    json.loads(json.loads(disk_text)["rows"][0]["attributes"])["privacy_mode"],
+                    "metadata_only",
+                )
+                self.server.running_gets = 0
+                self.server.reply_done = True
+                self._until_quiet(force=True)
+            finally:
+                self.cfg.load_job_max_bytes = prev_max
+            with self.server.lock:
+                self.assertIn("ERROR", [r["status"] for r in self.server.table])
+                self.assertNotIn("SECRET_DEFER_REWRITE", json.dumps(self.server.table))
+
+    def test_retried_outbox_prefix_after_unrelated_import_and_usage_model_and_parked_order(
+        self,
+    ) -> None:
+        """Same-prefix retries stay guarded after unrelated imports; usage/model and park order work."""
+        with self.subTest(
+            case="meta_outbox_then_full_import_then_same_outbox_retry_blocks_withheld_text"
+        ):
+            self._fresh()
+            bid1 = "20261231T143000Z-retryb1"
+            meta_b1 = _row(
+                "ev-retry-b1",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+            )
+            full_import = _row(
+                "ev-retry-b1",
+                content=json.dumps({"text": "IMPORT_SNAPSHOT_OK"}),
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            full_b1 = _row(
+                "ev-retry-b1",
+                content=json.dumps({"text": "WITHHELD_B1_PRIVATE"}),
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            full_b1_err = _row(
+                "ev-retry-b1",
+                content=json.dumps({"text": "WITHHELD_B1_ERR_PRIVATE"}),
+                status="ERROR",
+                error_message="WITHHELD_B1_RAW_ERR",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            self.server.reply_done = True
+            self._envelope(f"{bid1}-b000-{'0' * 16}.json", [meta_b1])
+            self._run(force=True)
+            self.clock.advance(5)
+            self._envelope("import-snapshot-0001.json", [full_import])
+            self._run(force=True)
+            self.clock.advance(5)
+            self._envelope(f"{bid1}-b000-{'1' * 16}.json", [full_b1])
+            res_dup = self._run(force=True)
+            self.assertEqual(res_dup.rows_already_loaded, 1)
+            with self.server.lock:
+                self.assertEqual(len(self.server.table), 2)
+                self.assertNotIn("WITHHELD_B1_PRIVATE", json.dumps(self.server.table))
+            # Structural correction under same B1 prefix still lands in metadata_only form.
+            self._envelope(f"{bid1}-b001-{'2' * 16}.json", [full_b1_err])
+            res_err = self._run(force=True)
+            self.assertEqual(res_err.rows_already_loaded, 0)
+            with self.server.lock:
+                self.assertEqual(len(self.server.table), 3)
+                self.assertEqual(self.server.table[2]["status"], "ERROR")
+                self.assertEqual(
+                    self.server.table[2]["attributes"]["privacy_mode"], "metadata_only"
+                )
+                serialized = json.dumps(self.server.table)
+                self.assertNotIn("WITHHELD_B1_ERR_PRIVATE", serialized)
+                self.assertNotIn("WITHHELD_B1_RAW_ERR", serialized)
+
+        with self.subTest(
+            case="full_outbox_then_meta_import_then_same_outbox_meta_retry_suppressed"
+        ):
+            self._fresh()
+            bid1 = "20261231T143100Z-retryrev1"
+            full_b1 = _row(
+                "ev-retry-rev",
+                content=json.dumps({"text": "FULL_B1"}),
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            meta_import = _row(
+                "ev-retry-rev",
+                content=None,
+                status="OK",
+                attributes=json.dumps(
+                    {"model": "test-model", "privacy_mode": "metadata_only", "tag": "imp"}
+                ),
+            )
+            meta_b1 = _row(
+                "ev-retry-rev",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+            )
+            meta_b1_err = _row(
+                "ev-retry-rev",
+                content=None,
+                status="ERROR",
+                error_message="[REDACTED: 8 bytes]",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+            )
+            self.server.reply_done = True
+            self._envelope(f"{bid1}-b000-{'0' * 16}.json", [full_b1])
+            self._run(force=True)
+            self.clock.advance(5)
+            self._envelope("import-meta-0001.json", [meta_import])
+            self._run(force=True)
+            self.clock.advance(5)
+            self._envelope(f"{bid1}-b000-{'1' * 16}.json", [meta_b1])
+            res_dup = self._run(force=True)
+            self.assertEqual(res_dup.rows_already_loaded, 1)
+            with self.server.lock:
+                self.assertEqual(len(self.server.table), 2)
+            # Structural correction under same B1 prefix still lands.
+            self._envelope(f"{bid1}-b001-{'2' * 16}.json", [meta_b1_err])
+            res_err = self._run(force=True)
+            self.assertEqual(res_err.rows_already_loaded, 0)
+            with self.server.lock:
+                self.assertEqual(len(self.server.table), 3)
+                self.assertEqual(self.server.table[2]["status"], "ERROR")
+
+        with self.subTest(case="usage_and_model_only_corrections_survive_across_privacy_switch"):
+            self._fresh()
+            bid1 = "20261231T143200Z-usage1"
+            bid2 = "20261231T143300Z-usage2"
+            bid3 = "20261231T143400Z-usage3"
+            meta_base = _row(
+                "ev-usage-model",
+                content=None,
+                status="OK",
+                attributes=json.dumps(
+                    {
+                        "model": "model-a",
+                        "privacy_mode": "metadata_only",
+                        "usage_metadata": {
+                            "prompt_token_count": 100,
+                            "candidates_token_count": 20,
+                            "total_token_count": 120,
+                        },
+                    }
+                ),
+            )
+            full_same = _row(
+                "ev-usage-model",
+                content=json.dumps({"text": "SECRET_SAME_USAGE"}),
+                status="OK",
+                attributes=json.dumps(
+                    {
+                        "model": "model-a",
+                        "privacy_mode": "full",
+                        "usage_metadata": {
+                            "prompt_token_count": 100,
+                            "candidates_token_count": 20,
+                            "total_token_count": 120,
+                        },
+                    }
+                ),
+            )
+            self.assertEqual(
+                batch_exporter._row_meta_digest(full_same),
+                batch_exporter._row_meta_digest(
+                    batch_exporter._project_metadata_only_row(full_same)
+                ),
+            )
+            self.assertEqual(
+                batch_exporter._row_meta_digest(full_same),
+                batch_exporter._row_meta_digest(meta_base),
+            )
+            full_usage_update = _row(
+                "ev-usage-model",
+                content=json.dumps({"text": "SECRET_USAGE_UPDATE"}),
+                status="OK",
+                attributes=json.dumps(
+                    {
+                        "model": "model-a",
+                        "privacy_mode": "full",
+                        "usage_metadata": {
+                            "prompt_token_count": 100,
+                            "candidates_token_count": 55,
+                            "total_token_count": 155,
+                        },
+                    }
+                ),
+            )
+            full_model_update = _row(
+                "ev-usage-model",
+                content=json.dumps({"text": "SECRET_MODEL_UPDATE"}),
+                status="OK",
+                attributes=json.dumps(
+                    {
+                        "model": "model-b",
+                        "privacy_mode": "full",
+                        "usage_metadata": {
+                            "prompt_token_count": 100,
+                            "candidates_token_count": 55,
+                            "total_token_count": 155,
+                        },
+                    }
+                ),
+            )
+            self.server.reply_done = True
+            self._envelope(f"{bid1}-b000-{'0' * 16}.json", [meta_base])
+            self._run(force=True)
+            self._envelope(f"{bid1}-b001-{'1' * 16}.json", [full_same])
+            self.assertEqual(self._run(force=True).rows_already_loaded, 1)
+            self._envelope(f"{bid2}-b000-{'2' * 16}.json", [full_usage_update])
+            self.assertEqual(self._run(force=True).rows_already_loaded, 0)
+            self._envelope(f"{bid3}-b000-{'3' * 16}.json", [full_model_update])
+            self.assertEqual(self._run(force=True).rows_already_loaded, 0)
+            with self.server.lock:
+                self.assertEqual(len(self.server.table), 3)
+                self.assertEqual(
+                    self.server.table[1]["attributes"]["usage_metadata"]["total_token_count"],
+                    155,
+                )
+                self.assertEqual(self.server.table[2]["attributes"]["model"], "model-b")
+                serialized = json.dumps(self.server.table)
+                self.assertNotIn("SECRET_SAME_USAGE", serialized)
+                self.assertNotIn("SECRET_USAGE_UPDATE", serialized)
+                self.assertNotIn("SECRET_MODEL_UPDATE", serialized)
+
+        with self.subTest(
+            case="co_parked_uncertain_versions_replay_in_write_order_despite_inverted_hashes"
+        ):
+            self._fresh()
+            base_row = self._version("base")
+            self._end_uncertain(self._envelope("u_base.json", [base_row]))
+            # Choose 5 co-parked versions at the exact same clock tick so at least one adjacent
+            # pair has inverted replay-*.json hash names, proving ordinal tie-breaking works.
+            versions = [self._version(f"ver-{i:02d}") for i in range(5)]
+            self._envelope("co_parked.json", versions)
+            self._run(enabled=False)
+            udir = batch_exporter.uncertain_dir(self.dest)
+            parked_files = sorted(
+                p for p in udir.iterdir() if batch_exporter._PARKED_LU_NS_RE.match(p.name)
+            )
+            self.assertEqual(len(parked_files), 5, [p.name for p in parked_files])
+            # Verify raw directory sort order already matches write order (0, p000001..p000004).
+            self.assertEqual(
+                [json.loads(p.read_bytes())["rows"][0]["content"] for p in parked_files],
+                [v["content"] for v in versions],
+            )
+            dldir = spool.dead_letter_dir(self.dest)
+            dldir.mkdir(parents=True, exist_ok=True)
+            for p in parked_files:
+                p.rename(dldir / p.name)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 5)
+            # Deterministically invert replay-*.json filenames relative to write order so
+            # raw filename order is [ver-04, ..., ver-00]; _order_replays must use the
+            # parked ordinal to restore [ver-00, ..., ver-04].
+            pending_replays = sorted(self.dest.glob("replay-*.json"))
+            self.assertEqual(len(pending_replays), 5)
+            by_ver = {}
+            for p in pending_replays:
+                env = json.loads(p.read_bytes())
+                ver = json.loads(env["rows"][0]["content"])["text"]
+                by_ver[ver] = p
+            for idx in range(5):
+                src = by_ver[f"ver-{idx:02d}"]
+                dst = self.dest / f"replay-00000000000000000000-{4 - idx:04d}.json"
+                src.rename(dst)
+                self._age(dst, 400.0)
+            self.assertEqual(
+                [
+                    json.loads(json.loads(p.read_bytes())["rows"][0]["content"])["text"]
+                    for p in sorted(self.dest.glob("replay-*.json"))
+                ],
+                [f"ver-{i:02d}" for i in range(4, -1, -1)],
+            )
+            # Run load jobs to completion and verify upload order matches exact write order!
+            self.server.reply_done = True
+            self._until_quiet(force=True)
+            with self.server.lock:
+                self.assertEqual(
+                    [self._text(r) for r in self.server.table],
+                    [f"ver-{i:02d}" for i in range(5)],
+                )
+            # Legacy lu-<20ns>-<32hex>.json without -p<order> parses as ordinal 0.
+            legacy_name = f"lu-{int(self.clock.wall * 1_000_000_000):020d}-{'a' * 32}.json"
+            self.assertEqual(
+                batch_exporter._envelope_parked_order({"replayed_from": legacy_name}), 0
+            )
 
 
 if __name__ == "__main__":
