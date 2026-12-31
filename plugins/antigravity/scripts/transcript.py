@@ -515,6 +515,21 @@ def step_is_tool_step(step: Mapping[str, Any]) -> bool:
   )
 
 
+def unhooked_tool_matches_hook(unhooked_tool: str, hook_tool: str) -> bool:
+  """Returns True when an emitted unhooked transcript tool matches a late hook."""
+  u = unhooked_tool.strip().lower()
+  h = hook_tool.strip().lower()
+  if not u or u == "unknown" or not h or h == "unknown":
+    return True
+  if u == h or u in ("generic", "tool"):
+    return True
+  if u == "run_command" and h in _COMMAND_TOOL_NAMES:
+    return True
+  if u in ("view_file", "read_file") and h in ("view_file", "read_file"):
+    return True
+  return False
+
+
 def _step_tool_identity(step: Mapping[str, Any]) -> tuple[str, str]:
   """Returns `(explicit_tool_name, explicit_tool_call_id)` from `step`."""
   explicit_name = ""
@@ -983,6 +998,7 @@ def steps_to_rows(
     planner_tool_calls: dict[str, list[dict[str, str]]] | None = None,
     emitted_tool_steps: set[int] | None = None,
     emitted_tool_spans: list[str] | None = None,
+    unhooked_tool_steps: dict[str, str] | None = None,
     planner_call_indices: list[int | None] | None = None,
     planner_call_inferred: list[bool] | None = None,
     emitted_planner_meta: list[dict[str, int | None]] | None = None,
@@ -1080,30 +1096,57 @@ def steps_to_rows(
         and span_val not in emitted_tool_spans
     ):
       emitted_tool_spans.append(span_val)
-      if len(emitted_tool_spans) > 256:
-        del emitted_tool_spans[:-256]
+      if len(emitted_tool_spans) > 4096:
+        del emitted_tool_spans[:-4096]
+
+  def _record_unhooked_tool_step(step_i: int, t_name: str) -> None:
+    if unhooked_tool_steps is None:
+      return
+    s_key = str(step_i)
+    unhooked_tool_steps.pop(s_key, None)
+    unhooked_tool_steps[s_key] = t_name[:128] or "unknown"
+    while len(unhooked_tool_steps) > 256:
+      oldest_k = next(iter(unhooked_tool_steps))
+      unhooked_tool_steps.pop(oldest_k, None)
+
+  def _clear_unhooked_tool_step(step_i: int) -> None:
+    if unhooked_tool_steps is not None:
+      unhooked_tool_steps.pop(str(step_i), None)
+
+  cleared_planner_max = -1
 
   def _prune_planner_tracking_from(idx: int) -> None:
-    reused_epoch = idx in eff_emitted_tools
+    nonlocal cleared_planner_max
+    reused_epoch = idx in eff_emitted_tools or (
+        cleared_planner_max >= 0 and idx <= cleared_planner_max
+    )
     for rk in list(eff_planner_calls):
       if isinstance(rk, str) and rk.isascii() and rk.isdigit() and int(rk) >= idx:
         eff_planner_calls.pop(rk, None)
         reused_epoch = True
     if reused_epoch:
+      cleared_planner_max = -1
       for k in [ek for ek in eff_emitted_tools if ek >= idx]:
         eff_emitted_tools.discard(k)
 
   def _reset_planner_on_user_input(idx: int | None) -> None:
+    nonlocal cleared_planner_max
     eff_planner_calls.clear()
+    cleared_planner_max = -1
     if idx is not None and idx >= 0:
       for k in [ek for ek in eff_emitted_tools if ek >= idx]:
         eff_emitted_tools.discard(k)
 
   def _record_planner_slots(idx: int, slots: list[dict[str, str]]) -> None:
+    nonlocal cleared_planner_max
     _prune_planner_tracking_from(idx)
     if not slots:
       eff_planner_calls.clear()
+      cleared_planner_max = max(cleared_planner_max, idx)
+      for k in [ek for ek in eff_emitted_tools if ek <= idx]:
+        eff_emitted_tools.discard(k)
       return
+    cleared_planner_max = -1
     eff_planner_calls[str(idx)] = slots
     if len(eff_planner_calls) > _MAX_PLANNER_CALL_HISTORY:
       keep_keys = {
@@ -1207,6 +1250,8 @@ def steps_to_rows(
       )
       if has_int_idx and emitted_steps is not None:
         _do(emitted_steps.add, step_idx)
+      if has_int_idx and step_idx >= 0:
+        _do(_clear_unhooked_tool_step, step_idx)
       return row
 
     if stype == "PLANNER_RESPONSE":
@@ -1341,6 +1386,8 @@ def steps_to_rows(
         relabeled[step_idx] = row["event_id"]
       if has_int_idx and emitted_steps is not None:
         _do(emitted_steps.add, step_idx)
+      if has_int_idx and step_idx >= 0:
+        _do(_clear_unhooked_tool_step, step_idx)
       if has_int_idx and emitted_planner_steps is not None:
         _do(emitted_planner_steps.add, step_idx)
       if emitted_planner_meta is not None:
@@ -1415,6 +1462,8 @@ def steps_to_rows(
       )
       if has_int_idx and emitted_steps is not None:
         _do(emitted_steps.add, step_idx)
+      if has_int_idx and step_idx >= 0:
+        _do(_clear_unhooked_tool_step, step_idx)
       if denied and has_int_idx and step_idx >= 0:
         _do(eff_emitted_tools.add, step_idx)
       if not denied:
@@ -1644,6 +1693,10 @@ def steps_to_rows(
         _do(emitted_steps.add, step_idx)
       if has_int_idx and step_idx >= 0:
         _do(eff_emitted_tools.add, step_idx)
+        if meta is None:
+          _do(_record_unhooked_tool_step, step_idx, tool_name)
+        else:
+          _do(_clear_unhooked_tool_step, step_idx)
       return row
 
     return None

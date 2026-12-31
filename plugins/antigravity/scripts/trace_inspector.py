@@ -1475,6 +1475,34 @@ class _StepMaxFenwick:
         return best
 
 
+_TURN_START_SKEW_SEC = 3
+
+
+def _hook_pair_matches(
+    cur: _HookCall,
+    *,
+    inv: str,
+    span_id: str,
+    tool_name: str,
+    tool_call_id: str,
+    allow_partial_id: bool,
+) -> bool:
+    if inv and cur.inv and inv != cur.inv:
+        return False
+    if tool_call_id and cur.tool_call_id and tool_call_id != cur.tool_call_id:
+        return False
+    if tool_call_id and cur.tool_call_id and tool_call_id == cur.tool_call_id:
+        return True
+    if span_id and cur.span_id:
+        return span_id == cur.span_id and _tools_compatible(tool_name, cur.tool_name)
+    id_ok = (
+        (not tool_call_id or not cur.tool_call_id)
+        if allow_partial_id
+        else (not tool_call_id and not cur.tool_call_id)
+    )
+    return id_ok and _tools_compatible(tool_name, cur.tool_name)
+
+
 def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[str, Any]]:
     """Rows in the order they happened, without the provisional rows that were replaced.
 
@@ -1565,15 +1593,13 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 cur is not None
                 and not cur.started
                 and cur.end_key is not None
-                and (
-                    (bool(span_id) and span_id == cur.span_id)
-                    or (bool(tool_call_id) and tool_call_id == cur.tool_call_id)
-                    or (
-                        not tool_call_id
-                        and not cur.tool_call_id
-                        and (not inv or not cur.inv or inv == cur.inv)
-                        and _tools_compatible(tool_name, cur.tool_name)
-                    )
+                and _hook_pair_matches(
+                    cur,
+                    inv=inv,
+                    span_id=span_id,
+                    tool_name=tool_name,
+                    tool_call_id=tool_call_id,
+                    allow_partial_id=False,
                 )
             )
             if can_attach and cur is not None:
@@ -1618,14 +1644,13 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 cur is not None
                 and cur.started
                 and cur.end_key is None
-                and (
-                    (bool(span_id) and span_id == cur.span_id)
-                    or (bool(tool_call_id) and bool(cur.tool_call_id) and tool_call_id == cur.tool_call_id)
-                    or (
-                        (not tool_call_id or not cur.tool_call_id)
-                        and (not inv or not cur.inv or inv == cur.inv)
-                        and _tools_compatible(tool_name, cur.tool_name)
-                    )
+                and _hook_pair_matches(
+                    cur,
+                    inv=inv,
+                    span_id=span_id,
+                    tool_name=tool_name,
+                    tool_call_id=tool_call_id,
+                    allow_partial_id=True,
                 )
             )
             if can_attach and cur is not None:
@@ -1799,7 +1824,15 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         if b_entry is not None:
             start_key, first_step, prev_turn_at = b_entry
             start_sec = math.floor(float(start_key[0]))
-            if raw_sec >= start_sec and (step >= first_step or prev_turn_at > 0.0):
+            step_at = float(key[0])
+            anchored = (
+                raw_sec >= start_sec and (step >= first_step or prev_turn_at > 0.0)
+            ) or (
+                step >= first_step
+                and raw_sec + _TURN_START_SKEW_SEC >= start_sec
+                and (prev_turn_at <= 0.0 or step_at > prev_turn_at)
+            )
+            if anchored:
                 floor = start_key
                 in_live_turn = bool(inv)
             else:

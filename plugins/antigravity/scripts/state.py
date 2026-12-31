@@ -50,7 +50,7 @@ _MAX_PLANNER_STEPS = 64
 _MAX_STEP_TOOL_META = 256
 _MAX_PLANNER_TOOL_NAMES = 64
 _MAX_PLANNER_TOOL_CALLS = 64
-_MAX_EMITTED_TOOL_STEPS = 256
+_MAX_EMITTED_TOOL_STEPS = _MAX_EMITTED_STEPS
 _MAX_RECENT_FALLBACKS = 16
 _MAX_COMPLETED_EXEC_CALLS = 32
 _MAX_STOP_RETRY_REPLIES = 8
@@ -1964,6 +1964,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "emitted_steps": [],
       "emitted_tool_steps": [],
       "emitted_tool_spans": [],
+      "unhooked_tool_steps": {},
       "emitted_planner_steps": [],
       "awaiting_emitted_steps": [],
       "pending_hook_user_hashes": [],
@@ -2794,6 +2795,24 @@ def _sanitize_emitted_tool_spans(raw: Any) -> list[str]:
   return out
 
 
+def _sanitize_unhooked_tool_steps(raw: Any) -> dict[str, str]:
+  if not isinstance(raw, Mapping):
+    return {}
+  parsed_items: dict[int, str] = {}
+  for k, v in raw.items():
+    if not (isinstance(k, str) and k.isascii() and k.isdigit()):
+      continue
+    step_i = int(k)
+    if not (0 <= step_i <= _MAX_INT64):
+      continue
+    if isinstance(v, str) and 0 < len(v) <= 128:
+      parsed_items[step_i] = v
+  return {
+      str(step_i): parsed_items[step_i]
+      for step_i in sorted(parsed_items)[-_MAX_STEP_TOOL_META:]
+  }
+
+
 def _sanitize_pending_hook_turns(raw: Any) -> list[dict[str, Any]]:
   if not isinstance(raw, list):
     return []
@@ -3604,6 +3623,9 @@ def _read_replay_file(
   merged["emitted_tool_spans"] = _sanitize_emitted_tool_spans(
       parsed.get("emitted_tool_spans")
   )
+  merged["unhooked_tool_steps"] = _sanitize_unhooked_tool_steps(
+      parsed.get("unhooked_tool_steps")
+  )
   return merged
 
 
@@ -3737,6 +3759,9 @@ def _read_state_file(
   )
   merged["emitted_tool_spans"] = _sanitize_emitted_tool_spans(
       merged.get("emitted_tool_spans")
+  )
+  merged["unhooked_tool_steps"] = _sanitize_unhooked_tool_steps(
+      merged.get("unhooked_tool_steps")
   )
   raw_p_steps = merged.get("emitted_planner_steps")
   merged["emitted_planner_steps"] = (
@@ -4316,6 +4341,10 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   if "emitted_tool_spans" in state:
     state["emitted_tool_spans"] = _sanitize_emitted_tool_spans(
         state.get("emitted_tool_spans")
+    )
+  if "unhooked_tool_steps" in state:
+    state["unhooked_tool_steps"] = _sanitize_unhooked_tool_steps(
+        state.get("unhooked_tool_steps")
     )
 
   planner_tools = state.get("pending_planner_tool_names")
@@ -8178,6 +8207,9 @@ def _build_replay_checkpoint(
   emitted_tool_spans = _sanitize_emitted_tool_spans(
       raw_state.get("emitted_tool_spans")
   )
+  unhooked_tool_steps = _sanitize_unhooked_tool_steps(
+      raw_state.get("unhooked_tool_steps")
+  )
   turn_had_post_inv = bool(raw_state.get("turn_had_post_inv") is True)
   turn_had_tx_planner = bool(raw_state.get("turn_had_tx_planner") is True)
   raw_turn_emitted_tx = raw_state.get("turn_emitted_tx_count")
@@ -8286,6 +8318,7 @@ def _build_replay_checkpoint(
       and not planner_tool_calls
       and not emitted_tool_steps
       and not emitted_tool_spans
+      and not unhooked_tool_steps
       and not child_roots
       and not held_steps
       and not held_keys
@@ -8355,6 +8388,8 @@ def _build_replay_checkpoint(
     ckpt["emitted_tool_steps"] = emitted_tool_steps
   if emitted_tool_spans:
     ckpt["emitted_tool_spans"] = emitted_tool_spans
+  if unhooked_tool_steps:
+    ckpt["unhooked_tool_steps"] = unhooked_tool_steps
   if replay_reply_text:
     ckpt["last_assistant_text"] = replay_reply_text
   ckpt_pm = (

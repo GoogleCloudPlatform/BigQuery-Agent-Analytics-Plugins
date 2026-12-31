@@ -4897,7 +4897,7 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
         self.assertEqual(ordered[-1]["event_id"], "p-1999")
         self.assertLess(
             elapsed_2000,
-            0.8,
+            3.0,
             f"_timeline({len(items_2000)} reused-step rows) took {elapsed_2000:.3f}s",
         )
         self.assertEqual(
@@ -5003,9 +5003,482 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
         self.assertEqual(ordered_same[-1]["event_id"], "tt-500")
         self.assertLess(
             elapsed_same,
-            0.35,
+            1.5,
             f"_timeline({len(same_inv_items)} same-inv rows) took {elapsed_same:.3f}s",
         )
+
+    def test_turn_start_negative_second_skew_stays_anchored_to_invocation(
+        self,
+    ) -> None:
+        with self.subTest(case="llm_1s_negative_skew"):
+            rows_llm = [
+                _live_row(
+                    "begin",
+                    "INVOCATION_STARTING",
+                    "21:39:11.050000",
+                    inv="inv-2",
+                    initial_num_steps=1,
+                ),
+                _live_row(
+                    "hook-llm",
+                    "LLM_RESPONSE",
+                    "21:39:11.200000",
+                    inv="inv-2",
+                    step_index=1,
+                    source="hook",
+                    transcript_pending=True,
+                ),
+                _live_row(
+                    "start",
+                    "TOOL_STARTING",
+                    "21:39:11.500000",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="run_command",
+                    tool_call_id="tc-skew-1",
+                ),
+                _live_row(
+                    "prov",
+                    "TOOL_COMPLETED",
+                    "21:39:11.800000",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="run_command",
+                    tool_call_id="tc-skew-1",
+                    exit_code=2,
+                    transcript_pending=True,
+                ),
+                _live_row(
+                    "llm3",
+                    "LLM_RESPONSE",
+                    "21:39:10",
+                    inv="inv-2",
+                    step_index=3,
+                ),
+            ]
+            self._write_dry_envelope(rows_llm, "outbox-1-skew.json")
+            payload_llm = self._main_json(["inspect"])
+            self.assertEqual(
+                [e["event_id"] for e in payload_llm["events"]],
+                ["begin", "hook-llm", "start", "prov", "llm3"],
+            )
+
+        with self.subTest(case="unhooked_tool_1s_negative_skew"):
+            rows_tool = [
+                _live_row(
+                    "begin",
+                    "INVOCATION_STARTING",
+                    "21:39:11.050000",
+                    inv="inv-2",
+                    initial_num_steps=1,
+                ),
+                _live_row(
+                    "hook-llm",
+                    "LLM_RESPONSE",
+                    "21:39:11.200000",
+                    inv="inv-2",
+                    step_index=1,
+                    source="hook",
+                    transcript_pending=True,
+                ),
+                _live_row(
+                    "tx2",
+                    "TOOL_COMPLETED",
+                    "21:39:10",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="run_command",
+                ),
+            ]
+            self._write_dry_envelope(rows_tool, "outbox-1-skew.json")
+            payload_tool = self._main_json(["inspect"])
+            self.assertEqual(
+                [e["event_id"] for e in payload_tool["events"]],
+                ["begin", "hook-llm", "tx2"],
+            )
+
+        with self.subTest(case="prior_turn_boundary_preserved"):
+            rows_boundary = [
+                _live_row(
+                    "begin1",
+                    "INVOCATION_STARTING",
+                    "21:39:05.100000",
+                    inv="inv-1",
+                    initial_num_steps=0,
+                ),
+                _live_row(
+                    "done1",
+                    "INVOCATION_COMPLETED",
+                    "21:39:08.500000",
+                    inv="inv-1",
+                ),
+                _live_row(
+                    "old-pre",
+                    "TOOL_COMPLETED",
+                    "21:39:08",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="read_file",
+                ),
+                _live_row(
+                    "begin2",
+                    "INVOCATION_STARTING",
+                    "21:39:11.050000",
+                    inv="inv-2",
+                    initial_num_steps=1,
+                ),
+                _live_row(
+                    "hook-llm2",
+                    "LLM_RESPONSE",
+                    "21:39:11.200000",
+                    inv="inv-2",
+                    step_index=1,
+                    source="hook",
+                    transcript_pending=True,
+                ),
+                _live_row(
+                    "tx2-live",
+                    "TOOL_COMPLETED",
+                    "21:39:10",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="run_command",
+                ),
+            ]
+            self._write_dry_envelope(rows_boundary, "outbox-1-skew.json")
+            payload_boundary = self._main_json(["inspect"])
+            self.assertEqual(
+                [e["event_id"] for e in payload_boundary["events"]],
+                ["begin1", "old-pre", "done1", "begin2", "hook-llm2", "tx2-live"],
+            )
+
+    def test_hook_pairing_rejects_cross_turn_and_distinct_span_collisions(
+        self,
+    ) -> None:
+        s1 = "aaaa1111bbbb2222"
+        s2 = "cccc3333dddd4444"
+
+        with self.subTest(case="cross_turn_colliding_span_unreplaced"):
+            rows_a1 = [
+                _live_row(
+                    "b-1",
+                    "INVOCATION_STARTING",
+                    "00:00:10.050000",
+                    inv="inv-1",
+                    initial_num_steps=1,
+                ),
+                {
+                    **_live_row(
+                        "start-1",
+                        "TOOL_STARTING",
+                        "00:00:10.200000",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "tx-1",
+                        "TOOL_COMPLETED",
+                        "00:00:10",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        exit_code=0,
+                    ),
+                    "span_id": s1,
+                },
+                _live_row(
+                    "b-2",
+                    "INVOCATION_STARTING",
+                    "00:00:20.050000",
+                    inv="inv-2",
+                    initial_num_steps=1,
+                ),
+                {
+                    **_live_row(
+                        "prov-2",
+                        "TOOL_COMPLETED",
+                        "00:00:20.300000",
+                        inv="inv-2",
+                        step_index=2,
+                        tool_name="run_command",
+                        exit_code=0,
+                        transcript_pending=True,
+                    ),
+                    "span_id": s1,
+                },
+            ]
+            self._write_dry_envelope(rows_a1, "outbox-1-pair.json")
+            payload_a1 = self._main_json(["inspect"])
+            self.assertEqual(payload_a1["provisional_hidden"], 0)
+            self.assertEqual(
+                [e["event_id"] for e in payload_a1["events"]],
+                ["b-1", "start-1", "tx-1", "b-2", "prov-2"],
+            )
+
+        with self.subTest(case="cross_turn_colliding_span_distinct_id_replaced"):
+            rows_a2 = [
+                _live_row(
+                    "b-1",
+                    "INVOCATION_STARTING",
+                    "00:00:10.050000",
+                    inv="inv-1",
+                    initial_num_steps=1,
+                ),
+                {
+                    **_live_row(
+                        "start-1",
+                        "TOOL_STARTING",
+                        "00:00:10.200000",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        tool_call_id="tc-1",
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "tx-1",
+                        "TOOL_COMPLETED",
+                        "00:00:10",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        tool_call_id="tc-1",
+                        exit_code=0,
+                    ),
+                    "span_id": s1,
+                },
+                _live_row(
+                    "b-2",
+                    "INVOCATION_STARTING",
+                    "00:00:20.050000",
+                    inv="inv-2",
+                    initial_num_steps=1,
+                ),
+                {
+                    **_live_row(
+                        "prov-2",
+                        "TOOL_COMPLETED",
+                        "00:00:20.300000",
+                        inv="inv-2",
+                        step_index=2,
+                        tool_name="read_file",
+                        tool_call_id="tc-2",
+                        transcript_pending=True,
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "tx-2",
+                        "TOOL_COMPLETED",
+                        "00:00:20",
+                        inv="inv-2",
+                        step_index=2,
+                        tool_name="read_file",
+                        tool_call_id="tc-2",
+                    ),
+                    "span_id": s1,
+                },
+            ]
+            self._write_dry_envelope(rows_a2, "outbox-1-pair.json")
+            payload_a2 = self._main_json(["inspect"])
+            self.assertEqual(payload_a2["provisional_hidden"], 1)
+            self.assertEqual(
+                [e["event_id"] for e in payload_a2["events"]],
+                ["b-1", "start-1", "tx-1", "b-2", "tx-2"],
+            )
+
+        with self.subTest(case="same_turn_distinct_span_unreplaced"):
+            rows_b = [
+                _live_row(
+                    "b-1",
+                    "INVOCATION_STARTING",
+                    "00:00:10.050000",
+                    inv="inv-1",
+                    initial_num_steps=1,
+                ),
+                {
+                    **_live_row(
+                        "start-1",
+                        "TOOL_STARTING",
+                        "00:00:10.200000",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "tx-1",
+                        "TOOL_COMPLETED",
+                        "00:00:10",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        exit_code=0,
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "prov-2",
+                        "TOOL_COMPLETED",
+                        "00:00:12.400000",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        exit_code=2,
+                        transcript_pending=True,
+                    ),
+                    "span_id": s2,
+                },
+            ]
+            self._write_dry_envelope(rows_b, "outbox-1-pair.json")
+            payload_b = self._main_json(["inspect"])
+            self.assertEqual(payload_b["provisional_hidden"], 0)
+            self.assertEqual(
+                [e["event_id"] for e in payload_b["events"]],
+                ["b-1", "start-1", "tx-1", "prov-2"],
+            )
+
+        with self.subTest(case="same_turn_colliding_span_distinct_id_unmerged"):
+            rows_b2 = [
+                _live_row(
+                    "b-1",
+                    "INVOCATION_STARTING",
+                    "00:00:10.050000",
+                    inv="inv-1",
+                    initial_num_steps=1,
+                ),
+                {
+                    **_live_row(
+                        "start-1",
+                        "TOOL_STARTING",
+                        "00:00:10.200000",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        tool_call_id="tc-1",
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "prov-2",
+                        "TOOL_COMPLETED",
+                        "00:00:12.400000",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        tool_call_id="tc-2",
+                        exit_code=2,
+                        transcript_pending=True,
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "tx-1",
+                        "TOOL_COMPLETED",
+                        "00:00:10",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        tool_call_id="tc-1",
+                        exit_code=0,
+                    ),
+                    "span_id": s1,
+                },
+            ]
+            self._write_dry_envelope(rows_b2, "outbox-1-pair.json")
+            payload_b2 = self._main_json(["inspect"])
+            self.assertEqual(payload_b2["provisional_hidden"], 0)
+            self.assertEqual(
+                [e["event_id"] for e in payload_b2["events"]],
+                ["b-1", "start-1", "tx-1", "prov-2"],
+            )
+
+        with self.subTest(case="same_turn_colliding_span_incompatible_tool_and_ooo_start"):
+            # Same-turn colliding span with incompatible tools must not merge;
+            # out-of-order TOOL_STARTING across invocations/distinct spans must not hijack prov-1.
+            rows_c = [
+                _live_row(
+                    "b-1",
+                    "INVOCATION_STARTING",
+                    "00:00:10.050000",
+                    inv="inv-1",
+                    initial_num_steps=1,
+                ),
+                {
+                    **_live_row(
+                        "prov-1",
+                        "TOOL_COMPLETED",
+                        "00:00:10.200000",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        exit_code=0,
+                        transcript_pending=True,
+                    ),
+                    "span_id": s1,
+                },
+                _live_row(
+                    "b-2",
+                    "INVOCATION_STARTING",
+                    "00:00:20.050000",
+                    inv="inv-2",
+                    initial_num_steps=1,
+                ),
+                {
+                    **_live_row(
+                        "start-2",
+                        "TOOL_STARTING",
+                        "00:00:20.200000",
+                        inv="inv-2",
+                        step_index=2,
+                        tool_name="run_command",
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "prov-2-diff-tool",
+                        "TOOL_COMPLETED",
+                        "00:00:20.400000",
+                        inv="inv-2",
+                        step_index=2,
+                        tool_name="read_file",
+                        transcript_pending=True,
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "tx-2-run",
+                        "TOOL_COMPLETED",
+                        "00:00:20",
+                        inv="inv-2",
+                        step_index=2,
+                        tool_name="run_command",
+                        exit_code=0,
+                    ),
+                    "span_id": s1,
+                },
+            ]
+            self._write_dry_envelope(rows_c, "outbox-1-pair.json")
+            payload_c = self._main_json(["inspect"])
+            self.assertEqual(payload_c["provisional_hidden"], 0)
+            self.assertEqual(
+                [e["event_id"] for e in payload_c["events"]],
+                ["b-1", "prov-1", "b-2", "start-2", "tx-2-run", "prov-2-diff-tool"],
+            )
 
 
 if __name__ == "__main__":

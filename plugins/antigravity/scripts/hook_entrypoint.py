@@ -7108,6 +7108,7 @@ def handle_hook(
       emitted_steps.clear()
       emitted_tool_steps.clear()
       emitted_tool_spans.clear()
+      unhooked_tool_steps.clear()
       emitted_planner_steps.clear()
       step_tool_meta.clear()
       planner_tool_calls.clear()
@@ -7795,6 +7796,9 @@ def handle_hook(
     emitted_tool_spans: list[str] = state_mod._sanitize_emitted_tool_spans(
         st.get("emitted_tool_spans")
     )
+    unhooked_tool_steps: dict[str, str] = (
+        state_mod._sanitize_unhooked_tool_steps(st.get("unhooked_tool_steps"))
+    )
     completed_spans: dict[str, Any] = st.setdefault("completed_tool_spans", {})
     pending_planner_tool_names: list[str] = [
         str(x)
@@ -8016,6 +8020,7 @@ def handle_hook(
       kwargs.setdefault("planner_tool_calls", planner_tool_calls)
       kwargs.setdefault("emitted_tool_steps", emitted_tool_steps)
       kwargs.setdefault("emitted_tool_spans", emitted_tool_spans)
+      kwargs.setdefault("unhooked_tool_steps", unhooked_tool_steps)
       rows = transcript_mod.steps_to_rows(*args, step_overrides=overrides, **kwargs)
       done = (kwargs.get("budget_stopped_out") or {}).get("processed_steps", len(args[0]))
       relabeled_ids.update(
@@ -8105,6 +8110,7 @@ def handle_hook(
           copy.deepcopy(planner_tool_calls),
           set(emitted_tool_steps),
           list(emitted_tool_spans),
+          dict(unhooked_tool_steps),
       )
       saved_plan = {k: copy.deepcopy(st[k]) for k in _ROW_PLAN_KEYS if k in st}
       budget_out: dict[str, int] = {}
@@ -8136,6 +8142,8 @@ def handle_hook(
         emitted_tool_steps.clear()
         emitted_tool_steps.update(saved[9])
         emitted_tool_spans[:] = saved[10]
+        unhooked_tool_steps.clear()
+        unhooked_tool_steps.update(saved[11])
         for k in _ROW_PLAN_KEYS:
           st.pop(k, None)
         st.update(saved_plan)
@@ -8526,6 +8534,8 @@ def handle_hook(
         # As at the end of its Stop.
         pending_planner_tool_names.clear()
         planner_tool_calls.clear()
+        emitted_tool_steps.clear()
+        unhooked_tool_steps.clear()
         if lst_upd is not None:
           # The steps that its Stop left on disk are all written now.
           lst_upd.pop("df", None)
@@ -8600,6 +8610,8 @@ def handle_hook(
         deferred_turns.clear()
         pending_planner_tool_names.clear()
         planner_tool_calls.clear()
+        emitted_tool_steps.clear()
+        unhooked_tool_steps.clear()
         return
       kills = int(deferred_turns[0].get("k") or 0)
       if kills <= state_mod._MAX_DEFERRED_DRAIN_KILLS:
@@ -8625,6 +8637,7 @@ def handle_hook(
           emitted_steps,
           emitted_tool_steps,
           emitted_tool_spans,
+          unhooked_tool_steps,
           emitted_planner_steps,
           pending_hook_user_hashes,
           pending_planner_tool_names,
@@ -8841,6 +8854,7 @@ def handle_hook(
         emitted_steps.clear()
         emitted_tool_steps.clear()
         emitted_tool_spans.clear()
+        unhooked_tool_steps.clear()
         emitted_planner_steps.clear()
         step_tool_meta.clear()
         planner_tool_calls.clear()
@@ -9817,6 +9831,7 @@ def handle_hook(
           emitted_steps.clear()
           emitted_tool_steps.clear()
           emitted_tool_spans.clear()
+          unhooked_tool_steps.clear()
           emitted_planner_steps.clear()
           step_tool_meta.clear()
           planner_tool_calls.clear()
@@ -9958,6 +9973,7 @@ def handle_hook(
           emitted_planner_step_records.clear()
           stop_retry_replies.clear()
           stop_retry_destinations.clear()
+          unhooked_tool_steps.clear()
           # Retain prior-turn exec-tagged entries for cross-turn retry
           # disambiguation when a new turn's PreInvocation omits executionId,
           # while snapshotting all completed calls for undrained prior-step
@@ -10070,6 +10086,7 @@ def handle_hook(
           emitted_steps.clear()
           emitted_tool_steps.clear()
           emitted_tool_spans.clear()
+          unhooked_tool_steps.clear()
           emitted_planner_steps.clear()
           emitted_planner_step_calls.clear()
           emitted_planner_step_records.clear()
@@ -10381,6 +10398,7 @@ def handle_hook(
           open_entry["turn_ms"] = cur_turn_ms
         open_spans[span_key] = open_entry
         if has_step_idx:
+          unhooked_tool_steps.pop(str(step_idx), None)
           prev_meta = step_tool_meta.get(str(step_idx))
           prev_span = (
               str(prev_meta.get("span_id") or "")
@@ -10391,6 +10409,7 @@ def handle_hook(
               isinstance(prev_meta, Mapping)
               or step_idx in emitted_steps
               or step_idx in emitted_tool_steps
+              or step_idx < int(st.get("pre_inv_step_baseline") or 0)
               or (
                   not tool_call_id
                   and bool(tool_span)
@@ -10560,6 +10579,7 @@ def handle_hook(
         emitted_steps.clear()
         emitted_tool_steps.clear()
         emitted_tool_spans.clear()
+        unhooked_tool_steps.clear()
         emitted_planner_steps.clear()
         step_tool_meta.clear()
         planner_tool_calls.clear()
@@ -10578,6 +10598,10 @@ def handle_hook(
         st["turn_transcript_rotated"] = True
 
       pre_existing_emitted = bool(has_step_idx and step_idx in emitted_steps)
+      prev_unhooked_tool = (
+          unhooked_tool_steps.pop(str(step_idx), None) if has_step_idx else None
+      )
+      own_unhooked_emitted = False
       prev_meta = (
           step_tool_meta.get(str(step_idx)) if has_step_idx else None
       )
@@ -10623,11 +10647,23 @@ def handle_hook(
               for s in new_steps
           )
           prior_turn_reused = step_idx < int(st.get("pre_inv_step_baseline") or 0)
+          own_unhooked_emitted = bool(
+              pre_existing_emitted
+              and not had_prev_meta
+              and span_entry is None
+              and not prior_turn_reused
+              and not has_new_disk_tool_step
+              and isinstance(prev_unhooked_tool, str)
+              and transcript_mod.unhooked_tool_matches_hook(
+                  prev_unhooked_tool, tool_name
+              )
+          )
           is_reused_call = (
               isinstance(prev_meta, Mapping)
               or isinstance(span_entry, Mapping)
               or prior_turn_reused
               or has_new_disk_tool_step
+              or (pre_existing_emitted and not own_unhooked_emitted)
           )
           if isinstance(prev_meta, Mapping):
             after_ms = max(
@@ -10906,12 +10942,7 @@ def handle_hook(
           and matched_step is None
           and (
               (same_call and bool(tool_span) and tool_span in emitted_tool_spans)
-              or (
-                  pre_existing_emitted
-                  and not had_prev_meta
-                  and span_entry is None
-                  and step_idx >= int(st.get("pre_inv_step_baseline") or 0)
-              )
+              or own_unhooked_emitted
           )
       )
       if not already_emitted_own_step:
@@ -11012,6 +11043,10 @@ def handle_hook(
                 cfg=cfg,
             )
         )
+        if tool_span and tool_span not in emitted_tool_spans:
+          emitted_tool_spans.append(tool_span)
+          if len(emitted_tool_spans) > state_mod._MAX_EMITTED_TOOL_STEPS:
+            del emitted_tool_spans[: -state_mod._MAX_EMITTED_TOOL_STEPS]
         if has_step_idx and matched_step is not None:
           emitted_steps.add(step_idx)
           if bool(st.get("turn_awaiting_user_input", False)) and step_idx >= 0:
@@ -14336,10 +14371,12 @@ def handle_hook(
           emitted_planner_step_records.clear()
           stop_retry_replies.clear()
           stop_retry_destinations.clear()
+          unhooked_tool_steps.clear()
           if stop_tx_rotated:
             emitted_steps.clear()
             emitted_tool_steps.clear()
             emitted_tool_spans.clear()
+            unhooked_tool_steps.clear()
             emitted_planner_steps.clear()
             step_tool_meta.clear()
             planner_tool_calls.clear()
@@ -14495,6 +14532,7 @@ def handle_hook(
             emitted_steps.clear()
             emitted_tool_steps.clear()
             emitted_tool_spans.clear()
+            unhooked_tool_steps.clear()
             emitted_planner_steps.clear()
             step_tool_meta.clear()
             planner_tool_calls.clear()
@@ -15246,6 +15284,7 @@ def handle_hook(
           emitted_steps.clear()
           emitted_tool_steps.clear()
           emitted_tool_spans.clear()
+          unhooked_tool_steps.clear()
           emitted_planner_steps.clear()
           step_tool_meta.clear()
           planner_tool_calls.clear()
@@ -15760,6 +15799,8 @@ def handle_hook(
           # A step left on disk can be a tool that a written reply asked for.
           pending_planner_tool_names.clear()
           planner_tool_calls.clear()
+          emitted_tool_steps.clear()
+          unhooked_tool_steps.clear()
         transcript_emitted_user_hashes.clear()
       _timed(lambda t: t.turn_ended(llm_timing))
 
@@ -15781,6 +15822,9 @@ def handle_hook(
     )[-state_mod._MAX_EMITTED_TOOL_STEPS :]
     st["emitted_tool_spans"] = state_mod._sanitize_emitted_tool_spans(
         emitted_tool_spans
+    )
+    st["unhooked_tool_steps"] = state_mod._sanitize_unhooked_tool_steps(
+        unhooked_tool_steps
     )
     st["emitted_planner_steps"] = sorted(emitted_planner_steps)[-64:]
     st["awaiting_emitted_steps"] = sorted(awaiting_emitted_steps)[-64:]
