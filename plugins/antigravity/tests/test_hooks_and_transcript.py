@@ -1993,7 +1993,8 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(json.loads(res_iso.stdout), {"decision": "allow"})
 
     # 2. Contended state lock -> hook_entrypoint.py PreToolUse fails open quickly
-    #    (<3.0s end-to-end subprocess bound; <0.5s in-process lock + fail-open path).
+    #    (<5.0s end-to-end subprocess bound matching hooks.json; <0.5s in-process
+    #    lock + fail-open path).
     if state_mod.fcntl is not None:
       state_dir = self.root / "contended_state"
       state_mod.ensure_private_dir(state_dir)
@@ -2034,8 +2035,8 @@ class TestParityAndTranscript(unittest.TestCase):
         }
         contended_json = json.dumps(contended_payload)
         # Verify cross-process fail-open end to end through hook_entrypoint.py
-        # with a tightened process-level ceiling (3.0s allows ~3x headroom for
-        # cold no-bytecode startup on busy CI runners while catching hangs).
+        # within the 5s PreToolUse hook budget in hooks.json (allowing cold
+        # no-bytecode startup headroom on busy CI runners while catching hangs).
         proc_t0 = time.perf_counter()
         res_lk = subprocess.run(
             [sys.executable, "./scripts/hook_entrypoint.py", "PreToolUse"],
@@ -2044,7 +2045,7 @@ class TestParityAndTranscript(unittest.TestCase):
             text=True,
             capture_output=True,
             env=env,
-            timeout=3.0,
+            timeout=5,
             check=False,
         )
         proc_elapsed = time.perf_counter() - proc_t0
@@ -2052,7 +2053,7 @@ class TestParityAndTranscript(unittest.TestCase):
         self.assertEqual(json.loads(res_lk.stdout), {"decision": "allow"})
         self.assertLess(
             proc_elapsed,
-            3.0,
+            5.0,
             f"Contended hook subprocess stalled for {proc_elapsed:.3f}s",
         )
         errors_log = state_dir / "errors.log"
