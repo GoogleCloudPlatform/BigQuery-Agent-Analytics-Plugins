@@ -953,6 +953,8 @@ def step_matches_tool_meta(
     planner_tool_calls: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     emitted_tool_steps: Collection[int] | None = None,
     used_planner_slots: Mapping[str, Collection[int]] | None = None,
+    explicit_used_planner_slots: Mapping[str, Collection[int]] | None = None,
+    allow_zero_exit_override: bool = False,
 ) -> tuple[bool, str]:
   """Returns `(matched, matched_planner_slot_name)` if `meta` belongs to `step`."""
   if (
@@ -1040,6 +1042,18 @@ def step_matches_tool_meta(
       and slot_id == meta_id
       and (not step_call_id or step_call_id == meta_id)
       and meta_id not in other_declared_ids
+      and (
+          bool(step_call_id)
+          or _planner_slot_id_is_unambiguous(
+              best_calls,
+              pos,
+              used_planner_slots=used_planner_slots,
+              explicit_used_planner_slots=explicit_used_planner_slots,
+              planner_key=active_p_key,
+              tool_name=explicit_name,
+              step_type=stype,
+          )
+      )
   )
   unique_turn_id = bool(
       proven_same_turn
@@ -1049,7 +1063,7 @@ def step_matches_tool_meta(
 
   turn_ms = _nonneg_int(meta.get("turn_ms"))
   after_ms = _nonneg_int(meta.get("after_ms"))
-  floor_ms = turn_ms if unique_turn_id else max(turn_ms, after_ms)
+  floor_ms = turn_ms if id_proven else max(turn_ms, after_ms)
 
   if floor_ms > 0 and floor_c is not None and ceil_c is not None:
     skew_tol = _UNIQUE_ID_TIMESTAMP_SKEW_MS if unique_turn_id else 0
@@ -1093,18 +1107,35 @@ def step_matches_tool_meta(
   if not unique_turn_id:
     if meta_code is not None:
       if step_code is not None and step_code != meta_code:
-        return False, ""
-      if meta_code != 0 and not step_failed:
-        return False, ""
+        if not (
+            allow_zero_exit_override
+            and step_code == 0
+            and meta_code != 0
+            and not unnumbered_bleed
+            and (id_proven or proven_same_turn)
+        ):
+          return False, ""
+      elif meta_code != 0 and not step_failed:
+        if not (
+            allow_zero_exit_override
+            and step_code in (None, 0)
+            and not unnumbered_bleed
+            and (id_proven or proven_same_turn)
+        ):
+          return False, ""
       if meta_code == 0 and step_failed:
         return False, ""
     elif meta_failed is True:
       if not step_failed:
         # A timeout or hook-only error may occur on a transcript step already
-        # marked DONE with no exit_code; accept when positively identified in
-        # the same turn.
+        # marked DONE with no exit_code (or a contradicted zero exit code on a
+        # single compatible open-call step); accept when positively identified
+        # in the same turn.
         if not (
-            step_code is None
+            (
+                step_code is None
+                or (allow_zero_exit_override and step_code == 0)
+            )
             and not unnumbered_bleed
             and (id_proven or proven_same_turn)
         ):
@@ -1646,6 +1677,7 @@ def steps_to_rows(
                 planner_tool_calls=eff_planner_calls,
                 emitted_tool_steps=eff_emitted_tools,
                 used_planner_slots=eff_used_slots,
+                explicit_used_planner_slots=eff_explicit_used_slots,
             )
             if c_ok:
               allow_tool_reuse = True
@@ -1677,6 +1709,7 @@ def steps_to_rows(
               planner_tool_calls=eff_planner_calls,
               emitted_tool_steps=eff_emitted_tools,
               used_planner_slots=eff_used_slots,
+              explicit_used_planner_slots=eff_explicit_used_slots,
           )
           if c_ok:
             allow_tool_reuse = True
@@ -2007,6 +2040,7 @@ def steps_to_rows(
               planner_tool_calls=eff_planner_calls,
               emitted_tool_steps=eff_emitted_tools,
               used_planner_slots=eff_used_slots,
+              explicit_used_planner_slots=eff_explicit_used_slots,
           )
           if c_ok:
             meta = cand
@@ -2030,6 +2064,7 @@ def steps_to_rows(
               planner_tool_calls=eff_planner_calls,
               emitted_tool_steps=eff_emitted_tools,
               used_planner_slots=eff_used_slots,
+              explicit_used_planner_slots=eff_explicit_used_slots,
           )
           if not c_ok:
             continue
@@ -2088,6 +2123,31 @@ def steps_to_rows(
           _, matched_cand_idx, meta, matched_slot_name = max(
               scored_meta_cands, key=lambda x: x[0]
           )
+        elif len(unconsumed_candidates) == 1 and has_int_idx:
+          only_idx, only_cand = unconsumed_candidates[0]
+          if only_cand.get("opened") is True and only_cand.get("failed") is True:
+            same_idx_steps = sum(
+                1
+                for s_other in steps
+                if isinstance(s_other, Mapping)
+                and s_other.get("step_index") == step_idx
+                and step_is_tool_step(s_other)
+            )
+            if same_idx_steps == 1:
+              z_ok, z_slot = step_matches_tool_meta(
+                  step,
+                  only_cand,
+                  trace_id=t_id,
+                  planner_tool_calls=eff_planner_calls,
+                  emitted_tool_steps=eff_emitted_tools,
+                  used_planner_slots=eff_used_slots,
+                  explicit_used_planner_slots=eff_explicit_used_slots,
+                  allow_zero_exit_override=True,
+              )
+              if z_ok:
+                matched_cand_idx = only_idx
+                meta = only_cand
+                matched_slot_name = z_slot
       meta_raw = (
           unconsumed_candidates[-1][1] if unconsumed_candidates else None
       )

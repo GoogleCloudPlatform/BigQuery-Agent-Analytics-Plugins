@@ -6782,6 +6782,236 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
         ]
         self.assertEqual([r["span_id"] for r in leftovers], ["sp-2"])
 
+    def test_row_builder_persists_planner_slots_and_step_sigs_across_polls(
+        self,
+    ) -> None:
+        """Incremental _RowBuilder keeps planner slot consumption and step sigs across polls."""
+        import trace_inspector as ti
+
+        cfg = _FixtureCfg(self.spool_dir, dry_run=True)
+        builder = ti._RowBuilder(cfg, "conv-tail-slots")
+        # Poll 1: planner declares [run_command/c1, read_file/c2], and read_file finishes first.
+        steps: list[dict[str, Any]] = [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "turn 1",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {"id": "c1", "name": "run_command"},
+                    {"id": "c2", "name": "read_file"},
+                ],
+            },
+            {
+                "step_index": 2,
+                "type": "VIEW_FILE",
+                "status": "DONE",
+                "tool_name": "read_file",
+                "tool_call_id": "c2",
+                "content": "file body",
+            },
+        ]
+        rows1 = builder.extend(steps, len(steps))
+        tc1 = [r for r in rows1 if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(tc1), 1)
+        self.assertEqual(
+            json.loads(str(tc1[0]["attributes"])).get("tool_call_id"), "c2"
+        )
+        # Poll 2: failed ID-less run_command arrives -> must get c1 (not c2!).
+        steps.append(
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "status": "DONE",
+                "exit_code": 1,
+                "content": "boom",
+            }
+        )
+        rows2 = builder.extend(steps, len(steps))
+        tc2 = [r for r in rows2 if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(tc2), 2)
+        attrs2 = json.loads(str(tc2[1]["attributes"]))
+        self.assertEqual(attrs2.get("tool_name"), "run_command")
+        self.assertEqual(attrs2.get("tool_call_id"), "c1")
+
+        # Poll 3: reused step_index=3 with different output is NOT dropped thanks to emitted_tool_sigs.
+        steps.append(
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "status": "DONE",
+                "exit_code": 2,
+                "content": "second boom",
+            }
+        )
+        rows3 = builder.extend(steps, len(steps))
+        tc3 = [r for r in rows3 if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(tc3), 3)
+
+        # Turn reset clears planner slot maps cleanly.
+        steps.append(
+            {
+                "step_index": 4,
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "turn 2",
+            }
+        )
+        builder.extend(steps, len(steps))
+        self.assertEqual(builder._used_planner_slots, {})
+        self.assertEqual(builder._explicit_used_planner_slots, {})
+
+    def test_failure_override_1to1_matching_and_zero_exit_clearing(self) -> None:
+        """Overrides match 1-to-1 by span/step/tool, consume duplicates, and clear exit_code=0."""
+        import trace_inspector as ti
+
+        def _row(
+            ts: float,
+            seq: int,
+            inv: str,
+            span: str,
+            step: int,
+            tool: str,
+            cid: str,
+            *,
+            status: str = "OK",
+            exit_code: int | None = None,
+            override: bool = False,
+            error_msg: str | None = None,
+        ) -> tuple[tuple[float, str, int], dict[str, Any]]:
+            attrs: dict[str, Any] = {
+                "step_index": step,
+                "tool_name": tool,
+                "tool_call_id": cid,
+            }
+            content: dict[str, Any] = {"tool": tool, "tool_call_id": cid}
+            if exit_code is not None:
+                attrs["exit_code"] = exit_code
+                content["exit_code"] = exit_code
+            if override:
+                attrs["hook_failure_override"] = True
+            return (
+                (ts, "f", seq),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": inv,
+                    "span_id": span,
+                    "status": status,
+                    "error_message": error_msg,
+                    "attributes": json.dumps(attrs),
+                    "content": json.dumps(content),
+                },
+            )
+
+        items = [
+            _row(10.0, 1, "inv-1", "sp-1", 5, "run_command", "cid-dup", exit_code=0),
+            _row(10.5, 2, "inv-1", "sp-2", 6, "run_command", "cid-dup", exit_code=0),
+            _row(
+                10.6,
+                3,
+                "inv-1",
+                "sp-2",
+                6,
+                "run_command",
+                "cid-dup",
+                status="ERROR",
+                override=True,
+                error_msg="Command timed out",
+            ),
+            # Duplicate override for sp-2 must be consumed with zero ghost rows.
+            _row(
+                10.7,
+                4,
+                "inv-1",
+                "sp-2",
+                6,
+                "run_command",
+                "cid-dup",
+                status="ERROR",
+                override=True,
+                error_msg="Command timed out",
+            ),
+        ]
+        out = ti._timeline(items)
+        comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(comps), 2)
+        by_span = {r["span_id"]: r for r in comps}
+        self.assertEqual(by_span["sp-1"]["status"], "OK")
+        self.assertEqual(
+            json.loads(str(by_span["sp-1"]["attributes"])).get("exit_code"), 0
+        )
+        self.assertEqual(by_span["sp-2"]["status"], "ERROR")
+        self.assertIn("timed out", str(by_span["sp-2"].get("error_message") or ""))
+        self.assertNotIn("exit_code", json.loads(str(by_span["sp-2"]["attributes"])))
+        self.assertNotIn("exit_code", json.loads(str(by_span["sp-2"]["content"])))
+
+    def test_same_invocation_reconciled_provisional_hidden_despite_outcome_mismatch(
+        self,
+    ) -> None:
+        """Provisional row reconciled under same invocation+span/id is hidden even if outcome differs."""
+        import trace_inspector as ti
+
+        items = [
+            (
+                (10.0, "f", 1),
+                {
+                    "event_type": "INVOCATION_STARTING",
+                    "invocation_id": "inv-1",
+                    "span_id": "i1",
+                    "attributes": "{}",
+                    "content": "{}",
+                },
+            ),
+            (
+                (10.2, "f", 2),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": "sp-same",
+                    "status": "OK",
+                    "attributes": json.dumps(
+                        {
+                            "step_index": 5,
+                            "tool_name": "run_command",
+                            "tool_call_id": "c-1",
+                            "transcript_pending": True,
+                        }
+                    ),
+                    "content": json.dumps({"tool": "run_command", "tool_call_id": "c-1"}),
+                },
+            ),
+            (
+                (10.4, "f", 3),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": "sp-same",
+                    "status": "ERROR",
+                    "error_message": "Command exited with code 1",
+                    "attributes": json.dumps(
+                        {
+                            "step_index": 5,
+                            "tool_name": "command_status",
+                            "tool_call_id": "c-1",
+                            "exit_code": 1,
+                        }
+                    ),
+                    "content": json.dumps(
+                        {"tool": "command_status", "tool_call_id": "c-1", "exit_code": 1}
+                    ),
+                },
+            ),
+        ]
+        out = ti._timeline(items)
+        comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(comps), 1)
+        self.assertEqual(comps[0]["status"], "ERROR")
+        self.assertNotIn("transcript_pending", json.loads(str(comps[0]["attributes"])))
 
 
 if __name__ == "__main__":

@@ -1941,6 +1941,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "completed_exec_calls": [],
       "last_turn_completed_calls": [],
       "last_stopped_turn": {},
+      "turn_completed_tools": [],
       "deferred_turns": [],
       "stop_retry_replies": {},
       "stop_retry_destinations": {},
@@ -2061,6 +2062,35 @@ def _restore_stop_retry_key(key: str, conversation_id: str) -> str:
   return key
 
 
+def _sanitize_completed_tool_entries(raw: Any) -> list[dict[str, Any]]:
+  if not isinstance(raw, list):
+    return []
+  out: list[dict[str, Any]] = []
+  for item in raw[-32:]:
+    if not isinstance(item, Mapping):
+      continue
+    entry: dict[str, Any] = {}
+    st_val = item.get("st")
+    if isinstance(st_val, int) and not isinstance(st_val, bool) and st_val >= 0:
+      entry["st"] = st_val
+    cid_val = item.get("id")
+    if isinstance(cid_val, str) and cid_val:
+      entry["id"] = cid_val[:128]
+    sp_val = item.get("sp")
+    if isinstance(sp_val, str) and sp_val:
+      entry["sp"] = sp_val[:64]
+    name_val = item.get("n")
+    if isinstance(name_val, str) and name_val:
+      entry["n"] = name_val[:128]
+    if item.get("f") is True:
+      entry["f"] = True
+    if item.get("h") is True:
+      entry["h"] = True
+    if "sp" in entry or "id" in entry or "st" in entry:
+      out.append(entry)
+  return out
+
+
 def _sanitize_last_stopped_turn(
     raw: Any, *, privacy_mode: str | None = None
 ) -> dict[str, Any]:
@@ -2175,6 +2205,9 @@ def _sanitize_last_stopped_turn(
   raw_et = raw.get("et")
   if isinstance(raw_et, int) and not isinstance(raw_et, bool) and raw_et > 0:
     clean_lst["et"] = raw_et
+  clean_tl = _sanitize_completed_tool_entries(raw.get("tl"))
+  if clean_tl:
+    clean_lst["tl"] = clean_tl
   return clean_lst
 
 
@@ -2729,6 +2762,7 @@ def _sanitize_step_tool_meta_entry(
       "reconciled",
       "reused_step",
       "reconciled_failed",
+      "opened",
   ):
     if v.get(bkey) is True:
       entry[bkey] = True
@@ -3815,6 +3849,9 @@ def _read_replay_file(
   merged["emitted_tool_sigs"] = _sanitize_emitted_tool_sigs(
       parsed.get("emitted_tool_sigs"), privacy_mode=effective_replay_pm
   )
+  merged["turn_completed_tools"] = _sanitize_completed_tool_entries(
+      parsed.get("turn_completed_tools")
+  )
   _migrate_legacy_reconciled_tool_spans(merged, parsed)
   return merged
 
@@ -4013,6 +4050,9 @@ def _read_state_file(
   )
   merged["unhooked_tool_steps"] = _sanitize_unhooked_tool_steps(
       merged.get("unhooked_tool_steps")
+  )
+  merged["turn_completed_tools"] = _sanitize_completed_tool_entries(
+      merged.get("turn_completed_tools")
   )
   raw_p_steps = merged.get("emitted_planner_steps")
   merged["emitted_planner_steps"] = (
@@ -4643,6 +4683,10 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   if "reconciled_tool_spans" in state:
     state["reconciled_tool_spans"] = _sanitize_emitted_tool_spans(
         state.get("reconciled_tool_spans")
+    )
+  if "turn_completed_tools" in state:
+    state["turn_completed_tools"] = _sanitize_completed_tool_entries(
+        state.get("turn_completed_tools")
     )
   if "unhooked_tool_steps" in state:
     state["unhooked_tool_steps"] = _sanitize_unhooked_tool_steps(
@@ -8535,6 +8579,9 @@ def _build_replay_checkpoint(
   emitted_tool_sigs = _sanitize_emitted_tool_sigs(
       raw_state.get("emitted_tool_sigs"), privacy_mode=effective_privacy_mode
   )
+  turn_completed_tools = _sanitize_completed_tool_entries(
+      raw_state.get("turn_completed_tools")
+  )
   turn_had_post_inv = bool(raw_state.get("turn_had_post_inv") is True)
   turn_had_tx_planner = bool(raw_state.get("turn_had_tx_planner") is True)
   raw_turn_emitted_tx = raw_state.get("turn_emitted_tx_count")
@@ -8649,6 +8696,7 @@ def _build_replay_checkpoint(
       and not reconciled_tool_spans
       and not unhooked_tool_steps
       and not emitted_tool_sigs
+      and not turn_completed_tools
       and not child_roots
       and not held_steps
       and not held_keys
@@ -8720,6 +8768,8 @@ def _build_replay_checkpoint(
     ckpt["used_planner_slots"] = used_planner_slots
   if explicit_used_planner_slots:
     ckpt["explicit_used_planner_slots"] = explicit_used_planner_slots
+  if turn_completed_tools:
+    ckpt["turn_completed_tools"] = turn_completed_tools
   if emitted_tool_steps:
     ckpt["emitted_tool_steps"] = emitted_tool_steps
   if emitted_tool_spans:

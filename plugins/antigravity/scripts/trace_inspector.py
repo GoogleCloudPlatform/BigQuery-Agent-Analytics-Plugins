@@ -784,7 +784,10 @@ class _RowBuilder:
         self._turn = 0
         self._queue: list[str] = []
         self._planner_calls: dict[str, list[dict[str, str]]] = {}
+        self._used_planner_slots: dict[str, list[int]] = {}
+        self._explicit_used_planner_slots: dict[str, list[int]] = {}
         self._emitted_tools: set[int] = set()
+        self._emitted_tool_sigs: dict[str, str] = {}
         self._fn, self._kwargs, self._is_tool = _converter()
         try:
             fn_params = inspect.signature(self._fn).parameters
@@ -793,6 +796,9 @@ class _RowBuilder:
         self._takes_planner_state = (
             "planner_tool_calls" in fn_params and "emitted_tool_steps" in fn_params
         )
+        self._takes_used_slots = "used_planner_slots" in fn_params
+        self._takes_explicit_used_slots = "explicit_used_planner_slots" in fn_params
+        self._takes_emitted_tool_sigs = "emitted_tool_sigs" in fn_params
         self._incremental = self._is_tool is not None
 
     def extend(self, steps: list[dict[str, Any]], end: int) -> list[dict[str, Any]]:
@@ -869,14 +875,18 @@ class _RowBuilder:
                     groups.append((turn, []))
                 groups[-1][1].append(step)
             for number, group in groups:
-                extra_state = (
-                    {
-                        "planner_tool_calls": self._planner_calls,
-                        "emitted_tool_steps": self._emitted_tools,
-                    }
-                    if self._takes_planner_state
-                    else {}
-                )
+                extra_state: dict[str, Any] = {}
+                if self._takes_planner_state:
+                    extra_state["planner_tool_calls"] = self._planner_calls
+                    extra_state["emitted_tool_steps"] = self._emitted_tools
+                    if self._takes_used_slots:
+                        extra_state["used_planner_slots"] = self._used_planner_slots
+                    if self._takes_explicit_used_slots:
+                        extra_state["explicit_used_planner_slots"] = (
+                            self._explicit_used_planner_slots
+                        )
+                    if self._takes_emitted_tool_sigs:
+                        extra_state["emitted_tool_sigs"] = self._emitted_tool_sigs
                 rows = self._fn(
                     group,
                     self.cfg,
@@ -1149,6 +1159,8 @@ def _tool_compat_key(name: str) -> str:
         return ""
     if name in ("view_file", "read_file"):
         return "read_file"
+    if name in _INSPECT_COMMAND_TOOLS:
+        return "run_command"
     return name
 
 
@@ -1198,7 +1210,8 @@ def _call_matches_tx_step(
     elif not id_match and not _tools_compatible(call.tool_name, s_tool):
         return False
 
-    if call.end_key is not None:
+    same_inv = bool(call.inv and s_inv and call.inv == s_inv)
+    if call.end_key is not None and not (same_inv and (id_match or span_match)):
         if call.exit_code is not None:
             if s_code is not None and s_code != call.exit_code:
                 return False
@@ -1218,7 +1231,6 @@ def _call_matches_tx_step(
                 return False
 
     has_subsec = step_at != math.floor(step_at)
-    same_inv = bool(call.inv and s_inv and call.inv == s_inv)
     if call.turn_start_at > 0.0:
         start_sec = float(math.floor(call.turn_start_at))
         if step_at + 1e-9 < start_sec:
@@ -1808,6 +1820,13 @@ def _merge_hook_failure_override(
             if isinstance(tx_row.get("attributes"), str)
             else tx_attrs
         )
+    elif ov_code is None and tx_code == 0:
+        tx_attrs.pop("exit_code", None)
+        merged["attributes"] = (
+            json.dumps(tx_attrs, separators=(",", ":"))
+            if isinstance(tx_row.get("attributes"), str)
+            else tx_attrs
+        )
 
     raw_ov_content = _parse_json_col(override_row.get("content"))
     ov_content = raw_ov_content if isinstance(raw_ov_content, dict) else {}
@@ -1821,6 +1840,13 @@ def _merge_hook_failure_override(
         tx_c_code is None or (tx_c_code == 0 and ov_c_code != 0)
     ):
         tx_content["exit_code"] = ov_c_code
+        merged["content"] = (
+            json.dumps(tx_content, separators=(",", ":"))
+            if isinstance(tx_row.get("content"), str)
+            else tx_content
+        )
+    elif ov_c_code is None and tx_c_code == 0:
+        tx_content.pop("exit_code", None)
         merged["content"] = (
             json.dumps(tx_content, separators=(",", ":"))
             if isinstance(tx_row.get("content"), str)
@@ -1879,7 +1905,9 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     placed: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     tx_steps: list[tuple[tuple[Any, ...], int, str, bool, bool, dict[str, Any], _HookCall | None]] = []
     provisional_calls: list[_HookCall] = []
-    failure_overrides: list[tuple[tuple[Any, ...], str, str, str, dict[str, Any]]] = []
+    failure_overrides: list[
+        tuple[tuple[Any, ...], str, int | None, str, str, str, dict[str, Any]]
+    ] = []
     last_hook_at = 0.0
 
     def _note_unpassed(step_num: int, call_inv: str, call: _HookCall) -> None:
@@ -2510,6 +2538,16 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     cur.tool_call_id = tool_call_id
                 if inv and not cur.inv:
                     cur.inv = inv
+                    b_entry = begun.get(inv)
+                    if cur.turn_start_at <= 0.0 and b_entry is not None:
+                        cur.turn_start_at = float(b_entry[0][0])
+                        cur.first_step = b_entry[1]
+                    if cur.prev_turn_at <= 0.0:
+                        cur.prev_turn_at = (
+                            b_entry[2]
+                            if b_entry is not None
+                            else inv_prev_hook.get(inv, 0.0)
+                        )
                 _rekey_unpassed(step, cur, old_inv, old_tk, old_cid)
                 _rekey_closed_inv(step, cur, old_inv, old_tk, old_cid)
                 eff_inv_s = cur.inv or inv
@@ -2563,7 +2601,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         if ended and attrs.get("hook_failure_override") is True and (span_id or tool_call_id):
             _note_inv(inv, last_hook_at)
             last_hook_at = max(last_hook_at, float(key[0]))
-            failure_overrides.append((key, inv, span_id, tool_call_id, row))
+            failure_overrides.append((key, inv, step, span_id, tool_call_id, tool_name, row))
             continue
 
         if provisional and step is not None:
@@ -2592,6 +2630,16 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     cur.tool_call_id = tool_call_id
                 if inv and not cur.inv:
                     cur.inv = inv
+                    b_entry = begun.get(inv)
+                    if cur.turn_start_at <= 0.0 and b_entry is not None:
+                        cur.turn_start_at = float(b_entry[0][0])
+                        cur.first_step = b_entry[1]
+                    if cur.prev_turn_at <= 0.0:
+                        cur.prev_turn_at = (
+                            b_entry[2]
+                            if b_entry is not None
+                            else inv_prev_hook.get(inv, 0.0)
+                        )
                 _rekey_unpassed(step, cur, old_inv, old_tk, old_cid)
                 provisional_calls.append(cur)
                 eff_inv_c = cur.inv or inv
@@ -2657,23 +2705,42 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         tx_steps.append((key, step, inv, ended, denied, row, None))
 
     if failure_overrides:
-        ov_by_inv_span: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
-        ov_by_inv_cid: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
-        ov_legacy_span: dict[str, tuple[int, dict[str, Any]]] = {}
-        ov_legacy_cid: dict[str, tuple[int, dict[str, Any]]] = {}
-        for ov_idx, (_, ov_inv, ov_span, ov_cid, ov_row) in enumerate(failure_overrides):
-            if ov_inv:
-                if ov_span:
-                    ov_by_inv_span[(ov_inv, ov_span)] = (ov_idx, ov_row)
-                if ov_cid:
-                    ov_by_inv_cid[(ov_inv, ov_cid)] = (ov_idx, ov_row)
-            else:
-                if ov_span:
-                    ov_legacy_span[ov_span] = (ov_idx, ov_row)
-                if ov_cid:
-                    ov_legacy_cid[ov_cid] = (ov_idx, ov_row)
-        merged_override_idxs: set[int] = set()
-        for idx_tx, (key, step, inv, ended, denied, row, _) in enumerate(tx_steps):
+        def _ov_compatible(
+            ov_inv: str,
+            ov_step: int | None,
+            ov_span: str,
+            ov_cid: str,
+            ov_tool: str,
+            *,
+            s_inv: str,
+            s_step: int,
+            s_span: str,
+            s_cid: str,
+            s_tool: str,
+        ) -> bool:
+            if ov_inv and s_inv and ov_inv != s_inv:
+                return False
+            if ov_span and s_span and ov_span != s_span:
+                return False
+            if ov_cid and s_cid and ov_cid != s_cid:
+                return False
+            if ov_step is not None and ov_step != s_step:
+                return False
+            span_eq = bool(ov_span and s_span and ov_span == s_span)
+            cid_eq = bool(ov_cid and s_cid and ov_cid == s_cid)
+            if not (span_eq or cid_eq):
+                return False
+            if not span_eq and ov_tool and s_tool:
+                if (
+                    ov_tool not in ("generic", "tool")
+                    and s_tool not in ("generic", "tool")
+                    and not _tools_compatible(ov_tool, s_tool)
+                ):
+                    return False
+            return True
+
+        tx_ov_meta: dict[int, tuple[str, int, str, str, str]] = {}
+        for idx_tx, (_, step, inv, ended, denied, row, _) in enumerate(tx_steps):
             if not (ended and not denied):
                 continue
             s_span = row.get("span_id") if isinstance(row.get("span_id"), str) else ""
@@ -2683,32 +2750,64 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
             tx_content = raw_tx_content if isinstance(raw_tx_content, dict) else {}
             raw_s_cid = tx_attrs.get("tool_call_id") or tx_content.get("tool_call_id")
             s_cid = raw_s_cid if isinstance(raw_s_cid, str) else ""
-            ov_match: tuple[int, dict[str, Any]] | None = None
-            if inv:
-                if s_span and (inv, s_span) in ov_by_inv_span:
-                    ov_match = ov_by_inv_span[(inv, s_span)]
-                elif s_cid and (inv, s_cid) in ov_by_inv_cid:
-                    ov_match = ov_by_inv_cid[(inv, s_cid)]
-                elif s_span and s_span in ov_legacy_span:
-                    ov_match = ov_legacy_span[s_span]
-                elif s_cid and s_cid in ov_legacy_cid:
-                    ov_match = ov_legacy_cid[s_cid]
-            else:
-                if s_span and s_span in ov_legacy_span:
-                    ov_match = ov_legacy_span[s_span]
-                elif s_cid and s_cid in ov_legacy_cid:
-                    ov_match = ov_legacy_cid[s_cid]
-                else:
-                    for cand_ov_idx, (_, _, ov_span, ov_cid, ov_row) in enumerate(
-                        failure_overrides
-                    ):
-                        if (s_span and ov_span == s_span) or (
-                            s_cid and ov_cid == s_cid
-                        ):
-                            ov_match = (cand_ov_idx, ov_row)
-                            break
-            if ov_match is not None:
-                ov_idx_m, ov_row_m = ov_match
+            s_tool = str(tx_attrs.get("tool_name") or tx_content.get("tool") or "").strip().lower()
+            tx_ov_meta[idx_tx] = (inv, step, s_span, s_cid, s_tool)
+
+        merged_override_idxs: set[int] = set()
+        merged_tx_idxs: set[int] = set()
+
+        def _consume_dups(
+            chosen_idx: int,
+            *,
+            c_inv: str,
+            c_step: int | None,
+            c_span: str,
+            c_cid: str,
+        ) -> None:
+            merged_override_idxs.add(chosen_idx)
+            for dup_idx, (_, d_inv, d_step, d_span, d_cid, _, _) in enumerate(
+                failure_overrides
+            ):
+                if dup_idx in merged_override_idxs:
+                    continue
+                if d_inv == c_inv and d_span == c_span and d_cid == c_cid and (
+                    c_step is None or d_step is None or d_step == c_step
+                ):
+                    merged_override_idxs.add(dup_idx)
+
+        # Pass 1: exact span_id matches take priority over call_id-only fallbacks.
+        for idx_tx, (s_inv, s_step, s_span, s_cid, s_tool) in tx_ov_meta.items():
+            if not s_span:
+                continue
+            best_ov: tuple[tuple[int, int, int], int, dict[str, Any], str, int | None, str, str] | None = None
+            for ov_idx, (_, ov_inv, ov_step, ov_span, ov_cid, ov_tool, ov_row) in enumerate(
+                failure_overrides
+            ):
+                if ov_idx in merged_override_idxs or not ov_span or ov_span != s_span:
+                    continue
+                if not _ov_compatible(
+                    ov_inv,
+                    ov_step,
+                    ov_span,
+                    ov_cid,
+                    ov_tool,
+                    s_inv=s_inv,
+                    s_step=s_step,
+                    s_span=s_span,
+                    s_cid=s_cid,
+                    s_tool=s_tool,
+                ):
+                    continue
+                score = (
+                    1 if (ov_inv and s_inv and ov_inv == s_inv) else 0,
+                    1 if (ov_cid and s_cid and ov_cid == s_cid) else 0,
+                    ov_idx,
+                )
+                if best_ov is None or score > best_ov[0]:
+                    best_ov = (score, ov_idx, ov_row, ov_inv, ov_step, ov_span, ov_cid)
+            if best_ov is not None:
+                _, ov_idx_m, ov_row_m, c_inv, c_step, c_span, c_cid = best_ov
+                key, step, inv, ended, denied, row, _ = tx_steps[idx_tx]
                 tx_steps[idx_tx] = (
                     key,
                     step,
@@ -2718,8 +2817,59 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     _merge_hook_failure_override(row, ov_row_m),
                     None,
                 )
-                merged_override_idxs.add(ov_idx_m)
-        for ov_idx, (ov_key, _, _, _, ov_row) in enumerate(failure_overrides):
+                merged_tx_idxs.add(idx_tx)
+                _consume_dups(
+                    ov_idx_m, c_inv=c_inv, c_step=c_step, c_span=c_span, c_cid=c_cid
+                )
+
+        # Pass 2: 1-to-1 call_id matches when neither span_id nor step conflicts.
+        for idx_tx, (s_inv, s_step, s_span, s_cid, s_tool) in tx_ov_meta.items():
+            if idx_tx in merged_tx_idxs or not s_cid:
+                continue
+            best_ov2: tuple[tuple[int, int, int], int, dict[str, Any], str, int | None, str, str] | None = None
+            for ov_idx, (_, ov_inv, ov_step, ov_span, ov_cid, ov_tool, ov_row) in enumerate(
+                failure_overrides
+            ):
+                if ov_idx in merged_override_idxs or not ov_cid or ov_cid != s_cid:
+                    continue
+                if not _ov_compatible(
+                    ov_inv,
+                    ov_step,
+                    ov_span,
+                    ov_cid,
+                    ov_tool,
+                    s_inv=s_inv,
+                    s_step=s_step,
+                    s_span=s_span,
+                    s_cid=s_cid,
+                    s_tool=s_tool,
+                ):
+                    continue
+                score = (
+                    1 if (ov_inv and s_inv and ov_inv == s_inv) else 0,
+                    1 if (ov_step is not None and ov_step == s_step) else 0,
+                    -ov_idx,
+                )
+                if best_ov2 is None or score > best_ov2[0]:
+                    best_ov2 = (score, ov_idx, ov_row, ov_inv, ov_step, ov_span, ov_cid)
+            if best_ov2 is not None:
+                _, ov_idx_m, ov_row_m, c_inv, c_step, c_span, c_cid = best_ov2
+                key, step, inv, ended, denied, row, _ = tx_steps[idx_tx]
+                tx_steps[idx_tx] = (
+                    key,
+                    step,
+                    inv,
+                    ended,
+                    denied,
+                    _merge_hook_failure_override(row, ov_row_m),
+                    None,
+                )
+                merged_tx_idxs.add(idx_tx)
+                _consume_dups(
+                    ov_idx_m, c_inv=c_inv, c_step=c_step, c_span=c_span, c_cid=c_cid
+                )
+
+        for ov_idx, (ov_key, _, _, _, _, _, ov_row) in enumerate(failure_overrides):
             if ov_idx not in merged_override_idxs:
                 placed.append((ov_key, ov_row))
 
