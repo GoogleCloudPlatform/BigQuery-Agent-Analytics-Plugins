@@ -1299,6 +1299,9 @@ class WiringDrainTest(exporter_tests._ExporterTestBase):
             self.server.running_gets = 0
             with self._failing_io("_unlink", 1):
                 exporter_tests._run_without_oserror(self)
+            # _run_without_oserror records backoff on self.clock.mono (1000.0);
+            # clear it before _drain below checks real time.monotonic().
+            batch_exporter._MEMORY_BACKOFF.clear()
             self.assertEqual(self._manifest()["state"], "completing")
 
         def newer() -> None:
@@ -4016,12 +4019,27 @@ class WiringCliTest(unittest.TestCase):
                 rc, found, text = checks()
                 self.assertEqual((rc, found), (0, want), text)
                 self.assertIn(f"\n  [PASS] load_completed: {detail}\n", text)
+        if not os.path.lexists(record):
+            _write_private(record, "{}")
         self._config(transport="load_job")
         self.assertEqual(checks()[:2], (0, want))
-        # The text is cleaned of terminal control characters.
+        # The text is cleaned of terminal control characters. Mock lexists rather
+        # than creating the path on disk so NTFS control-character restrictions
+        # do not block this check on Windows.
         hostile = "load\x1b[31m\x9b-completed"
-        _write_private(dest / hostile, "{}")
-        with mock.patch.object(drainer, "_LOAD_COMPLETED_FILENAME", hostile):
+        hostile_path = dest / hostile
+        hostile_str = str(hostile_path)
+        real_lexists = os.path.lexists
+
+        def fake_lexists(path: Any) -> bool:
+            if path == hostile_path or path == hostile_str:
+                return True
+            return real_lexists(path)
+
+        with (
+            mock.patch.object(drainer, "_LOAD_COMPLETED_FILENAME", hostile),
+            mock.patch.object(os.path, "lexists", side_effect=fake_lexists),
+        ):
             rc, found, text = checks()
             out = self._main("doctor", "--json")[1]
         (check,) = found
@@ -5057,7 +5075,7 @@ class TestUnlinkGuardAndFallbackConfig(unittest.TestCase):
             },
             "projects": {},
         }
-        ref, fb = resolve_both(defaults_only_cfg, base_env)
+        ref, fb = resolve_both(defaults_only_cfg, base_env, has_lock=True)
         self.assertEqual(fb.transport, "load_job")
         self.assertEqual(fb.load_job_interval_s, config.MIN_LOAD_JOB_INTERVAL_S)
         self.assertEqual(fb.load_job_max_bytes, config.HARD_LOAD_JOB_MAX_BYTES)
@@ -5077,7 +5095,7 @@ class TestUnlinkGuardAndFallbackConfig(unittest.TestCase):
                 }
             },
         }
-        ref, fb = resolve_both(global_cfg, base_env)
+        ref, fb = resolve_both(global_cfg, base_env, has_lock=True)
         self.assertEqual(fb.transport, "load_job")
         self.assertEqual(fb.load_job_interval_s, config.MAX_LOAD_JOB_INTERVAL_S)
         self.assertEqual(fb.load_job_max_bytes, config.MIN_LOAD_JOB_MAX_BYTES)
@@ -5100,6 +5118,7 @@ class TestUnlinkGuardAndFallbackConfig(unittest.TestCase):
                 "projects": {},
             },
             env_override,
+            has_lock=True,
         )
         self.assertEqual(fb.transport, "load_job")
         self.assertEqual(fb.load_job_interval_s, 900)
