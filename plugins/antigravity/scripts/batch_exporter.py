@@ -63,31 +63,35 @@ first of its files is removed.
 
 Before a pending file is sealed, or left to ``insertAll``, the rows the
 record lists are taken out of it: the file is written again without them, or
-removed when no row is left. Before it is sealed, a row whose id an earlier
-row of the same file has is taken out in the same way: the hook can put one
-event into a file twice (an import of two snapshots of one conversation), and
-one job would load both. That is done only in a file a load job carries. A
-file that goes to ``insertAll`` (a row of it cannot be encoded, or its rows
-are too many for one upload) keeps each row: a row that is refused there
-must not have taken the place of a good one. Two kinds of file are sent
-again on purpose: a replay of dead-letter files (it has a ``replayed_from``
-key) and a dead-letter file put back by hand (``quarantined_at``), also under
-the name its rows had before. From those, rows listed as ``loaded`` are always
-taken out; rows listed as ``uncertain`` go through only when the file
-authorizes that batch (it is that batch's copy or a replay of it), and are
+removed when no row is left. Before it is sealed, exact-digest duplicate rows
+in the same file are dropped, while distinct-digest rows sharing an ``event_id``
+(for example, two snapshots or a status correction for one event) are split
+into an ordered overflow sibling file so one job never loads the same event
+twice and later versions load in order. That splitting is done only in a file a
+load job carries. A file that goes to ``insertAll`` (a row of it cannot be
+encoded, or its rows are too many for one upload) keeps each row: a row that is
+refused there must not have taken the place of a good one. Two kinds of file
+are sent again on purpose: a replay of dead-letter files (it has a
+``replayed_from`` key) and a dead-letter file put back by hand
+(``quarantined_at``), also under the name its rows had before. From those,
+already-loaded rows are taken out (or, when a full-mode structural correction
+arrives after a ``metadata_only`` load, projected into a privacy-safe
+``metadata_only`` row); rows listed as ``uncertain`` go through only when the
+file authorizes that batch (it is that batch's copy or a replay of it), and are
 otherwise taken out while a copy still holds them or returned to a copy in
-``load-uncertain/`` when none does. A file marked ``dry_run`` is never changed. A file
-in which the caller keeps rows it has yet to write to dead-letter
-(``pending_dead_letters``) is never sealed and never removed: its other rows
-are screened as those of any file, and it goes to ``insertAll`` with what is
-left. Two pending files with the same row never go into one batch: the
-second waits until the record says what became of the row. A pending file
-that cannot be read, for a reason that may pass, is not left to
-``insertAll`` while the record lists rows or a batch is unfinished: it may
-hold one of those rows, and it waits until a later call reads it, with a
-back-off of its own that keeps no other file waiting. To send listed rows
-again on purpose, for example into a table that was emptied, remove
-``.load_completed.json``.
+``load-uncertain/`` when none does. Co-pending replays are ordered
+chronologically and downgrade-safe so newer ``metadata_only`` replays precede
+older non-``metadata_only`` replays for the same event. A file marked
+``dry_run`` is never changed. A file in which the caller keeps rows it has yet
+to write to dead-letter (``pending_dead_letters``) is never sealed and never
+removed: its other rows are screened as those of any file, and it goes to
+``insertAll`` with what is left. Two pending files with the same row never go
+into one batch: the second waits until the record says what became of the row.
+A pending file that cannot be read, for a reason that may pass, is not left to
+``insertAll`` while the record lists rows or a batch is unfinished: it may hold
+one of those rows, and it waits until a later call reads it, with a back-off of
+its own that keeps no other file waiting. To send listed rows again on purpose,
+for example into a table that was emptied, remove ``.load_completed.json``.
 
 A batch leaves the list when a later batch is listed and it is older than
 ``COMPLETED_KEEP_S`` seconds, or the list holds more than
@@ -120,8 +124,8 @@ when the copy was moved, replayed or removed in the meantime. Another
 version of the event (its content differs, and it is not of the same outbox
 batch) was not in that job, and its file may be the only place it is in. It
 is never taken for the sealed row: while a copy holds the event it waits in
-a file of its own in ``load-uncertain/``, with the id of the same job, and
-once none does it is sent as a new row. A copy that
+a timestamped file of its own in ``load-uncertain/`` (``lu-<ts_ns>-<32hex>.json``),
+with the id of the same job, and once none does it is sent as a new row. A copy that
 was moved to ``dead-letter/`` and waits there for a replay is not written
 over when it is moved a second time: while ``dead-letter/`` has a file of
 its name, rows that turn up go to a copy with ``-1`` (``-2``, ...) before
@@ -171,20 +175,31 @@ completed record, uncertain copies, and any in-flight batch and then left to
 ``insertAll``.
 
 Each listed file in the manifest and in ``.load_completed.json`` also carries
-an optional ``row_digests`` field (``ROW_DIGEST_HEX`` hex digits of SHA-256
-per NDJSON line, staying within version 2 with id-only fallback for older
-entries lacking it). A row is skipped as already loaded when its id matches
-and either its content digest matches or the pending file shares the same
-outbox batch prefix (the stem before ``-bNNN-<16hex>.json``), so
-``metadata_only`` outbox recovery stays exactly-once while a changed-content
-re-import from another origin loads. A row listed as ``dead_letter`` or
-``uncertain`` is told from another version of its event in the same way, and
-a batch that loaded one version ends the wait of that version only. An
-already-pending replay or
-hand-restored file bypasses a later ``uncertain`` batch only when it
-explicitly authorizes that uncertain job (its ``replayed_from`` names that
-batch's copy or its ``-N`` sibling, or it carries ``quarantined_at`` with
-that batch's ``job_id``).
+optional ``row_digests`` (``ROW_DIGEST_HEX`` hex digits of SHA-256 per NDJSON
+line), ``row_meta_digests`` (compact structural metadata digests over
+``event_type``, ``status``, error presence, and ``latency_ms``),
+``metadata_only_ids``, and ``origin_at`` fields (staying within version 2 with
+backward-compatible fallbacks for older entries lacking them). A row is skipped
+as already loaded when its id and content digest match; same-outbox-batch
+recoveries and cross-privacy duplicates follow privacy-downgrade rules so
+``metadata_only`` recovery stays exactly-once without leaking downgraded full
+payloads while changed-content re-imports from other origins still load. When a
+structural correction (changed ``row_meta_digests``) arrives after a
+``metadata_only`` load in a full-mode outbox batch or replay, it is projected
+into a privacy-safe ``metadata_only`` row (stripping full content,
+``content_parts``, raw ``error_message``, and sensitive attributes) and loaded
+or streamed instead of being dropped; a ``metadata_only`` structural correction
+after a full-mode load is kept as-is. Overflow split siblings preserve chunk
+and multi-split ordering via sequential ``.s-<seq>-<hex>.json`` suffixes (and
+compact outbox/replay/path-limit fallbacks) so split rows from chunk ``b000``
+load before chunk ``b001`` while retaining their outbox batch prefix or
+``replay-`` prefix. A row listed as ``dead_letter`` or ``uncertain`` is told
+from another version of its event in the same way, and a batch that loaded one
+version ends the wait of that version only. An already-pending replay or
+hand-restored file bypasses a later ``uncertain`` batch only when it explicitly
+authorizes that uncertain job (its ``replayed_from`` names that batch's copy or
+its ``-N`` sibling, or it carries ``quarantined_at`` with that batch's
+``job_id``).
 
 :class:`BatchPass` exposes ``rows_already_loaded`` and ``delegated_digests``
 (mapping each screened delegated file name to the SHA-256 of its screened
@@ -219,8 +234,9 @@ file.
 
 The caller holds the drainer lock, which must exclude other drainers
 (``fcntl``). This module never imports ``drainer``, ``schema``, ``sanitize``
-or ``config`` itself; ``bigquery_rest.redact_diagnostic`` loads ``sanitize``
-the first time it redacts a message.
+or ``config`` at module import time; ``bigquery_rest.redact_diagnostic`` loads
+``sanitize`` on first diagnostic redaction, and cross-privacy structural
+corrections load ``sanitize`` lazily on first ``metadata_only`` projection.
 """
 
 from __future__ import annotations
@@ -346,7 +362,16 @@ _CLEANUP_CLAIM_RE = re.compile(
 _CLEANUP_FILE_RE = re.compile(r"^cleanup-([0-9a-f]{16})-[0-9a-f]{4,16}\.json\Z", re.ASCII)
 _OUTBOX_BATCH_SUFFIX_RE = re.compile(r"^(.*)-b[0-9]+-[0-9a-f]{16}\.json\Z", re.DOTALL)
 _OUTBOX_RECOVERED_SUFFIX_RE = re.compile(r"^(.*)-r[0-9a-f]{4,16}\.json\Z", re.DOTALL)
-_OUTBOX_SPLIT_SUFFIX_RE = re.compile(r"^(.*)-s[0-9a-f]{4,16}\.json\Z", re.DOTALL)
+_OUTBOX_SPLIT_SUFFIX_RE = re.compile(
+    r"^(.*)(?:-s[0-9a-f]{4,16}|-b[0-9]+-s(?:z?[0-9]{4,})-[0-9a-f]{4,16}"
+    r"|(?:(?:-b[0-9]+-[0-9a-f]{16}|-r[0-9a-f]{4,16}|-s[0-9a-f]{4,16})\.s-(?:z?[0-9]{4,})-[0-9a-f]{4,16}))\.json\Z",
+    re.DOTALL,
+)
+_SPLIT_SEQ_SUFFIX_RE = re.compile(r"^(.*)\.s-(z?[0-9]{4,})-[0-9a-f]{4,16}\Z", re.DOTALL)
+_REPLAY_COMPACT_SPLIT_RE = re.compile(r"^replay-s-(z?[0-9]{4,})-[0-9a-f]{4,16}\Z", re.ASCII)
+_OUTBOX_BATCH_ANCHOR_RE = re.compile(
+    r"^(.+-b[0-9]+)(?:-[0-9a-f]{16}|-s(z?[0-9]{4,})-[0-9a-f]{4,16})\Z", re.DOTALL
+)
 # ``spool.quarantine_rows`` and parked ``load-uncertain/`` filenames embed
 # nanosecond timestamps as 20 decimal digits.
 _SPOOL_DL_NS_RE = re.compile(r"^dl-([0-9]{20})-[0-9]+-[0-9a-f]{8}\.json\Z", re.ASCII)
@@ -616,6 +641,8 @@ class _ListedRows:
     )
     ended_copy_origins: dict[str, tuple[float, int]] = dataclasses.field(default_factory=dict)
     loaded_legacy_prefixes: dict[str, set[str]] = dataclasses.field(default_factory=dict)
+    loaded_meta_struct_digests: dict[str, set[str]] = dataclasses.field(default_factory=dict)
+    loaded_meta_without_struct: set[str] = dataclasses.field(default_factory=set)
     loaded_non_meta_struct_digests: dict[str, set[str]] = dataclasses.field(default_factory=dict)
     loaded_non_meta_without_struct: set[str] = dataclasses.field(default_factory=set)
     loaded_metadata_only_from_replay: set[str] = dataclasses.field(default_factory=set)
@@ -1097,13 +1124,137 @@ def _asides(
     }
 
 
+def _project_metadata_only_row(row: Any, *, max_row_bytes: int = 512 * 1024) -> Any:
+    """Return a privacy-safe ``metadata_only`` copy of ``row``.
+
+    Loads ``sanitize`` lazily on first call so module import stays lightweight.
+    Fails closed (stripping ``content``, ``content_parts``, ``attributes``, and
+    raw ``error_message``) if ``sanitize`` is unavailable or raises. Preserves
+    ``event_id`` and the structural metadata hashed by :func:`_row_meta_digest`.
+    """
+    if not isinstance(row, Mapping):
+        return row
+    projected = dict(row)
+    if "content_parts" in projected:
+        projected["content_parts"] = []
+    raw_err = projected.get("error_message")
+    err_str = raw_err if isinstance(raw_err, str) and raw_err else None
+    try:
+        sanitize_mod = _import_sibling("sanitize")
+        raw_content = projected.get("content")
+        content_obj: Any = None
+        if isinstance(raw_content, str) and raw_content:
+            try:
+                parsed_content = json.loads(raw_content)
+            except (ValueError, RecursionError):
+                content_obj = {"text": raw_content}
+            else:
+                if isinstance(parsed_content, Mapping):
+                    content_obj = parsed_content
+                elif isinstance(parsed_content, str):
+                    content_obj = {"text": parsed_content}
+                elif parsed_content is not None:
+                    content_obj = {"content": parsed_content}
+        elif isinstance(raw_content, Mapping):
+            content_obj = raw_content
+        elif raw_content is not None:
+            content_obj = {"content": raw_content}
+
+        raw_attrs = projected.get("attributes")
+        attrs_obj: dict[str, Any] = {}
+        if isinstance(raw_attrs, str) and raw_attrs:
+            try:
+                parsed_attrs = json.loads(raw_attrs)
+            except (ValueError, RecursionError):
+                parsed_attrs = None
+            if isinstance(parsed_attrs, Mapping):
+                attrs_obj = dict(parsed_attrs)
+        elif isinstance(raw_attrs, Mapping):
+            attrs_obj = dict(raw_attrs)
+        attrs_obj["privacy_mode"] = "metadata_only"
+
+        filtered_content, filtered_attrs, filtered_err = sanitize_mod.apply_privacy_mode(
+            content_obj, attrs_obj, err_str, "metadata_only"
+        )
+        clean_content = (
+            None
+            if filtered_content is None
+            else sanitize_mod.sanitize_value(filtered_content, max_depth=12)
+        )
+        clean_attrs = sanitize_mod.sanitize_value(filtered_attrs, max_depth=12)
+        if not isinstance(clean_attrs, dict):
+            clean_attrs = {}
+        clean_attrs["privacy_mode"] = "metadata_only"
+        projected["content"] = (
+            None
+            if clean_content is None
+            else json.dumps(clean_content, ensure_ascii=False, separators=(",", ":"))
+        )
+        projected["attributes"] = json.dumps(
+            clean_attrs, ensure_ascii=False, separators=(",", ":")
+        )
+        projected["error_message"] = filtered_err
+        cap = max_row_bytes if _is_int(max_row_bytes) and max_row_bytes > 0 else 512 * 1024
+        fitted = sanitize_mod.fit_row_bytes(projected, cap)
+        if err_str is not None and not fitted.get("error_message"):
+            fitted["error_message"] = (
+                f"[REDACTED: {len(err_str.encode('utf-8', 'replace'))} bytes]"
+            )
+        if _row_privacy_mode(fitted) != "metadata_only":
+            fitted["attributes"] = json.dumps(
+                {"privacy_mode": "metadata_only"}, separators=(",", ":")
+            )
+        return fitted
+    except Exception:
+        projected["content"] = None
+        projected["attributes"] = json.dumps(
+            {"privacy_mode": "metadata_only"}, separators=(",", ":")
+        )
+        projected["error_message"] = (
+            f"[REDACTED: {len(err_str.encode('utf-8', 'replace'))} bytes]"
+            if err_str is not None
+            else None
+        )
+        return projected
+
+
+def _split_stem_and_seq(name: str) -> tuple[str, int, str | None, bool]:
+    """Extract ``(base_stem, next_seq, outbox_chunk_anchor, is_compact_outbox)`` for a split."""
+    stem = name[:-5] if name.endswith(".json") else name
+    replay_compact = _REPLAY_COMPACT_SPLIT_RE.match(stem)
+    if replay_compact is not None:
+        return (
+            f"{_REPLAY_PREFIX}s",
+            int(replay_compact.group(1).lstrip("z")) + 1,
+            None,
+            False,
+        )
+    match = _SPLIT_SEQ_SUFFIX_RE.match(stem)
+    if match is not None:
+        base = match.group(1)
+        next_seq = int(match.group(2).lstrip("z")) + 1
+    else:
+        base = stem
+        next_seq = 1
+    anchor_match = _OUTBOX_BATCH_ANCHOR_RE.match(base)
+    if anchor_match is not None:
+        chunk_anchor = anchor_match.group(1)
+        compact_seq = anchor_match.group(2)
+        if compact_seq is not None:
+            return base, int(compact_seq.lstrip("z")) + 1, chunk_anchor, True
+        return base, next_seq, chunk_anchor, False
+    return base, next_seq, None, False
+
+
 def _outbox_batch_prefix(name: str) -> str | None:
     """The outbox batch prefix of a deterministic spool filename, or None.
 
     Matches ``spool.enqueue_rows`` filenames ``<clean_bid>-b<idx>-<16hex>.json``,
     collision-recovered ``<clean_bid>-r<hex>.json`` copies, and split overflow
-    ``<clean_bid>-s<hex>.json`` siblings, accepting the same Unicode alphanumeric /
-    ``-`` / ``_`` alphabet up to 48 characters.
+    siblings (ordered ``<clean_bid>-b<idx>-<16hex>.s-<seq>-<hex>.json``,
+    ``<clean_bid>-b<idx>-s<seq>-<hex>.json``, ``<clean_bid>-r<hex>.s-<seq>-<hex>.json``,
+    ``<clean_bid>-s<hex>.s-<seq>-<hex>.json``, or compact ``<clean_bid>-s<hex>.json``),
+    accepting the same Unicode alphanumeric / ``-`` / ``_`` alphabet up to 48 characters.
     A cleanup claim that came back (``cleanup-<tag>-<token>.json``) is the file
     of no outbox batch, also when its tag reads as ``b<idx>``.
     """
@@ -2975,7 +3126,7 @@ class _Run:
                     rows_already_loaded=self.rows_already_loaded,
                     path=actual_path,
                 )
-            if len(kept_rows) != len(rows) or _needs_filename_origin(envelope, path.name):
+            if kept_rows != rows or _needs_filename_origin(envelope, path.name):
                 updated_env = _with_filename_origin(envelope, path.name, kept_rows)
                 return StreamingSnapshot(
                     "send",
@@ -3298,6 +3449,8 @@ class _Run:
             loaded_legacy_prefixes: dict[str, set[str]] = {}
             loaded_meta_prefixes: dict[str, set[str]] = {}
             loaded_non_meta_prefixes: dict[str, set[str]] = {}
+            loaded_meta_struct_digests: dict[str, set[str]] = {}
+            loaded_meta_without_struct: set[str] = set()
             loaded_non_meta_struct_digests: dict[str, set[str]] = {}
             loaded_non_meta_without_struct: set[str] = set()
             loaded_metadata_only: set[str] = set()
@@ -3356,6 +3509,8 @@ class _Run:
                         if entry_meta_ids:
                             loaded_metadata_only.update(entry_meta_ids)
                             if entry_digests is None:
+                                if entry_meta_digests is None:
+                                    loaded_meta_without_struct.update(entry_meta_ids)
                                 for mid in entry_meta_ids:
                                     pos = (effective_at, batch_seq)
                                     prev_pos = loaded_metadata_only_pos.get(mid)
@@ -3396,6 +3551,12 @@ class _Run:
                                             loaded_metadata_only_from_replay.add(row_id)
                                         else:
                                             loaded_metadata_only_from_replay.discard(row_id)
+                                    if entry_meta_digests is not None:
+                                        loaded_meta_struct_digests.setdefault(
+                                            row_id, set()
+                                        ).add(entry_meta_digests[idx])
+                                    else:
+                                        loaded_meta_without_struct.add(row_id)
                                     meta_prefixes = loaded_meta_prefixes.setdefault(row_id, set())
                                     if entry_prefix is not None:
                                         meta_prefixes.add(entry_prefix)
@@ -3560,6 +3721,8 @@ class _Run:
                 ended_uncertain_pos=ended_uncertain_pos,
                 ended_copy_origins=ended_copy_origins,
                 loaded_legacy_prefixes=loaded_legacy_prefixes,
+                loaded_meta_struct_digests=loaded_meta_struct_digests,
+                loaded_meta_without_struct=loaded_meta_without_struct,
                 loaded_non_meta_struct_digests=loaded_non_meta_struct_digests,
                 loaded_non_meta_without_struct=loaded_non_meta_without_struct,
                 loaded_metadata_only_from_replay=loaded_metadata_only_from_replay,
@@ -3828,8 +3991,13 @@ class _Run:
                     break
         return False, matched_pre_switch_dl
 
+    def _project_metadata_only_row(self, row: Any) -> Any:
+        raw_cap = getattr(self.cfg, "max_row_bytes", 512 * 1024)
+        cap = raw_cap if _is_int(raw_cap) and raw_cap > 0 else 512 * 1024
+        return _project_metadata_only_row(row, max_row_bytes=cap)
+
     @staticmethod
-    def _is_loaded(
+    def _loaded_disposition(
         row_id: str,
         line: bytes | None,
         pending_prefix: str | None,
@@ -3840,20 +4008,20 @@ class _Run:
         envelope: Mapping[str, Any] | None = None,
         origin_at: float | None = None,
         filename: str | None = None,
-    ) -> bool:
-        """Whether ``row_id`` from a pending file is already loaded under B-stem rules."""
+    ) -> str:
+        """Return ``"loaded"``, ``"project_metadata_only"``, or ``"keep"`` for ``row_id``."""
         if not row_id:
-            return False
+            return "keep"
         if row_id in listed.loaded_any:
-            return True
+            return "loaded"
         if line is not None and _row_digest(line) in listed.loaded_digests.get(row_id, ()):
-            return True
+            return "loaded"
         if (
             line is None
             and pending_prefix is not None
             and pending_prefix in listed.loaded_prefixes.get(row_id, ())
         ):
-            return True
+            return "loaded"
         pm = _row_privacy_mode(row)
         outbox_allowed = (
             pending_prefix is not None
@@ -3864,7 +4032,7 @@ class _Run:
             and outbox_allowed
             and pending_prefix in listed.loaded_legacy_prefixes.get(row_id, ())
         ):
-            return True
+            return "loaded"
         quarantined_at = (
             origin_at
             if origin_at is not None
@@ -3899,7 +4067,7 @@ class _Run:
                 filename=filename,
             )
             if exempt:
-                return False
+                return "keep"
             post_load_quarantined = quarantined_at is not None and (
                 quarantined_at > meta_at
                 if (matched_pre_switch_dl or row_id in listed.loaded_metadata_only_from_replay)
@@ -3916,7 +4084,15 @@ class _Run:
                 and outbox_allowed
                 and row_id in listed.loaded_metadata_only_outbox_ids
             ):
-                return True
+                known_meta_struct = listed.loaded_meta_struct_digests.get(row_id)
+                if (
+                    isinstance(row, Mapping)
+                    and row_id not in listed.loaded_meta_without_struct
+                    and known_meta_struct
+                    and _row_meta_digest(row) not in known_meta_struct
+                ):
+                    return "project_metadata_only"
+                return "loaded"
         if (
             pm == "metadata_only"
             and non_meta_at is not None
@@ -3928,7 +4104,7 @@ class _Run:
                 and known_struct
                 and _row_meta_digest(row) not in known_struct
             ):
-                return False
+                return "keep"
             exempt, matched_pre_switch_dl = _Run._matches_cross_privacy_aside(
                 row_id,
                 line,
@@ -3942,7 +4118,7 @@ class _Run:
                 filename=filename,
             )
             if exempt:
-                return False
+                return "keep"
             post_load_quarantined = quarantined_at is not None and (
                 quarantined_at > non_meta_at
                 if matched_pre_switch_dl
@@ -3959,8 +4135,37 @@ class _Run:
                 and outbox_allowed
                 and row_id in listed.loaded_non_metadata_only_outbox_ids
             ):
-                return True
-        return False
+                return "loaded"
+        return "keep"
+
+    @staticmethod
+    def _is_loaded(
+        row_id: str,
+        line: bytes | None,
+        pending_prefix: str | None,
+        listed: _ListedRows,
+        *,
+        row: Any = None,
+        on_purpose: bool = False,
+        envelope: Mapping[str, Any] | None = None,
+        origin_at: float | None = None,
+        filename: str | None = None,
+    ) -> bool:
+        """Whether ``row_id`` from a pending file is already loaded under B-stem rules."""
+        return (
+            _Run._loaded_disposition(
+                row_id,
+                line,
+                pending_prefix,
+                listed,
+                row=row,
+                on_purpose=on_purpose,
+                envelope=envelope,
+                origin_at=origin_at,
+                filename=filename,
+            )
+            == "loaded"
+        )
 
     def _set_aside_by(
         self,
@@ -4188,8 +4393,11 @@ class _Run:
         places: dict[tuple[int, bool, bool], dict[str, dict[bytes, float | None]]] = {}  # see _places
         skipped_loaded = 0
         shed_delegated = False
+        eff_rows = list(rows)
+        eff_lines = list(lines)
+        projected_any = False
         for at, row_id in enumerate(ids):
-            if self._is_loaded(
+            disp = self._loaded_disposition(
                 row_id,
                 lines[at],
                 pending_prefix,
@@ -4199,22 +4407,36 @@ class _Run:
                 envelope=envelope,
                 origin_at=origin_at,
                 filename=path.name,
-            ):
+            )
+            if disp == "loaded":
                 skipped_loaded += 1
                 continue
-            by = self._set_aside_by(row_id, lines[at], pending_prefix, row=rows[at])
+            if disp == "project_metadata_only":
+                eff_row = self._project_metadata_only_row(rows[at])
+                eff_line = ndjson_line(eff_row)
+                if eff_line is not None and _row_digest(eff_line) in listed.loaded_digests.get(
+                    row_id, ()
+                ):
+                    skipped_loaded += 1
+                    continue
+                eff_rows[at] = eff_row
+                eff_lines[at] = eff_line
+                projected_any = True
+            row = eff_rows[at]
+            line = eff_lines[at]
+            by = self._set_aside_by(row_id, line, pending_prefix, row=row)
             if by is None:
                 if (
                     delegated_texts
                     and row_id
-                    and (dest_table, row_id, _row_text(rows[at], lines[at])) in delegated_texts
+                    and (dest_table, row_id, _row_text(row, line)) in delegated_texts
                 ):
                     shed_delegated = True
                     continue
                 keep.append(at)  # in no batch, or another version of a row that failed
                 continue
             found, same = by
-            row_is_meta = _row_privacy_mode(rows[at]) == "metadata_only"
+            row_is_meta = _row_privacy_mode(row) == "metadata_only"
 
             def _authorizes_aside(cand: _Aside) -> bool:
                 if not row_is_meta and cand.metadata_only:
@@ -4242,7 +4464,7 @@ class _Run:
                         )
                     held_cand = places[where_cand].get(row_id, {})
                     min_origin = self._min_held_origin(
-                        cand.batch, cand.entry, row_id, rows[at], incoming_at=incoming_at
+                        cand.batch, cand.entry, row_id, row, incoming_at=incoming_at
                     )
                     if _held_matches_provenance(held_cand, row_text, min_origin):
                         return True, None
@@ -4282,7 +4504,7 @@ class _Run:
             if found.batch["outcome"] != "uncertain":
                 if on_purpose:
                     already_held, blocking = _unauthorized_uncertain_blocker(
-                        _row_text(rows[at], lines[at])
+                        _row_text(row, line)
                     )
                     if already_held:
                         continue
@@ -4290,12 +4512,12 @@ class _Run:
                         if _defer_instead_of_park(blocking):
                             taken.update(r_id for r_id in ids if r_id)
                             return _DEFERRED
-                        follow.append(_Turned(row_id, rows[at], lines[at], blocking, joins=False))
+                        follow.append(_Turned(row_id, row, line, blocking, joins=False))
                         continue
                     if (
                         delegated_texts
                         and row_id
-                        and (dest_table, row_id, _row_text(rows[at], lines[at])) in delegated_texts
+                        and (dest_table, row_id, _row_text(row, line)) in delegated_texts
                     ):
                         shed_delegated = True
                         continue
@@ -4307,7 +4529,7 @@ class _Run:
                 if each.batch["outcome"] == "uncertain"
             ):
                 already_held, blocking = _unauthorized_uncertain_blocker(
-                    _row_text(rows[at], lines[at])
+                    _row_text(row, line)
                 )
                 if already_held:
                     continue
@@ -4315,19 +4537,19 @@ class _Run:
                     if _defer_instead_of_park(blocking):
                         taken.update(r_id for r_id in ids if r_id)
                         return _DEFERRED
-                    follow.append(_Turned(row_id, rows[at], lines[at], blocking, joins=False))
+                    follow.append(_Turned(row_id, row, line, blocking, joins=False))
                     continue
                 if (
                     delegated_texts
                     and row_id
-                    and (dest_table, row_id, _row_text(rows[at], lines[at])) in delegated_texts
+                    and (dest_table, row_id, _row_text(row, line)) in delegated_texts
                 ):
                     shed_delegated = True
                     continue
                 keep.append(at)
                 continue
-            turned = _Turned(row_id, rows[at], lines[at], found)
-            if found.late and found.has_place_for(lines[at], pending_prefix, row=rows[at]):
+            turned = _Turned(row_id, row, line, found)
+            if found.late and found.has_place_for(line, pending_prefix, row=row):
                 follow.append(turned)
                 continue
             # A row the hook wrote again is not looked for in the pending files.
@@ -4342,7 +4564,7 @@ class _Run:
                 )
             held = places[where].get(row_id, {})
             same_min_origin = self._min_held_origin(
-                found.batch, found.entry, row_id, rows[at], incoming_at=incoming_at
+                found.batch, found.entry, row_id, row, incoming_at=incoming_at
             )
             if _held_matches_provenance(held, turned.text, same_min_origin):
                 continue
@@ -4368,7 +4590,7 @@ class _Run:
                         )
                     held_cand = places[where_cand].get(row_id, {})
                     cand_min_origin = self._min_held_origin(
-                        cand.batch, cand.entry, row_id, rows[at], incoming_at=incoming_at
+                        cand.batch, cand.entry, row_id, row, incoming_at=incoming_at
                     )
                     if _held_matches_provenance(held_cand, turned.text, cand_min_origin):
                         already_held = True
@@ -4393,7 +4615,7 @@ class _Run:
                                 places[where_meta].get(row_id, set()) or cand.late
                             )
                         else:
-                            has_blocker = bool(held_cand or cand.late or lines[at] is None)
+                            has_blocker = bool(held_cand or cand.late or line is None)
                         if has_blocker:
                             blocking_cand = cand
                 if already_held:
@@ -4407,19 +4629,19 @@ class _Run:
                     if (
                         delegated_texts
                         and row_id
-                        and (dest_table, row_id, _row_text(rows[at], lines[at])) in delegated_texts
+                        and (dest_table, row_id, _row_text(row, line)) in delegated_texts
                     ):
                         shed_delegated = True
                         continue
                     keep.append(at)  # every uncertain row was dealt with: this version is a new row
         overflow: list[int] = []
-        if sealing and _loadable([lines[at] for at in keep]):
+        if sealing and _loadable([eff_lines[at] for at in keep]):
             seen_ids: set[str] = set()  # the ids of the rows kept so far
             seen_keys: set[tuple[str, str]] = set()
             once: list[int] = []
             for at in keep:
                 row_id = ids[at]
-                line = lines[at]
+                line = eff_lines[at]
                 assert line is not None
                 key = (row_id, _row_digest(line))
                 if key in seen_keys:
@@ -4433,22 +4655,22 @@ class _Run:
                     overflow.append(at)
             keep = once
         defer_after_rewrite: Any = None
-        if sealing and keep and _loadable([lines[at] for at in keep]):
+        if sealing and keep and _loadable([eff_lines[at] for at in keep]):
             if taken and any(ids[at] and ids[at] in taken for at in keep):
                 taken.update(ids[at] for at in keep if ids[at])
-                if not shed_delegated:
+                if not shed_delegated and not projected_any:
                     return _DEFERRED
                 defer_after_rewrite = _DEFERRED
             elif remaining_bytes is not None:
-                part_bytes = sum(len(lines[at]) for at in keep if lines[at] is not None)
+                part_bytes = sum(len(eff_lines[at]) for at in keep if eff_lines[at] is not None)
                 if part_bytes > remaining_bytes:
-                    if not shed_delegated:
+                    if not shed_delegated and not projected_any:
                         return _BATCH_FULL
                     defer_after_rewrite = _BATCH_FULL
         if defer_after_rewrite is not None and overflow:
             keep = sorted(keep + overflow)
             overflow = []
-        if len(keep) == len(rows) and not needs_origin:
+        if len(keep) == len(rows) and not needs_origin and not projected_any:
             return path, rows, lines, ids
         followed = 0
         if follow:
@@ -4462,7 +4684,7 @@ class _Run:
                 return self._changed()
             except OSError:
                 src_st = None
-            overflow_rows = [rows[at] for at in overflow]
+            overflow_rows = [eff_rows[at] for at in overflow]
 
             def _create_split() -> tuple[Path, bool]:
                 split_path, created = self._write_split_pending(
@@ -4473,7 +4695,7 @@ class _Run:
 
             create_split = _create_split
         stays = bool(envelope.get("pending_dead_letters"))
-        left = [rows[at] for at in keep]
+        left = [eff_rows[at] for at in keep]
         published_path = path
         if keep or stays:
             rewritten_env = _with_filename_origin(envelope, path.name, left)
@@ -4550,7 +4772,7 @@ class _Run:
             return _DeferredPath(published_path)
         if defer_after_rewrite is _BATCH_FULL:
             return _BatchFullPath(published_path)
-        return published_path, left, [lines[at] for at in keep], [ids[at] for at in keep]
+        return published_path, left, [eff_lines[at] for at in keep], [ids[at] for at in keep]
 
     def _write_split_pending(
         self,
@@ -4573,29 +4795,74 @@ class _Run:
         digest = hashlib.sha256(payload).hexdigest()
         outbox_prefix = _outbox_batch_prefix(path.name)
         is_replay = on_purpose or (outbox_prefix is None and path.name.startswith(_REPLAY_PREFIX))
+        base, next_seq, chunk_anchor, is_compact_outbox = _split_stem_and_seq(path.name)
+        seq_tag = f"{next_seq:04d}" if next_seq < 10000 else f"z{next_seq:08d}"
+        base_stem = (
+            base.encode("utf-8", "surrogatepass")[:160].decode("utf-8", "ignore") or "s"
+        )
         if is_replay:
-            candidates = [
-                f"{_REPLAY_PREFIX}s-{digest[:16]}.json",
-                f"{_REPLAY_PREFIX}s-{digest[:8]}.json",
-                f"{_REPLAY_PREFIX}s-{digest[:4]}.json",
-            ]
-        elif outbox_prefix is not None:
-            candidates = [
-                f"{outbox_prefix}-s{digest[:16]}.json",
-                f"{outbox_prefix}-s{digest[:8]}.json",
-                f"{outbox_prefix}-s{digest[:4]}.json",
-                f"s-{digest[:8]}.json",
-                f"s-{digest[:4]}.json",
-            ]
-        else:
-            stem = path.name[:-5] if path.name.endswith(".json") else path.name
-            base_stem = (
-                stem.encode("utf-8", "surrogatepass")[:160].decode("utf-8", "ignore") or "s"
+            candidates = []
+            replay_base: str | None = None
+            raw_stem = path.name[:-5] if path.name.endswith(".json") else path.name
+            if (
+                outbox_prefix is None
+                and path.name.startswith(_REPLAY_PREFIX)
+                and _REPLAY_COMPACT_SPLIT_RE.match(raw_stem) is None
+            ):
+                clipped = base.encode("utf-8", "surrogatepass")[:160].decode("utf-8", "ignore")
+                if clipped.startswith(_REPLAY_PREFIX):
+                    replay_base = clipped
+            if replay_base is not None:
+                for cand in (
+                    f"{replay_base}.s-{seq_tag}-{digest[:16]}.json",
+                    f"{replay_base}.s-{seq_tag}-{digest[:8]}.json",
+                    f"{replay_base}.s-{seq_tag}-{digest[:4]}.json",
+                ):
+                    if _outbox_batch_prefix(cand) is None:
+                        candidates.append(cand)
+            candidates.extend(
+                (
+                    f"{_REPLAY_PREFIX}s-{seq_tag}-{digest[:16]}.json",
+                    f"{_REPLAY_PREFIX}s-{seq_tag}-{digest[:8]}.json",
+                    f"{_REPLAY_PREFIX}s-{seq_tag}-{digest[:4]}.json",
+                    f"{_REPLAY_PREFIX}s-{digest[:16]}.json",
+                    f"{_REPLAY_PREFIX}s-{digest[:8]}.json",
+                    f"{_REPLAY_PREFIX}s-{digest[:4]}.json",
+                )
             )
+        elif outbox_prefix is not None:
+            candidates = []
+            if not is_compact_outbox:
+                candidates.extend(
+                    (
+                        f"{base}.s-{seq_tag}-{digest[:16]}.json",
+                        f"{base}.s-{seq_tag}-{digest[:8]}.json",
+                        f"{base}.s-{seq_tag}-{digest[:4]}.json",
+                    )
+                )
+            if chunk_anchor is not None:
+                if is_compact_outbox:
+                    candidates.append(f"{chunk_anchor}-s{seq_tag}-{digest[:16]}.json")
+                candidates.extend(
+                    (
+                        f"{chunk_anchor}-s{seq_tag}-{digest[:8]}.json",
+                        f"{chunk_anchor}-s{seq_tag}-{digest[:4]}.json",
+                    )
+                )
+            candidates.extend(
+                (
+                    f"{outbox_prefix}-s{digest[:16]}.json",
+                    f"{outbox_prefix}-s{digest[:8]}.json",
+                    f"{outbox_prefix}-s{digest[:4]}.json",
+                    f"s-{digest[:8]}.json",
+                    f"s-{digest[:4]}.json",
+                )
+            )
+        else:
             candidates = [
-                f"{base_stem}.s-{digest[:16]}.json",
-                f"{base_stem}.s-{digest[:8]}.json",
-                f"{base_stem}.s-{digest[:4]}.json",
+                f"{base_stem}.s-{seq_tag}-{digest[:16]}.json",
+                f"{base_stem}.s-{seq_tag}-{digest[:8]}.json",
+                f"{base_stem}.s-{seq_tag}-{digest[:4]}.json",
                 f"s-{digest[:8]}.json",
                 f"s-{digest[:4]}.json",
             ]
@@ -4624,19 +4891,36 @@ class _Run:
             return target, True
         for _ in range(8):
             if is_replay:
-                random_names: tuple[str, ...] = (
-                    f"{_REPLAY_PREFIX}s-{secrets.token_hex(4)}.json",
-                    f"{_REPLAY_PREFIX}s-{secrets.token_hex(2)}.json",
+                rand_list: list[str] = []
+                if replay_base is not None:
+                    cand = f"{replay_base}.s-{seq_tag}-{secrets.token_hex(4)}.json"
+                    if _outbox_batch_prefix(cand) is None:
+                        rand_list.append(cand)
+                rand_list.extend(
+                    (
+                        f"{_REPLAY_PREFIX}s-{seq_tag}-{secrets.token_hex(4)}.json",
+                        f"{_REPLAY_PREFIX}s-{secrets.token_hex(4)}.json",
+                        f"{_REPLAY_PREFIX}s-{secrets.token_hex(2)}.json",
+                    )
                 )
+                random_names: tuple[str, ...] = tuple(rand_list)
             elif outbox_prefix is not None:
-                random_names = (
-                    f"{outbox_prefix}-s{secrets.token_hex(4)}.json",
-                    f"s-{secrets.token_hex(4)}.json",
-                    f"s-{secrets.token_hex(2)}.json",
+                rand_list = []
+                if not is_compact_outbox:
+                    rand_list.append(f"{base}.s-{seq_tag}-{secrets.token_hex(4)}.json")
+                if chunk_anchor is not None:
+                    rand_list.append(f"{chunk_anchor}-s{seq_tag}-{secrets.token_hex(4)}.json")
+                rand_list.extend(
+                    (
+                        f"{outbox_prefix}-s{secrets.token_hex(4)}.json",
+                        f"s-{secrets.token_hex(4)}.json",
+                        f"s-{secrets.token_hex(2)}.json",
+                    )
                 )
+                random_names = tuple(rand_list)
             else:
                 random_names = (
-                    f"{base_stem}.s-{secrets.token_hex(4)}.json",
+                    f"{base_stem}.s-{seq_tag}-{secrets.token_hex(4)}.json",
                     f"s-{secrets.token_hex(4)}.json",
                     f"s-{secrets.token_hex(2)}.json",
                 )
@@ -5099,7 +5383,7 @@ class _Run:
             return None, actual_path.name
         final_raw = (
             _envelope_bytes(_with_filename_origin(envelope, path.name, kept_rows))
-            if (len(kept_rows) != len(rows) or _needs_filename_origin(envelope, path.name))
+            if (kept_rows != rows or _needs_filename_origin(envelope, path.name))
             else raw
         )
         self.delegated_digests[actual_path.name] = hashlib.sha256(final_raw).hexdigest()
@@ -5698,7 +5982,7 @@ class _Run:
         for row, line, row_id in zip(env_rows, row_lines, row_ids):
             if not row_id:
                 continue
-            if self._is_loaded(
+            disp = self._loaded_disposition(
                 row_id,
                 line,
                 pending_prefix,
@@ -5708,8 +5992,14 @@ class _Run:
                 envelope=envelope,
                 origin_at=origin_at,
                 filename=path.name,
-            ):
+            )
+            if disp == "loaded":
                 continue
+            if disp == "project_metadata_only":
+                row = self._project_metadata_only_row(row)
+                line = ndjson_line(row)
+                if line is not None and _row_digest(line) in listed.loaded_digests.get(row_id, ()):
+                    continue
             by = self._set_aside_by(row_id, line, pending_prefix, row=row)
             if by is not None:
                 found, _same = by
@@ -7210,7 +7500,7 @@ class _Run:
             for row, line, row_id in zip(rows, lines, _row_ids(destination, rows, lines)):
                 if row_id not in wanted:
                     continue
-                if self._is_loaded(
+                disp = self._loaded_disposition(
                     row_id,
                     line,
                     pending_prefix,
@@ -7218,8 +7508,16 @@ class _Run:
                     row=row,
                     envelope=envelope,
                     filename=name,
-                ):
+                )
+                if disp == "loaded":
                     continue
+                if disp == "project_metadata_only":
+                    row = self._project_metadata_only_row(row)
+                    line = ndjson_line(row)
+                    if line is not None and _row_digest(line) in listed.loaded_digests.get(
+                        row_id, ()
+                    ):
+                        continue
                 if not any(
                     found.has_place_for(line, pending_prefix, row=row)
                     for found in wanted[row_id]
