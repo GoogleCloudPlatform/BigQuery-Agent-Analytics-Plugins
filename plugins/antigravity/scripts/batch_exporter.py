@@ -983,7 +983,7 @@ def _norm_latency_meta(value: Any) -> Any:
         except (ValueError, RecursionError):
             return value
     if isinstance(value, Mapping):
-        return {k: value[k] for k in sorted(value) if isinstance(k, str)}
+        return {k: value[k] for k in sorted(k for k in value if isinstance(k, str))}
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
@@ -1256,7 +1256,7 @@ def _held_matches_provenance(
     if min_origin_at is None:
         return True
     best_origin = held_texts[row_text]
-    return best_origin is None or best_origin >= min_origin_at
+    return best_origin is not None and best_origin >= min_origin_at
 
 
 def _envelope_quarantined_at(
@@ -2051,8 +2051,10 @@ def _move_aside(
     dst = dest_dir / _claim_name(filename, cleanup_tag=cleanup_tag)
     try:
         os.replace(str(src), str(dst))
-    except FileNotFoundError:
-        if not os.path.lexists(src):
+    except OSError as exc:
+        if not (isinstance(exc, FileNotFoundError) or exc.errno == errno.ENAMETOOLONG):
+            raise
+        if isinstance(exc, FileNotFoundError) and not os.path.lexists(src):
             return None
         if cleanup_tag is not None:
             fallback_names: list[str] = [
@@ -2072,14 +2074,17 @@ def _move_aside(
                     f"{_REPLAY_PREFIX}r-{secrets.token_hex(2)}.json"
                 )
             fallback_names.append(f"{CLAIM_PREFIX}{secrets.token_hex(4)}")
+        dst_len = len(dst.name.encode("utf-8", "surrogatepass"))
         for fallback_name in fallback_names:
-            if len(fallback_name) >= len(dst.name):
+            if len(fallback_name.encode("utf-8", "surrogatepass")) >= dst_len:
                 continue
             fallback_dst = dest_dir / fallback_name
             try:
                 os.replace(str(src), str(fallback_dst))
-            except FileNotFoundError:
-                if not os.path.lexists(src):
+            except OSError as exc2:
+                if not (isinstance(exc2, FileNotFoundError) or exc2.errno == errno.ENAMETOOLONG):
+                    raise
+                if isinstance(exc2, FileNotFoundError) and not os.path.lexists(src):
                     return None
                 continue
             return fallback_dst
@@ -2176,15 +2181,22 @@ def _give_back(claim: Path, target_name: str, *, cleanup_tag: str | None = None)
             if not os.path.lexists(claim):
                 raise
         except OSError as exc:
-            if exc.errno not in _LINK_UNSUPPORTED_ERRNOS and os.name != "nt":
+            if (
+                exc.errno not in _LINK_UNSUPPORTED_ERRNOS
+                and exc.errno != errno.ENAMETOOLONG
+                and os.name != "nt"
+            ):
                 raise
             if os.name == "nt":
                 try:
                     os.rename(str(claim), str(preferred))
                 except FileExistsError:
                     pass
-                except FileNotFoundError:
-                    if not os.path.lexists(claim):
+                except OSError as exc2:
+                    if isinstance(exc2, FileNotFoundError):
+                        if not os.path.lexists(claim):
+                            raise
+                    elif exc2.errno != errno.ENAMETOOLONG:
                         raise
                 else:
                     _spool._fsync_dir(dest)
@@ -2216,14 +2228,15 @@ def _give_back(claim: Path, target_name: str, *, cleanup_tag: str | None = None)
             os.rename(str(claim), str(fresh))
         except FileExistsError:
             continue
-        except FileNotFoundError:
-            if os.path.lexists(claim):
-                if cleanup_tag is not None and compact == 0:
-                    compact = 1
-                    continue
-                if cleanup_tag is None and compact < 2:
-                    compact += 1
-                    continue
+        except OSError as exc:
+            if isinstance(exc, FileNotFoundError) or exc.errno == errno.ENAMETOOLONG:
+                if os.path.lexists(claim):
+                    if cleanup_tag is not None and compact == 0:
+                        compact = 1
+                        continue
+                    if cleanup_tag is None and compact < 2:
+                        compact += 1
+                        continue
             raise
         _spool._fsync_dir(dest)
         return fresh
@@ -3349,7 +3362,10 @@ class _Run:
                                 if legacy_prefixes:
                                     row_prefixes.update(legacy_prefixes)
                                 effective_seq = (
-                                    aside_origin_seq.get((row_id, digest, effective_at), -1)
+                                    aside_origin_seq.get(
+                                        (row_id, digest, effective_at),
+                                        batch_seq if row_id in entry_meta_ids else -1,
+                                    )
                                     if has_origin
                                     else batch_seq
                                 )
@@ -3403,7 +3419,8 @@ class _Run:
                                 if has_entry_origin
                                 else batch_seq
                             )
-                            aside_origin_seq.setdefault((row_id, digest, effective_at), orig_s)
+                            if orig_s >= 0:
+                                aside_origin_seq.setdefault((row_id, digest, effective_at), orig_s)
                             prev_rs = row_origin_seqs.get(row_id)
                             row_origin_seqs[row_id] = (
                                 orig_s if prev_rs is None else min(prev_rs, orig_s)
@@ -3420,14 +3437,10 @@ class _Run:
                         if batch["outcome"] == "uncertain"
                         else _dead_letter_name(entry)
                     )
+                    cand_origin = (effective_at, min_entry_seq)
                     prev_origin = ended_copy_origins.get(copy_base)
-                    if prev_origin is None:
-                        ended_copy_origins[copy_base] = (effective_at, min_entry_seq)
-                    else:
-                        ended_copy_origins[copy_base] = (
-                            min(prev_origin[0], effective_at),
-                            min(prev_origin[1], min_entry_seq),
-                        )
+                    if prev_origin is None or cand_origin < prev_origin:
+                        ended_copy_origins[copy_base] = cand_origin
                     for row_id, found in _asides(
                         batch,
                         entry,
@@ -3439,15 +3452,21 @@ class _Run:
                         if batch["outcome"] == "uncertain":
                             by_job = ended_uncertain_pos.setdefault(row_id, {})
                             prev_u = by_job.get(batch["job_id"])
-                            by_job[batch["job_id"]] = (
-                                effective_at if prev_u is None else min(prev_u[0], effective_at),
-                                found.origin_seq
-                                if prev_u is None
-                                else min(prev_u[1], found.origin_seq),
-                                found.metadata_only
-                                if prev_u is None
-                                else (prev_u[2] and found.metadata_only),
-                            )
+                            if prev_u is None:
+                                by_job[batch["job_id"]] = (
+                                    effective_at,
+                                    found.origin_seq,
+                                    found.metadata_only,
+                                )
+                            else:
+                                best_at, best_seq = min(
+                                    (prev_u[0], prev_u[1]), (effective_at, found.origin_seq)
+                                )
+                                by_job[batch["job_id"]] = (
+                                    best_at,
+                                    best_seq,
+                                    prev_u[2] and found.metadata_only,
+                                )
 
             def is_over(row_id: str, found: _Aside) -> bool:
                 if row_id in loaded_any:
@@ -3537,11 +3556,8 @@ class _Run:
         """
         if envelope is None:
             return None, -1
-        times: list[float] = []
-        seqs: list[int] = []
         q_at = _envelope_quarantined_at(envelope, filename=filename)
-        if q_at is not None:
-            times.append(q_at)
+        best_copy: tuple[float, int] | None = None
         sources = _envelope_replay_sources(envelope, filename=filename)
         if sources and self.ended:
             copy_origins = self._listed_rows().ended_copy_origins
@@ -3549,10 +3565,13 @@ class _Run:
                 base = _copy_base_name(source)
                 if base is not None:
                     origin = copy_origins.get(base)
-                    if origin is not None:
-                        times.append(origin[0])
-                        seqs.append(origin[1])
-        return (min(times) if times else None), (min(seqs) if seqs else -1)
+                    if origin is not None and (best_copy is None or origin < best_copy):
+                        best_copy = origin
+        if best_copy is None:
+            return q_at, -1
+        if q_at is not None and q_at < best_copy[0]:
+            return q_at, -1
+        return best_copy
 
     @staticmethod
     def _matches_cross_privacy_aside(
@@ -3822,7 +3841,7 @@ class _Run:
         non_meta_at = listed.loaded_non_metadata_only_at.get(row_id)
         non_meta_seq = listed.loaded_non_metadata_only_seq.get(row_id, -1)
         latest_is_meta = meta_at is not None and (
-            non_meta_at is None or (meta_at, meta_seq) > (non_meta_at, non_meta_seq)
+            non_meta_at is None or (meta_at, meta_seq) >= (non_meta_at, non_meta_seq)
         )
         latest_is_non_meta = non_meta_at is not None and (
             meta_at is None or (non_meta_at, non_meta_seq) > (meta_at, meta_seq)
@@ -4938,12 +4957,9 @@ class _Run:
                     by_text = places.setdefault(row_id, {})
                     if text not in by_text:
                         by_text[text] = copy_origin
-                    else:
+                    elif copy_origin is not None:
                         prev = by_text[text]
-                        if prev is None or copy_origin is None:
-                            by_text[text] = None
-                        else:
-                            by_text[text] = max(prev, copy_origin)
+                        by_text[text] = copy_origin if prev is None else max(prev, copy_origin)
         return places
 
     def _changed(self) -> None:
