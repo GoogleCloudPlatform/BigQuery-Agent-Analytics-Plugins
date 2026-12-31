@@ -225,10 +225,12 @@ the first time it redacts a message.
 
 from __future__ import annotations
 
+import bisect
 import collections
 import dataclasses
 import errno
 import hashlib
+import heapq
 import importlib
 import json
 import math
@@ -347,6 +349,9 @@ _OUTBOX_SPLIT_SUFFIX_RE = re.compile(r"^(.*)-s[0-9a-f]{4,16}\.json\Z", re.DOTALL
 # nanosecond timestamps as 20 decimal digits.
 _SPOOL_DL_NS_RE = re.compile(r"^dl-([0-9]{20})-[0-9]+-[0-9a-f]{8}\.json\Z", re.ASCII)
 _PARKED_LU_NS_RE = re.compile(r"^lu-([0-9]{20})-[0-9a-f]{32}\.json\Z", re.ASCII)
+_NUMBERED_COPY_BASE_RE = re.compile(
+    r"^((?:dl|lu)-[0-9a-f]{32})(?:-[0-9]*[1-9][0-9]*)?\.json\Z", re.ASCII
+)
 # Error text that metadata_only already reduced to codes and a byte count.
 _FILTERED_ERROR_RE = re.compile(
     r"(?:(?:error_code|exit_code)=-?[0-9]+ )*\[REDACTED: [0-9]+ bytes\]"
@@ -579,7 +584,10 @@ class _ListedRows:
     loaded_metadata_only_seq: dict[str, int] = dataclasses.field(default_factory=dict)
     loaded_non_metadata_only_seq: dict[str, int] = dataclasses.field(default_factory=dict)
     loaded_non_metadata_only_outbox_ids: set[str] = dataclasses.field(default_factory=set)
-    ended_uncertain_seq: dict[str, dict[str, int]] = dataclasses.field(default_factory=dict)
+    ended_uncertain_pos: dict[str, dict[str, tuple[float, int]]] = dataclasses.field(
+        default_factory=dict
+    )
+    ended_copy_origins: dict[str, tuple[float, int]] = dataclasses.field(default_factory=dict)
 
 
 def _is_int(value: Any) -> bool:
@@ -1043,6 +1051,14 @@ def _is_numbered_copy_name(candidate: Any, base: str) -> bool:
             and suffix.strip("0") != ""
         )
     return False
+
+
+def _copy_base_name(candidate: Any) -> str | None:
+    """Normalize a ``dl-/lu-<32hex>[-<posint>].json`` copy name to its base name."""
+    if not isinstance(candidate, str) or len(candidate) > 255:
+        return None
+    match = _NUMBERED_COPY_BASE_RE.match(candidate)
+    return f"{match.group(1)}.json" if match is not None else None
 
 
 def _is_uncertain_copy_name(replayed_from: Any, entry: Mapping[str, Any], job_id: str) -> bool:
@@ -3018,7 +3034,8 @@ class _Run:
             loaded_metadata_only_pos: dict[str, tuple[float, int]] = {}
             loaded_non_metadata_only_pos: dict[str, tuple[float, int]] = {}
             aside_origin_seq: dict[tuple[str, str, float], int] = {}
-            ended_uncertain_seq: dict[str, dict[str, int]] = {}
+            ended_uncertain_pos: dict[str, dict[str, tuple[float, int]]] = {}
+            ended_copy_origins: dict[str, tuple[float, int]] = {}
             loaded_file_hashes: set[tuple[str, str]] = set()
             seen_digest_prefixes: dict[tuple[str, str], set[str]] = {}
             seen_legacy_file_prefixes: dict[tuple[str, str], set[str]] = {}
@@ -3080,7 +3097,7 @@ class _Run:
                                 if legacy_prefixes:
                                     row_prefixes.update(legacy_prefixes)
                                 effective_seq = (
-                                    aside_origin_seq.get((row_id, digest, effective_at), batch_seq)
+                                    aside_origin_seq.get((row_id, digest, effective_at), -1)
                                     if has_origin
                                     else batch_seq
                                 )
@@ -3110,13 +3127,29 @@ class _Run:
                                     if legacy_prefixes:
                                         non_meta_prefixes.update(legacy_prefixes)
                         continue
+                    copy_base = (
+                        _uncertain_name(entry, batch["job_id"])
+                        if batch["outcome"] == "uncertain"
+                        else _dead_letter_name(entry)
+                    )
+                    prev_origin = ended_copy_origins.get(copy_base)
+                    if prev_origin is None:
+                        ended_copy_origins[copy_base] = (completed_at, batch_seq)
+                    else:
+                        ended_copy_origins[copy_base] = (
+                            min(prev_origin[0], completed_at),
+                            min(prev_origin[1], batch_seq),
+                        )
                     if entry_digests is not None:
                         for row_id, digest in zip(ids, entry_digests):
                             aside_origin_seq.setdefault((row_id, digest, effective_at), batch_seq)
                     for row_id, found in _asides(batch, entry, batch_seq=batch_seq).items():
                         aside.setdefault(row_id, []).append(found)
                         if batch["outcome"] == "uncertain":
-                            ended_uncertain_seq.setdefault(row_id, {})[batch["job_id"]] = batch_seq
+                            ended_uncertain_pos.setdefault(row_id, {})[batch["job_id"]] = (
+                                completed_at,
+                                batch_seq,
+                            )
 
             def is_over(row_id: str, found: _Aside) -> bool:
                 if row_id in loaded_any:
@@ -3182,7 +3215,8 @@ class _Run:
                 loaded_metadata_only_seq=loaded_metadata_only_seq,
                 loaded_non_metadata_only_seq=loaded_non_metadata_only_seq,
                 loaded_non_metadata_only_outbox_ids=loaded_non_metadata_only_outbox_ids,
-                ended_uncertain_seq=ended_uncertain_seq,
+                ended_uncertain_pos=ended_uncertain_pos,
+                ended_copy_origins=ended_copy_origins,
             )
         return self.ended_rows
 
@@ -3205,25 +3239,14 @@ class _Run:
             times.append(q_at)
         sources = _envelope_replay_sources(envelope)
         if sources and self.ended:
-            for batch_seq, batch in enumerate(self.ended):
-                outcome = batch["outcome"]
-                if outcome == "loaded":
-                    continue
-                completed_at = float(batch["completed_at"])
-                job_id = batch["job_id"]
-                for entry in batch["files"]:
-                    if outcome == "uncertain":
-                        matched = any(
-                            _is_uncertain_copy_name(source, entry, job_id)
-                            for source in sources
-                        )
-                    else:
-                        matched = any(
-                            _is_dead_letter_copy_name(source, entry) for source in sources
-                        )
-                    if matched:
-                        times.append(completed_at)
-                        seqs.append(batch_seq)
+            copy_origins = self._listed_rows().ended_copy_origins
+            for source in sources:
+                base = _copy_base_name(source)
+                if base is not None:
+                    origin = copy_origins.get(base)
+                    if origin is not None:
+                        times.append(origin[0])
+                        seqs.append(origin[1])
         return (min(times) if times else None), (min(seqs) if seqs else -1)
 
     @staticmethod
@@ -3234,55 +3257,105 @@ class _Run:
         envelope: Mapping[str, Any] | None,
         listed: _ListedRows,
         *,
+        cross_mode_at: float | None = None,
         cross_mode_seq: int | None,
+        quarantined_at: float | None = None,
         row: Any = None,
     ) -> tuple[bool, bool]:
         """Return ``(exempt, matched_pre_switch_dead_letter)`` for cross-privacy dedup.
 
-        Active unresolved ``uncertain`` entries are always exempt so operator-released
-        copies can resolve them. ``dead_letter`` entries and resolved (post-``is_over``)
-        ``uncertain`` jobs referenced via ``replayed_job_ids`` / ``job_id`` are exempt
-        only when they postdate ``cross_mode_seq`` so pre-switch dead-letters remain
-        suppressed across a privacy downgrade.
+        Active unresolved primary ``uncertain`` copies are always exempt so
+        operator-released copies can resolve them. ``dead_letter`` entries and
+        resolved (post-``is_over``) ``uncertain`` jobs referenced via ``job_id``
+        or ``replayed_job_ids`` are exempt only when they postdate the loaded
+        cross-mode watermark (preserving legacy un-timestamped ``lu-<32hex>``
+        parked siblings while suppressing pre-downgrade timestamped parked rows).
         """
         digest = _row_digest(line) if line is not None else None
         sources = _envelope_replay_sources(envelope) if envelope is not None else ()
         matched_pre_switch_dl = False
         for found in listed.aside.get(row_id, ()):
-            matches = (
+            is_uncertain = found.batch["outcome"] == "uncertain"
+            primary_match = (
                 digest is not None and found.digests is not None and digest in found.digests
             ) or (found.digests is None and found.lists(line, pending_prefix, row=row))
-            is_uncertain = found.batch["outcome"] == "uncertain"
-            if not matches and envelope is not None:
+            if not primary_match and envelope is not None:
                 if is_uncertain:
-                    matches = _authorizes_uncertain(envelope, found.batch, found.entry)
+                    found_job_id = found.batch["job_id"]
+                    primary_match = any(
+                        _is_uncertain_copy_name(source, found.entry, found_job_id)
+                        for source in sources
+                    ) or (
+                        "quarantined_at" in envelope
+                        and envelope.get("job_id") == found_job_id
+                        and envelope.get("rows_sha256") == found.entry["rows_sha256"]
+                    )
+                    if not primary_match and _authorizes_uncertain(
+                        envelope, found.batch, found.entry
+                    ):
+                        if (
+                            quarantined_at is None
+                            or cross_mode_at is None
+                            or quarantined_at >= cross_mode_at
+                        ):
+                            return True, False
+                        continue
                 else:
-                    matches = any(_is_dead_letter_copy_name(source, found.entry) for source in sources)
-            if not matches:
+                    primary_match = any(
+                        _is_dead_letter_copy_name(source, found.entry) for source in sources
+                    )
+            if not primary_match:
                 continue
             if is_uncertain:
                 return True, False
-            if cross_mode_seq is None or found.batch_seq > cross_mode_seq:
+            found_at = float(found.batch["completed_at"])
+            if (
+                cross_mode_at is None
+                or found_at > cross_mode_at
+                or (
+                    found_at == cross_mode_at
+                    and (cross_mode_seq is None or found.batch_seq > cross_mode_seq)
+                )
+            ):
                 return True, False
             matched_pre_switch_dl = True
-        uncertain_seqs = listed.ended_uncertain_seq.get(row_id)
-        if uncertain_seqs and envelope is not None:
-            auth_jobs: list[str] = []
+        uncertain_pos = listed.ended_uncertain_pos.get(row_id)
+        if uncertain_pos and envelope is not None:
             if "quarantined_at" in envelope:
                 job_id = envelope.get("job_id")
                 if isinstance(job_id, str) and job_id:
-                    auth_jobs.append(job_id)
+                    pos = uncertain_pos.get(job_id)
+                    if pos is not None and (
+                        cross_mode_at is None
+                        or pos[0] > cross_mode_at
+                        or (
+                            pos[0] == cross_mode_at
+                            and (cross_mode_seq is None or pos[1] > cross_mode_seq)
+                        )
+                    ):
+                        return True, False
             replayed_jobs = envelope.get("replayed_job_ids")
             if isinstance(replayed_jobs, list) and (
                 "replayed_from" in envelope or "quarantined_at" in envelope
             ):
-                auth_jobs.extend(j for j in replayed_jobs if isinstance(j, str) and j)
-            if any(
-                (seq := uncertain_seqs.get(job_id)) is not None
-                and (cross_mode_seq is None or seq > cross_mode_seq)
-                for job_id in auth_jobs
-            ):
-                return True, False
+                for job_id in replayed_jobs:
+                    if not isinstance(job_id, str) or not job_id:
+                        continue
+                    pos = uncertain_pos.get(job_id)
+                    if pos is None:
+                        continue
+                    if quarantined_at is None:
+                        if (
+                            cross_mode_at is None
+                            or pos[0] > cross_mode_at
+                            or (
+                                pos[0] == cross_mode_at
+                                and (cross_mode_seq is None or pos[1] >= cross_mode_seq)
+                            )
+                        ):
+                            return True, False
+                    elif cross_mode_at is None or quarantined_at >= cross_mode_at:
+                        return True, False
         return False, matched_pre_switch_dl
 
     @staticmethod
@@ -3322,11 +3395,17 @@ class _Run:
         meta_seq = listed.loaded_metadata_only_seq.get(row_id, -1)
         non_meta_at = listed.loaded_non_metadata_only_at.get(row_id)
         non_meta_seq = listed.loaded_non_metadata_only_seq.get(row_id, -1)
+        latest_is_meta = meta_at is not None and (
+            non_meta_at is None or (meta_at, meta_seq) > (non_meta_at, non_meta_seq)
+        )
+        latest_is_non_meta = non_meta_at is not None and (
+            meta_at is None or (non_meta_at, non_meta_seq) > (meta_at, meta_seq)
+        )
         if (
             row_id in listed.loaded_metadata_only
             and pm != "metadata_only"
             and meta_at is not None
-            and (non_meta_at is None or (meta_at, meta_seq) > (non_meta_at, non_meta_seq))
+            and (latest_is_meta or on_purpose)
         ):
             exempt, matched_pre_switch_dl = _Run._matches_cross_privacy_aside(
                 row_id,
@@ -3334,7 +3413,9 @@ class _Run:
                 pending_prefix,
                 envelope,
                 listed,
+                cross_mode_at=meta_at,
                 cross_mode_seq=meta_seq,
+                quarantined_at=quarantined_at,
                 row=row,
             )
             if exempt:
@@ -3344,15 +3425,21 @@ class _Run:
                 if matched_pre_switch_dl
                 else quarantined_at >= meta_at
             )
-            on_purpose_allowed = on_purpose and not post_load_quarantined
+            on_purpose_allowed = (
+                on_purpose
+                and not post_load_quarantined
+                and (latest_is_meta or quarantined_at is not None or matched_pre_switch_dl)
+            )
             if on_purpose_allowed or (
-                outbox_allowed and row_id in listed.loaded_metadata_only_outbox_ids
+                latest_is_meta
+                and outbox_allowed
+                and row_id in listed.loaded_metadata_only_outbox_ids
             ):
                 return True
         if (
             pm == "metadata_only"
             and non_meta_at is not None
-            and (meta_at is None or (non_meta_at, non_meta_seq) > (meta_at, meta_seq))
+            and (latest_is_non_meta or on_purpose)
         ):
             exempt, matched_pre_switch_dl = _Run._matches_cross_privacy_aside(
                 row_id,
@@ -3360,7 +3447,9 @@ class _Run:
                 pending_prefix,
                 envelope,
                 listed,
+                cross_mode_at=non_meta_at,
                 cross_mode_seq=non_meta_seq,
+                quarantined_at=quarantined_at,
                 row=row,
             )
             if exempt:
@@ -3370,9 +3459,15 @@ class _Run:
                 if matched_pre_switch_dl
                 else quarantined_at >= non_meta_at
             )
-            on_purpose_allowed = on_purpose and not post_load_quarantined
+            on_purpose_allowed = (
+                on_purpose
+                and not post_load_quarantined
+                and (latest_is_non_meta or quarantined_at is not None or matched_pre_switch_dl)
+            )
             if on_purpose_allowed or (
-                outbox_allowed and row_id in listed.loaded_non_metadata_only_outbox_ids
+                latest_is_non_meta
+                and outbox_allowed
+                and row_id in listed.loaded_non_metadata_only_outbox_ids
             ):
                 return True
         return False
@@ -3727,6 +3822,7 @@ class _Run:
             keep = once
         if sealing and keep and _loadable([lines[at] for at in keep]):
             if taken and any(ids[at] and ids[at] in taken for at in keep):
+                taken.update(ids[at] for at in keep if ids[at])
                 return _DEFERRED
             if remaining_bytes is not None:
                 part_bytes = sum(len(lines[at]) for at in keep if lines[at] is not None)
@@ -4473,13 +4569,14 @@ class _Run:
         """Order co-pending ``on_purpose`` replays chronologically and downgrade-safe.
 
         Leaves non-``on_purpose`` files in their exact slots. Among co-pending
-        ``on_purpose`` files, orders chronologically by ``(origin_at, origin_seq)``
-        so cross-privacy upgrades load ``metadata_only`` before ``full`` regardless
-        of SHA-256 ``replay-*.json`` filenames, while placing any pre-downgrade
-        non-``metadata_only`` replay (not authorizing an active unresolved
-        ``uncertain`` batch) immediately after the earliest newer co-pending
-        ``metadata_only`` replay for the same ``(destination, row_id)`` so the
-        ``metadata_only`` row loads first and suppresses the stale ``full`` row.
+        ``on_purpose`` files, orders topologically via Kahn's algorithm with a
+        linear suffix-chain DAG over ``(destination, row_id)`` downgrade edges
+        (every newer co-pending ``metadata_only`` replay precedes any older
+        non-``metadata_only`` replay for the same row that is not a primary
+        copy of an active unresolved non-``metadata_only`` ``uncertain`` batch),
+        using a min-heap keyed by ``(origin_at, origin_seq, slot_idx)`` for
+        ready nodes so multi-step cross-row downgrade chains never upload stale
+        pre-downgrade payloads ahead of their blocking ``metadata_only`` rows.
         """
         if len(todo) < 2:
             return todo
@@ -4493,7 +4590,9 @@ class _Run:
                 list[tuple[tuple[str, str, str], str, bool, bool]],
             ]
         ] = []
-        co_meta_keys: dict[tuple[tuple[str, str, str], str], list[tuple[float, int]]] = {}
+        co_meta_by_row: dict[
+            tuple[tuple[str, str, str], str], list[tuple[tuple[float, int], int]]
+        ] = {}
         for slot_idx, path in enumerate(todo):
             if not _safe_name(path.name) or _outbox_batch_prefix(path.name) is not None:
                 continue
@@ -4521,60 +4620,144 @@ class _Run:
             lines = _lines(rows)
             ids = _row_ids(destination, rows, lines)
             origin_at, origin_seq = self._envelope_origin(envelope)
+            sources = _envelope_replay_sources(envelope)
+            env_has_q = "quarantined_at" in envelope
+            env_job_id = envelope.get("job_id") if env_has_q else None
+            env_rows_sha = envelope.get("rows_sha256") if env_has_q else None
+            entry_idx = len(entries)
+            seen_meta_rows: set[tuple[tuple[str, str, str], str]] = set()
             row_infos: list[tuple[tuple[str, str, str], str, bool, bool]] = []
             for row, line, row_id in zip(rows, lines, ids):
                 if not row_id:
                     continue
                 is_meta = _row_privacy_mode(row) == "metadata_only"
-                if is_meta and origin_at is not None:
-                    co_meta_keys.setdefault((dest_table, row_id), []).append(
-                        (origin_at, origin_seq)
+                row_key = (dest_table, row_id)
+                if is_meta and origin_at is not None and row_key not in seen_meta_rows:
+                    seen_meta_rows.add(row_key)
+                    co_meta_by_row.setdefault(row_key, []).append(
+                        ((origin_at, origin_seq), entry_idx)
                     )
                 authorizes_active_uncertain = False
                 if not is_meta:
                     digest = _row_digest(line) if line is not None else None
                     for found in listed.aside.get(row_id, ()):
-                        if found.batch["outcome"] != "uncertain":
+                        if found.batch["outcome"] != "uncertain" or found.metadata_only:
                             continue
-                        if _authorizes_uncertain(envelope, found.batch, found.entry) or (
-                            digest is not None
-                            and found.digests is not None
-                            and digest in found.digests
+                        found_job_id = found.batch["job_id"]
+                        if (
+                            (
+                                digest is not None
+                                and found.digests is not None
+                                and digest in found.digests
+                            )
+                            or any(
+                                _is_uncertain_copy_name(source, found.entry, found_job_id)
+                                for source in sources
+                            )
+                            or (
+                                env_job_id == found_job_id
+                                and env_rows_sha == found.entry["rows_sha256"]
+                            )
                         ):
                             authorizes_active_uncertain = True
                             break
                 row_infos.append((dest_table, row_id, is_meta, authorizes_active_uncertain))
             entries.append((slot_idx, path, origin_at, origin_seq, row_infos))
-        if len(entries) < 2:
+        n = len(entries)
+        if n < 2:
             return todo
 
-        def _sort_key(
-            entry: tuple[
-                int,
-                Path,
-                float | None,
-                int,
-                list[tuple[tuple[str, str, str], str, bool, bool]],
-            ],
-        ) -> tuple[int, float, int, int]:
-            slot_idx, _path, origin_at, origin_seq, row_infos = entry
+        def _priority(idx: int) -> tuple[int, float, int, int]:
+            slot_idx, _path, origin_at, origin_seq, _row_infos = entries[idx]
             if origin_at is None:
                 return (1, 0.0, -1, slot_idx)
+            return (0, origin_at, origin_seq, slot_idx)
+
+        # Group non-meta consumers by (dest_table, row_id) so we only allocate
+        # suffix-chain virtual nodes for rows with at least one downgrade edge.
+        consumers_by_row: dict[
+            tuple[tuple[str, str, str], str], list[tuple[tuple[float, int], int]]
+        ] = {}
+        for idx, (_slot, _path, origin_at, origin_seq, row_infos) in enumerate(entries):
+            if origin_at is None:
+                continue
             own_key = (origin_at, origin_seq)
+            seen_consumer_rows: set[tuple[tuple[str, str, str], str]] = set()
             for dest_table, row_id, is_meta, authorizes_active_uncertain in row_infos:
                 if is_meta or authorizes_active_uncertain:
                     continue
-                if any(
-                    m_key > own_key
-                    for m_key in co_meta_keys.get((dest_table, row_id), ())
-                ):
-                    return (2, origin_at, origin_seq, slot_idx)
-            return (0, origin_at, origin_seq, slot_idx)
+                row_key = (dest_table, row_id)
+                if row_key in co_meta_by_row and row_key not in seen_consumer_rows:
+                    seen_consumer_rows.add(row_key)
+                    consumers_by_row.setdefault(row_key, []).append((own_key, idx))
 
-        ordered_paths = [entry[1] for entry in sorted(entries, key=_sort_key)]
+        adj: list[list[int]] = [[] for _ in range(n)]
+        in_deg: list[int] = [0] * n
+        for row_key, consumers in consumers_by_row.items():
+            meta_list = sorted(co_meta_by_row[row_key])
+            meta_keys = [m_key for m_key, _ in meta_list]
+            max_meta_key = meta_keys[-1]
+            active_consumers = [
+                (v_key, v_idx) for v_key, v_idx in consumers if v_key < max_meta_key
+            ]
+            if not active_consumers:
+                continue
+            m = len(meta_list)
+            base_vid = len(adj)
+            adj.extend([] for _ in range(m))
+            in_deg.extend(0 for _ in range(m))
+            for i, (_m_key, u_idx) in enumerate(meta_list):
+                vid = base_vid + i
+                adj[u_idx].append(vid)
+                in_deg[vid] += 1
+                if i + 1 < m:
+                    adj[vid + 1].append(vid)
+                    in_deg[vid] += 1
+            for v_key, v_idx in active_consumers:
+                pos = bisect.bisect_right(meta_keys, v_key)
+                if pos < m:
+                    vid = base_vid + pos
+                    adj[vid].append(v_idx)
+                    in_deg[v_idx] += 1
+
+        priorities = [_priority(idx) for idx in range(n)]
+        heap: list[tuple[tuple[int, float, int, int], int]] = [
+            (priorities[idx], idx) for idx in range(n) if in_deg[idx] == 0
+        ]
+        heapq.heapify(heap)
+        emitted = [False] * n
+        ordered_indices: list[int] = []
+
+        def _release(start_node: int) -> None:
+            stack = [start_node]
+            while stack:
+                node = stack.pop()
+                for nxt in adj[node]:
+                    in_deg[nxt] -= 1
+                    if in_deg[nxt] == 0:
+                        if nxt >= n:
+                            stack.append(nxt)
+                        elif not emitted[nxt]:
+                            heapq.heappush(heap, (priorities[nxt], nxt))
+
+        while len(ordered_indices) < n:
+            if not heap:
+                # Defensive cycle breaker: pick the earliest unemitted real node.
+                remaining = min(
+                    (idx for idx in range(n) if not emitted[idx]),
+                    key=lambda idx: priorities[idx],
+                )
+                heapq.heappush(heap, (priorities[remaining], remaining))
+            _prio, idx = heapq.heappop(heap)
+            if emitted[idx]:
+                continue
+            emitted[idx] = True
+            ordered_indices.append(idx)
+            _release(idx)
+
         result = list(todo)
-        for (slot_idx, *_), path in zip(entries, ordered_paths):
-            result[slot_idx] = path
+        for (slot_idx, *_), ordered_idx in zip(entries, ordered_indices):
+            result[slot_idx] = entries[ordered_idx][1]
         return result
 
     def _collect(
@@ -4613,6 +4796,7 @@ class _Run:
                 # The same row in a second file (the hook was stopped while it wrote
                 # its files again): one job must not load it twice. The file waits
                 # until the record lists this batch, and the row is then taken out.
+                taken.update(ids)
                 rest.append(item.path)
                 continue
             if batch and size + len(item.part) > self.max_bytes:
