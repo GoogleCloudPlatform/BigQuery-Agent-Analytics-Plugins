@@ -590,7 +590,7 @@ class _Aside:
                 if (
                     self.meta_digests is not None
                     and isinstance(row, Mapping)
-                    and _row_meta_digest(row) not in self.meta_digests
+                    and not _meta_digest_matches(_row_meta_digest(row), self.meta_digests)
                 ):
                     return False
                 return True
@@ -1090,7 +1090,15 @@ def _norm_attrs_meta(value: Any) -> tuple[str | None, dict[str, int | float] | N
     if not isinstance(value, Mapping):
         return None, None
     raw_model = value.get("model")
-    model = raw_model if isinstance(raw_model, str) and raw_model else None
+    model: str | None = None
+    if isinstance(raw_model, str) and raw_model:
+        try:
+            sanitize_mod = _import_sibling("sanitize")
+            cleaned = sanitize_mod.strip_absolute_paths(raw_model)
+            cleaned = sanitize_mod.sanitize_value(cleaned, max_depth=12)
+            model = cleaned if isinstance(cleaned, str) and cleaned else None
+        except Exception:
+            model = raw_model
     usage = _norm_usage_map(value.get("usage_metadata"))
     if usage is None:
         usage = _norm_usage_map(value.get("usage"))
@@ -1103,7 +1111,9 @@ def _norm_attrs_meta(value: Any) -> tuple[str | None, dict[str, int | float] | N
     return model, usage
 
 
-_ROW_META_UNKNOWN = "0" * ROW_META_DIGEST_HEX
+_ROW_META_BASE_HEX = ROW_META_DIGEST_HEX // 2
+_ROW_META_ATTRS_HEX = ROW_META_DIGEST_HEX - _ROW_META_BASE_HEX
+_ROW_META_ATTRS_UNKNOWN = "0" * _ROW_META_ATTRS_HEX
 
 
 def _row_attrs_truncated(row: Mapping[str, Any]) -> bool:
@@ -1123,38 +1133,76 @@ def _row_attrs_truncated(row: Mapping[str, Any]) -> bool:
     return row.get("is_truncated") is True and (not isinstance(parsed, Mapping) or not parsed)
 
 
+def _meta_digest_matches(digest: str, known: Collection[str]) -> bool:
+    """Whether split ``BBBBAAAA`` structural digest ``digest`` matches any entry in ``known``.
+
+    ``BBBB`` hashes top-level structural columns (``event_type``, ``status``,
+    ``has_error``, ``latency_ms``) and ``AAAA`` hashes privacy-safe ``attributes``
+    metadata (``model``, numeric usage counters) or equals ``0000`` when
+    ``attributes`` was truncated. A truncated-attributes digest matches any
+    known digest with the same ``BBBB`` prefix while preserving detection of
+    top-level structural changes.
+    """
+    if digest in known:
+        return True
+    base = digest[:_ROW_META_BASE_HEX]
+    if digest[_ROW_META_BASE_HEX:] == _ROW_META_ATTRS_UNKNOWN:
+        return any(cand[:_ROW_META_BASE_HEX] == base for cand in known)
+    return f"{base}{_ROW_META_ATTRS_UNKNOWN}" in known
+
+
 def _row_meta_digest(row: Any) -> str:
-    """Compact privacy-safe structural digest over fields invariant under ``metadata_only``."""
+    """Compact privacy-safe split ``BBBBAAAA`` structural digest invariant under ``metadata_only``."""
+    attrs_truncated = False
     if not isinstance(row, Mapping):
-        payload: list[Any] = [None, None, False, None, None, None]
+        base_payload: list[Any] = [None, None, False, None]
+        attrs_payload: list[Any] = [None, None]
     else:
-        if _row_attrs_truncated(row):
-            return _ROW_META_UNKNOWN
         event_type = row.get("event_type")
         status = row.get("status")
         err = row.get("error_message")
-        model, usage = _norm_attrs_meta(row.get("attributes"))
-        payload = [
+        base_payload = [
             event_type if isinstance(event_type, str) else None,
             status if isinstance(status, str) else None,
             isinstance(err, str) and bool(err),
             _norm_latency_meta(row.get("latency_ms")),
-            model,
-            usage,
         ]
+        attrs_truncated = _row_attrs_truncated(row)
+        if attrs_truncated:
+            attrs_payload = [None, None]
+        else:
+            model, usage = _norm_attrs_meta(row.get("attributes"))
+            attrs_payload = [model, usage]
     try:
-        encoded = json.dumps(
-            payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        base_encoded = json.dumps(
+            base_payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
         ).encode("utf-8", "surrogatepass")
     except (RecursionError, TypeError, ValueError):
-        encoded = json.dumps(
-            [payload[0], payload[1], payload[2], None, payload[4], payload[5]],
+        base_encoded = json.dumps(
+            [base_payload[0], base_payload[1], base_payload[2], None],
             ensure_ascii=False,
             separators=(",", ":"),
             sort_keys=True,
         ).encode("utf-8", "surrogatepass")
-    digest = hashlib.sha256(encoded).hexdigest()[:ROW_META_DIGEST_HEX]
-    return "00000001" if digest == _ROW_META_UNKNOWN else digest
+    base_hex = hashlib.sha256(base_encoded).hexdigest()[:_ROW_META_BASE_HEX]
+    if attrs_truncated:
+        attrs_hex = _ROW_META_ATTRS_UNKNOWN
+    else:
+        try:
+            attrs_encoded = json.dumps(
+                attrs_payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+            ).encode("utf-8", "surrogatepass")
+        except (RecursionError, TypeError, ValueError):
+            attrs_encoded = json.dumps(
+                [attrs_payload[0], None],
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8", "surrogatepass")
+        attrs_hex = hashlib.sha256(attrs_encoded).hexdigest()[:_ROW_META_ATTRS_HEX]
+        if attrs_hex == _ROW_META_ATTRS_UNKNOWN:
+            attrs_hex = "0" * (_ROW_META_ATTRS_HEX - 1) + "1"
+    return f"{base_hex}{attrs_hex}"
 
 
 def _split_meta_digests(joined: str) -> list[str]:
@@ -1216,15 +1264,11 @@ def _asides(
         ):
             digests.setdefault(row_id, set()).add(digest)
     meta_digests: dict[str, set[str]] = {}
-    meta_unknown: set[str] = set()
     if "row_meta_digests" in entry:
         for row_id, meta_digest in zip(
             _split_ids(entry["row_ids"]), _split_meta_digests(entry["row_meta_digests"])
         ):
-            if meta_digest == _ROW_META_UNKNOWN:
-                meta_unknown.add(row_id)
-            else:
-                meta_digests.setdefault(row_id, set()).add(meta_digest)
+            meta_digests.setdefault(row_id, set()).add(meta_digest)
     privacy_known = "metadata_only_ids" in entry
     meta_ids = set(_split_ids(entry["metadata_only_ids"])) if privacy_known else set()
     prefix = _outbox_batch_prefix(entry["name"])
@@ -1245,9 +1289,7 @@ def _asides(
                 else fallback_origin_seq
             ),
             meta_digests=(
-                frozenset(meta_digests[row_id])
-                if row_id in meta_digests and row_id not in meta_unknown
-                else None
+                frozenset(meta_digests[row_id]) if row_id in meta_digests else None
             ),
         )
         for row_id, count in need.items()
@@ -1264,6 +1306,7 @@ def _project_metadata_only_row(row: Any, *, max_row_bytes: int = 512 * 1024) -> 
     """
     if not isinstance(row, Mapping):
         return row
+    attrs_was_truncated = _row_attrs_truncated(row)
     projected = dict(row)
     if "content_parts" in projected:
         projected["content_parts"] = []
@@ -1315,6 +1358,8 @@ def _project_metadata_only_row(row: Any, *, max_row_bytes: int = 512 * 1024) -> 
         if not isinstance(clean_attrs, dict):
             clean_attrs = {}
         clean_attrs["privacy_mode"] = "metadata_only"
+        if attrs_was_truncated:
+            clean_attrs["truncated"] = True
         projected["content"] = (
             None
             if clean_content is None
@@ -1331,14 +1376,15 @@ def _project_metadata_only_row(row: Any, *, max_row_bytes: int = 512 * 1024) -> 
                 f"[REDACTED: {len(err_str.encode('utf-8', 'replace'))} bytes]"
             )
         if _row_privacy_mode(fitted) != "metadata_only":
-            fitted["attributes"] = json.dumps(
-                {"privacy_mode": "metadata_only"}, separators=(",", ":")
-            )
+            fallback_attrs: dict[str, Any] = {"privacy_mode": "metadata_only"}
+            if attrs_was_truncated or _row_attrs_truncated(fitted):
+                fallback_attrs["truncated"] = True
+            fitted["attributes"] = json.dumps(fallback_attrs, separators=(",", ":"))
         return fitted
     except Exception:
         projected["content"] = None
         projected["attributes"] = json.dumps(
-            {"privacy_mode": "metadata_only"}, separators=(",", ":")
+            {"privacy_mode": "metadata_only", "truncated": True}, separators=(",", ":")
         )
         projected["error_message"] = (
             f"[REDACTED: {len(err_str.encode('utf-8', 'replace'))} bytes]"
@@ -3709,10 +3755,7 @@ class _Run:
                                             loaded_metadata_only_from_replay.add(row_id)
                                         else:
                                             loaded_metadata_only_from_replay.discard(row_id)
-                                    if (
-                                        entry_meta_digests is not None
-                                        and entry_meta_digests[idx] != _ROW_META_UNKNOWN
-                                    ):
+                                    if entry_meta_digests is not None:
                                         loaded_meta_struct_digests.setdefault(
                                             row_id, set()
                                         ).add(entry_meta_digests[idx])
@@ -3729,10 +3772,7 @@ class _Run:
                                     prev_pos = loaded_non_metadata_only_pos.get(row_id)
                                     if prev_pos is None or pos > prev_pos:
                                         loaded_non_metadata_only_pos[row_id] = pos
-                                    if (
-                                        entry_meta_digests is not None
-                                        and entry_meta_digests[idx] != _ROW_META_UNKNOWN
-                                    ):
+                                    if entry_meta_digests is not None:
                                         loaded_non_meta_struct_digests.setdefault(
                                             row_id, set()
                                         ).add(entry_meta_digests[idx])
@@ -3823,7 +3863,6 @@ class _Run:
                 return found.digests <= loaded_digests.get(row_id, set())
 
             blocked_prefixes: dict[str, set[str]] = {}
-            uncertain_blocked_prefixes: dict[str, set[str]] = {}
             for row_id, founds in aside.items():
                 for found in founds:
                     if found.prefix is None or row_id in loaded_any:
@@ -3839,8 +3878,6 @@ class _Run:
                         is_blocked = True
                     if is_blocked:
                         blocked_prefixes.setdefault(row_id, set()).add(found.prefix)
-                        if found.batch["outcome"] == "uncertain":
-                            uncertain_blocked_prefixes.setdefault(row_id, set()).add(found.prefix)
             all_loaded_meta_prefixes: dict[str, set[str]] = {
                 row_id: set(prefixes)
                 for row_id, prefixes in loaded_meta_prefixes.items()
@@ -3852,11 +3889,7 @@ class _Run:
                 if prefixes
             }
             loaded_metadata_only_outbox_ids = set(all_loaded_meta_prefixes)
-            loaded_non_metadata_only_outbox_ids = {
-                row_id
-                for row_id, prefixes in all_loaded_non_meta_prefixes.items()
-                if prefixes - uncertain_blocked_prefixes.get(row_id, set())
-            }
+            loaded_non_metadata_only_outbox_ids = set(all_loaded_non_meta_prefixes)
             for row_id, blocked in blocked_prefixes.items():
                 prefixes = loaded_prefixes.get(row_id)
                 if prefixes:
@@ -4166,6 +4199,64 @@ class _Run:
                     break
         return False, matched_pre_switch_dl
 
+    @staticmethod
+    def _aside_postdates_load(found: _Aside, load_at: float | None, load_seq: int) -> bool:
+        if load_at is None:
+            return False
+        found_completed_at = float(found.batch["completed_at"])
+        found_origin = found.entry.get("origin_at")
+        found_at = (
+            min(found_completed_at, float(found_origin))
+            if _is_finite(found_origin)
+            else found_completed_at
+        )
+        return found_at > load_at or (found_at == load_at and found.origin_seq > load_seq)
+
+    @staticmethod
+    def _has_blocking_uncertain_aside(
+        row_id: str,
+        pending_prefix: str | None,
+        listed: _ListedRows,
+        load_at: float | None,
+        load_seq: int,
+    ) -> bool:
+        return any(
+            f.batch["outcome"] == "uncertain"
+            and (
+                f.shares_batch(pending_prefix)
+                or _Run._aside_postdates_load(f, load_at, load_seq)
+            )
+            for f in listed.aside.get(row_id, ())
+        )
+
+    @staticmethod
+    def _should_skip_projected_row(
+        row_id: str,
+        eff_row: Any,
+        eff_line: bytes | None,
+        pending_prefix: str | None,
+        listed: _ListedRows,
+        *,
+        on_purpose: bool = False,
+    ) -> bool:
+        """Whether a projected row converges to an already-loaded metadata_only row."""
+        if eff_line is not None and _row_digest(eff_line) in listed.loaded_digests.get(row_id, ()):
+            return True
+        if not isinstance(eff_row, Mapping) or row_id in listed.loaded_meta_without_struct:
+            return False
+        known_meta_struct = listed.loaded_meta_struct_digests.get(row_id)
+        if not known_meta_struct:
+            return False
+        if not on_purpose and _Run._has_blocking_uncertain_aside(
+            row_id,
+            pending_prefix,
+            listed,
+            listed.loaded_metadata_only_at.get(row_id),
+            listed.loaded_metadata_only_seq.get(row_id, -1),
+        ):
+            return False
+        return _meta_digest_matches(_row_meta_digest(eff_row), known_meta_struct)
+
     def _project_metadata_only_row(self, row: Any) -> Any:
         raw_cap = getattr(self.cfg, "max_row_bytes", 512 * 1024)
         cap = raw_cap if _is_int(raw_cap) and raw_cap > 0 else 512 * 1024
@@ -4233,7 +4324,7 @@ class _Run:
                     isinstance(row, Mapping)
                     and not without_same_struct
                     and known_same_struct
-                    and _row_meta_digest(row) not in known_same_struct
+                    and not _meta_digest_matches(_row_meta_digest(row), known_same_struct)
                 ):
                     return "loaded"
         if (
@@ -4301,15 +4392,13 @@ class _Run:
                     isinstance(row, Mapping)
                     and row_id not in listed.loaded_meta_without_struct
                     and known_meta_struct
-                    and _row_meta_digest(row) not in known_meta_struct
+                    and not _meta_digest_matches(_row_meta_digest(row), known_meta_struct)
                 ):
                     return "project_metadata_only"
-                if outbox_meta_applies and not outbox_allowed:
-                    if any(
-                        f.batch["outcome"] == "uncertain" and f.shares_batch(pending_prefix)
-                        for f in listed.aside.get(row_id, ())
-                    ):
-                        return "project_metadata_only"
+                if outbox_meta_applies and _Run._has_blocking_uncertain_aside(
+                    row_id, pending_prefix, listed, meta_at, meta_seq
+                ):
+                    return "project_metadata_only"
                 return "loaded"
         if (
             pm == "metadata_only"
@@ -4320,7 +4409,7 @@ class _Run:
             if (
                 row_id not in listed.loaded_non_meta_without_struct
                 and known_struct
-                and _row_meta_digest(row) not in known_struct
+                and not _meta_digest_matches(_row_meta_digest(row), known_struct)
             ):
                 return "keep"
             exempt, matched_pre_switch_dl = _Run._matches_cross_privacy_aside(
@@ -4349,7 +4438,7 @@ class _Run:
             )
             outbox_non_meta_applies = (
                 not on_purpose
-                and outbox_allowed
+                and pending_prefix is not None
                 and (
                     same_prefix_non_meta
                     or (
@@ -4359,6 +4448,10 @@ class _Run:
                 )
             )
             if on_purpose_allowed or outbox_non_meta_applies:
+                if outbox_non_meta_applies and _Run._has_blocking_uncertain_aside(
+                    row_id, pending_prefix, listed, non_meta_at, non_meta_seq
+                ):
+                    return "keep"
                 return "loaded"
         return "keep"
 
@@ -4645,8 +4738,8 @@ class _Run:
             if disp == "project_metadata_only":
                 eff_row = self._project_metadata_only_row(rows[at])
                 eff_line = _try_ndjson_line(eff_row)
-                if eff_line is not None and _row_digest(eff_line) in listed.loaded_digests.get(
-                    row_id, ()
+                if self._should_skip_projected_row(
+                    row_id, eff_row, eff_line, pending_prefix, listed, on_purpose=on_purpose
                 ):
                     skipped_loaded += 1
                     continue
@@ -6279,7 +6372,9 @@ class _Run:
             if disp == "project_metadata_only":
                 row = self._project_metadata_only_row(row)
                 line = _try_ndjson_line(row)
-                if line is not None and _row_digest(line) in listed.loaded_digests.get(row_id, ()):
+                if self._should_skip_projected_row(
+                    row_id, row, line, pending_prefix, listed, on_purpose=on_purpose
+                ):
                     continue
             by = self._set_aside_by(row_id, line, pending_prefix, row=row)
             if by is not None:
@@ -6381,6 +6476,10 @@ class _Run:
             if disp == "project_metadata_only":
                 eff_row = self._project_metadata_only_row(row)
                 eff_line = _try_ndjson_line(eff_row)
+                if self._should_skip_projected_row(
+                    row_id, eff_row, eff_line, pending_prefix, listed, on_purpose=on_purpose
+                ):
+                    continue
                 if (dest_table, row_id, _row_text(eff_row, eff_line)) in target_texts:
                     return True
         return False
@@ -7867,8 +7966,8 @@ class _Run:
                 if disp == "project_metadata_only":
                     row = self._project_metadata_only_row(row)
                     line = _try_ndjson_line(row)
-                    if line is not None and _row_digest(line) in listed.loaded_digests.get(
-                        row_id, ()
+                    if self._should_skip_projected_row(
+                        row_id, row, line, pending_prefix, listed, on_purpose=False
                     ):
                         continue
                 if not any(

@@ -23376,7 +23376,14 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertIsNone(projected["content"])
             self.assertEqual(projected["content_parts"], [])
             self.assertEqual(
-                json.loads(projected["attributes"]), {"privacy_mode": "metadata_only"}
+                json.loads(projected["attributes"]),
+                {"privacy_mode": "metadata_only", "truncated": True},
+            )
+            self.assertTrue(
+                batch_exporter._meta_digest_matches(
+                    batch_exporter._row_meta_digest(full_err),
+                    {batch_exporter._row_meta_digest(projected)},
+                )
             )
             self.assertEqual(projected["event_type"], full_err["event_type"])
             self.assertEqual(projected["status"], full_err["status"])
@@ -24895,6 +24902,423 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertEqual(
                 batch_exporter._envelope_parked_order({"replayed_from": legacy_name}), 0
             )
+
+    def test_split_meta_digest_preserves_top_level_changes_across_truncated_attributes(
+        self,
+    ) -> None:
+        """Truncated attributes never disable top-level structural change detection."""
+        with self.subTest(case="split_digest_format_and_matching_rules"):
+            normal_ok = _row(
+                "ev-fmt",
+                status="OK",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            trunc_ok = _row(
+                "ev-fmt",
+                status="OK",
+                is_truncated=True,
+                attributes=json.dumps(
+                    {
+                        "truncated": True,
+                        "original_chars": 900,
+                        "preview": '{"privacy_mode":"metadata_only"',
+                    }
+                ),
+            )
+            normal_err = _row(
+                "ev-fmt",
+                status="ERROR",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            d_ok = batch_exporter._row_meta_digest(normal_ok)
+            d_trunc = batch_exporter._row_meta_digest(trunc_ok)
+            d_err = batch_exporter._row_meta_digest(normal_err)
+            self.assertEqual(len(d_ok), batch_exporter.ROW_META_DIGEST_HEX)
+            self.assertEqual(len(d_trunc), batch_exporter.ROW_META_DIGEST_HEX)
+            self.assertNotEqual(d_ok[4:], "0000")
+            self.assertEqual(d_trunc[4:], "0000")
+            self.assertEqual(d_ok[:4], d_trunc[:4])
+            self.assertNotEqual(d_ok[:4], d_err[:4])
+            self.assertTrue(batch_exporter._meta_digest_matches(d_ok, {d_trunc}))
+            self.assertTrue(batch_exporter._meta_digest_matches(d_trunc, {d_ok}))
+            self.assertFalse(batch_exporter._meta_digest_matches(d_err, {d_trunc}))
+            self.assertFalse(batch_exporter._meta_digest_matches(d_err, {d_ok, d_trunc}))
+
+        with self.subTest(case="meta_truncated_ok_still_allows_full_error_projected"):
+            self._fresh()
+            self.server.reply_done = True
+            meta_trunc_ok = _row(
+                "ev-trunc-m2f",
+                content=None,
+                status="OK",
+                is_truncated=True,
+                attributes=json.dumps(
+                    {
+                        "truncated": True,
+                        "original_chars": 900,
+                        "preview": '{"privacy_mode":"metadata_only"',
+                    }
+                ),
+            )
+            full_err = _row(
+                "ev-trunc-m2f",
+                content=json.dumps({"text": "SECRET_TRUNC_M2F"}),
+                status="ERROR",
+                error_message="SECRET_TRUNC_ERR",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            self._envelope(f"20261231T150000Z-tm0-b000-{'0' * 16}.json", [meta_trunc_ok])
+            self._run(force=True)
+            self._envelope(f"20261231T150100Z-tm1-b000-{'1' * 16}.json", [full_err])
+            self._run(force=True)
+            with self.server.lock:
+                self.assertEqual([r["status"] for r in self.server.table], ["OK", "ERROR"])
+                serialized = json.dumps(self.server.table)
+                self.assertNotIn("SECRET_TRUNC_M2F", serialized)
+                self.assertNotIn("SECRET_TRUNC_ERR", serialized)
+
+        with self.subTest(case="normal_meta_then_truncated_meta_does_not_block_later_error"):
+            self._fresh()
+            self.server.reply_done = True
+            meta_ok = _row(
+                "ev-trunc-mix",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            meta_trunc_ok = _row(
+                "ev-trunc-mix",
+                content=None,
+                status="OK",
+                is_truncated=True,
+                attributes=json.dumps(
+                    {
+                        "truncated": True,
+                        "original_chars": 900,
+                        "preview": '{"privacy_mode":"metadata_only"',
+                    }
+                ),
+            )
+            full_err = _row(
+                "ev-trunc-mix",
+                content=json.dumps({"text": "SECRET_TRUNC_MIX"}),
+                status="ERROR",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            self._envelope(f"20261231T150200Z-tx0-b000-{'0' * 16}.json", [meta_ok])
+            self._run(force=True)
+            self._envelope(f"20261231T150300Z-tx1-b000-{'1' * 16}.json", [meta_trunc_ok])
+            self._run(force=True)
+            self._envelope(f"20261231T150400Z-tx2-b000-{'2' * 16}.json", [full_err])
+            self._run(force=True)
+            with self.server.lock:
+                self.assertEqual([r["status"] for r in self.server.table], ["OK", "OK", "ERROR"])
+                self.assertNotIn("SECRET_TRUNC_MIX", json.dumps(self.server.table))
+
+        with self.subTest(case="full_truncated_ok_still_allows_metadata_only_error"):
+            self._fresh()
+            self.server.reply_done = True
+            full_big_ok = _row(
+                "ev-trunc-f2m",
+                content=json.dumps({"text": "FULL_BIG_OK"}),
+                status="OK",
+                is_truncated=True,
+                attributes=json.dumps(
+                    {
+                        "truncated": True,
+                        "original_chars": 900,
+                        "preview": '{"privacy_mode":"full"',
+                    }
+                ),
+            )
+            meta_err = _row(
+                "ev-trunc-f2m",
+                content=None,
+                status="ERROR",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            self._envelope(f"20261231T150500Z-tf0-b000-{'0' * 16}.json", [full_big_ok])
+            self._run(force=True)
+            self._envelope(f"20261231T150600Z-tf1-b000-{'1' * 16}.json", [meta_err])
+            self._run(force=True)
+            with self.server.lock:
+                self.assertEqual([r["status"] for r in self.server.table], ["OK", "ERROR"])
+
+        with self.subTest(case="dead_lettered_truncated_full_does_not_drop_same_prefix_meta_error"):
+            self._fresh()
+            bid1 = "20261231T150700Z-tdl1"
+            full_big_ok = _row(
+                "ev-trunc-dl",
+                content=json.dumps({"text": "FULL_DL_BIG"}),
+                status="OK",
+                is_truncated=True,
+                attributes=json.dumps(
+                    {
+                        "truncated": True,
+                        "original_chars": 900,
+                        "preview": '{"privacy_mode":"full"',
+                    }
+                ),
+            )
+            meta_err = _row(
+                "ev-trunc-dl",
+                content=None,
+                status="ERROR",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            self.server.reply_done = True
+            self.server.faults["upload"].append(("status", 400, _error(400, "bad", "invalid")))
+            self._envelope(f"{bid1}-b000-{'0' * 16}.json", [full_big_ok])
+            self._run(force=True)
+            self.assertEqual(len(self._dead_letters()), 1)
+            self._envelope(f"{bid1}-b001-{'1' * 16}.json", [meta_err])
+            self._run(force=True)
+            with self.server.lock:
+                self.assertEqual([r["status"] for r in self.server.table], ["ERROR"])
+
+    def test_projected_meta_digest_invariance_and_post_projection_convergence(self) -> None:
+        """Sanitized model strings, truncated attributes, and post-projection checks converge."""
+        with self.subTest(case="empty_truncated_attributes_converge_across_retries"):
+            self._fresh()
+            self.server.reply_done = True
+            meta_ok = _row(
+                "ev-inv-trunc",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            self._envelope(f"20261231T150800Z-ie0-b000-{'0' * 16}.json", [meta_ok])
+            self._run(force=True)
+            for idx in range(3):
+                full_trunc_err = _row(
+                    "ev-inv-trunc",
+                    content=json.dumps({"text": "x" * (2000 + idx * 10)}),
+                    status="ERROR",
+                    attributes="{}",
+                    is_truncated=True,
+                )
+                proj = batch_exporter._project_metadata_only_row(full_trunc_err)
+                self.assertTrue(json.loads(proj["attributes"]).get("truncated") is True)
+                self.assertEqual(
+                    batch_exporter._row_meta_digest(full_trunc_err),
+                    batch_exporter._row_meta_digest(proj),
+                )
+                self._envelope(
+                    f"20261231T15090{idx}Z-ie{idx + 1}-b000-{str(idx + 1) * 16}.json",
+                    [full_trunc_err],
+                )
+                self._run(force=True)
+            with self.server.lock:
+                self.assertEqual([r["status"] for r in self.server.table], ["OK", "ERROR"])
+
+        for label, bad_model in (
+            ("path_model", "/opt/models/llama-3-8b"),
+            # Built from pieces so no token-shaped literal appears in source.
+            ("secret_model", "custom-model?key=" + "AI" + "za" + "SyA" + "1234567890" * 3 + "12"),
+        ):
+            with self.subTest(case=f"sanitized_{label}_converges_to_single_row"):
+                self._fresh()
+                self.server.reply_done = True
+                full_row = _row(
+                    f"ev-inv-{label}",
+                    content=json.dumps({"text": f"SECRET_{label}"}),
+                    status="OK",
+                    attributes=json.dumps({"model": bad_model, "privacy_mode": "full"}),
+                )
+                meta_row = batch_exporter._project_metadata_only_row(full_row)
+                self.assertEqual(
+                    batch_exporter._row_meta_digest(full_row),
+                    batch_exporter._row_meta_digest(meta_row),
+                )
+                self._envelope(f"20261231T151000Z-im{label}0-b000-{'0' * 16}.json", [meta_row])
+                self._run(force=True)
+                for idx in range(3):
+                    row_i = _row(
+                        f"ev-inv-{label}",
+                        content=json.dumps({"text": f"SECRET_{label}_" + "x" * (idx + 1)}),
+                        status="OK",
+                        attributes=json.dumps({"model": bad_model, "privacy_mode": "full"}),
+                    )
+                    self._envelope(
+                        f"20261231T15110{idx}Z-im{label}{idx + 1}-b000-{str(idx + 1) * 16}.json",
+                        [row_i],
+                    )
+                    self._run(force=True)
+                with self.server.lock:
+                    self.assertEqual(len(self.server.table), 1)
+                    self.assertNotIn(f"SECRET_{label}", json.dumps(self.server.table))
+
+        with self.subTest(case="post_projection_convergence_stops_duplicate_upload_on_transform"):
+            self._fresh()
+            self.server.reply_done = True
+            meta_ok = _row(
+                "ev-inv-post",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "canonical-model", "privacy_mode": "metadata_only"}),
+            )
+            self._envelope(f"20261231T151200Z-ip0-b000-{'0' * 16}.json", [meta_ok])
+            self._run(force=True)
+            real_proj = batch_exporter._project_metadata_only_row
+
+            def normalizing_proj(row: Any, *, max_row_bytes: int = 512 * 1024) -> Any:
+                out = real_proj(row, max_row_bytes=max_row_bytes)
+                if isinstance(out, dict):
+                    attrs = json.loads(out["attributes"])
+                    attrs["model"] = "canonical-model"
+                    out["attributes"] = json.dumps(attrs, separators=(",", ":"))
+                return out
+
+            with mock.patch.object(
+                batch_exporter, "_project_metadata_only_row", side_effect=normalizing_proj
+            ):
+                for idx in range(2):
+                    full_alias = _row(
+                        "ev-inv-post",
+                        content=json.dumps({"text": "SECRET_POST_" + "y" * (idx + 1)}),
+                        status="OK",
+                        attributes=json.dumps({"model": "alias-model", "privacy_mode": "full"}),
+                    )
+                    self._envelope(
+                        f"20261231T15130{idx}Z-ip{idx + 1}-b000-{str(idx + 1) * 16}.json",
+                        [full_alias],
+                    )
+                    res = self._run(force=True)
+                    self.assertEqual(res.rows_already_loaded, 1)
+            with self.server.lock:
+                self.assertEqual(len(self.server.table), 1)
+                self.assertNotIn("SECRET_POST", json.dumps(self.server.table))
+
+    def test_cross_prefix_post_load_uncertain_oscillation_and_symmetric_non_meta_dedup(
+        self,
+    ) -> None:
+        """Cross-prefix post-load uncertain rows survive both directions; dead-letter dedups."""
+        with self.subTest(case="meta_loaded_then_post_load_uncertain_keeps_cross_prefix_full_proj"):
+            self._fresh()
+            meta_ok = _row(
+                "ev-osc-m2f",
+                user_id="u1",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            full_err = _row(
+                "ev-osc-m2f",
+                user_id="u1",
+                content=json.dumps({"text": "SECRET_OSC_ERR"}),
+                status="ERROR",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            full_ok_v2 = _row(
+                "ev-osc-m2f",
+                user_id="u2",
+                content=json.dumps({"text": "SECRET_OSC_V2"}),
+                status="OK",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            self.server.reply_done = True
+            self._envelope(f"20261231T152000Z-om0-b000-{'0' * 16}.json", [meta_ok])
+            self._run(force=True)
+            self.clock.advance(5)
+            self._envelope(f"20261231T152100Z-om1-b000-{'1' * 16}.json", [full_err])
+            denied = ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+            self.server.faults["upload"].append(_UNAVAILABLE)
+            self.server.faults["job"].extend([denied] * 40)
+            self._run(max_retry_age_s=1500, force=True)
+            for _ in range(4):
+                self.clock.advance(700)
+                self._run(max_retry_age_s=1500, force=True)
+            self.server.faults.clear()
+            self._envelope(f"20261231T152200Z-om2-b000-{'2' * 16}.json", [full_ok_v2])
+            self._run(enabled=False)
+            parked = [r for copy in self._uncertain() for r in copy["rows"]]
+            self.assertEqual(sorted(r["user_id"] for r in parked), ["u1", "u2"])
+            serialized = json.dumps(parked)
+            self.assertNotIn("SECRET_OSC_ERR", serialized)
+            self.assertNotIn("SECRET_OSC_V2", serialized)
+            self.assertTrue(
+                all(
+                    json.loads(r["attributes"]).get("privacy_mode") == "metadata_only"
+                    for r in parked
+                ),
+                parked,
+            )
+
+        with self.subTest(case="full_loaded_then_post_load_uncertain_keeps_cross_prefix_meta"):
+            self._fresh()
+            full_ok = _row(
+                "ev-osc-f2m",
+                user_id="u1",
+                content=json.dumps({"text": "FULL_OSC_OK"}),
+                status="OK",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            full_err = _row(
+                "ev-osc-f2m",
+                user_id="u1",
+                content=json.dumps({"text": "FULL_OSC_ERR"}),
+                status="ERROR",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            meta_ok_v2 = _row(
+                "ev-osc-f2m",
+                user_id="u2",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            self.server.reply_done = True
+            self._envelope(f"20261231T152300Z-of0-b000-{'0' * 16}.json", [full_ok])
+            self._run(force=True)
+            self.clock.advance(5)
+            self._envelope(f"20261231T152400Z-of1-b000-{'1' * 16}.json", [full_err])
+            denied = ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+            self.server.faults["upload"].append(_UNAVAILABLE)
+            self.server.faults["job"].extend([denied] * 40)
+            self._run(max_retry_age_s=1500, force=True)
+            for _ in range(4):
+                self.clock.advance(700)
+                self._run(max_retry_age_s=1500, force=True)
+            self.server.faults.clear()
+            self._envelope(f"20261231T152500Z-of2-b000-{'2' * 16}.json", [meta_ok_v2])
+            self._run(enabled=False)
+            parked = [r for copy in self._uncertain() for r in copy["rows"]]
+            self.assertEqual(sorted(r["user_id"] for r in parked), ["u1", "u2"])
+
+        with self.subTest(case="same_prefix_dead_letter_does_not_prevent_unchanged_meta_dedup"):
+            self._fresh()
+            bid0 = "20261231T152600Z-symdl0"
+            full_ok = _row(
+                "ev-sym-dl",
+                content=json.dumps({"text": "FULL_SYM_OK"}),
+                status="OK",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            full_err = _row(
+                "ev-sym-dl",
+                content=json.dumps({"text": "FULL_SYM_ERR"}),
+                status="ERROR",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            meta_ok = _row(
+                "ev-sym-dl",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            self.server.reply_done = True
+            self._envelope(f"{bid0}-b000-{'0' * 16}.json", [full_ok])
+            self._run(force=True)
+            self.server.faults["upload"].append(("status", 400, _error(400, "bad", "invalid")))
+            self._envelope(f"{bid0}-b001-{'1' * 16}.json", [full_err])
+            self._run(force=True)
+            self.assertEqual(len(self._dead_letters()), 1)
+            self._envelope(f"{bid0}-b002-{'2' * 16}.json", [meta_ok])
+            res = self._run(force=True)
+            self.assertEqual(res.rows_already_loaded, 1)
+            with self.server.lock:
+                self.assertEqual(len(self.server.table), 1)
+                self.assertEqual(self.server.table[0]["status"], "OK")
 
 
 if __name__ == "__main__":
