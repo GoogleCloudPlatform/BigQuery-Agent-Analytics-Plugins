@@ -725,11 +725,7 @@ def _planner_slot_with_step_key(
               step_type=step_type,
           )
       ]
-      if len(unused_hint_matches) == 1:
-        return best_key, best_calls, unused_hint_matches[0]
-      if len(unused_hint_matches) > 1 and not any(
-          str(best_calls[i].get("id") or "") for i in unused_hint_matches
-      ):
+      if unused_hint_matches:
         return best_key, best_calls, unused_hint_matches[0]
       if not used_set:
         hint_matches = [
@@ -744,7 +740,78 @@ def _planner_slot_with_step_key(
         ]
         if len(hint_matches) == 1:
           return best_key, best_calls, hint_matches[0]
+      if step_type and step_type.strip().upper() not in ("", "GENERIC", "TOOL"):
+        return best_key, best_calls, len(best_calls)
   return best_key, best_calls, pos
+
+
+def _planner_slot_id_is_unambiguous(
+    best_calls: Sequence[Mapping[str, Any]] | None,
+    slot_pos: int,
+    *,
+    used_planner_slots: Mapping[str, Collection[int]] | None = None,
+    planner_key: str = "",
+    tool_name: str = "",
+    step_type: str = "",
+) -> bool:
+  """Returns True when `best_calls[slot_pos]["id"]` can be safely synthesized.
+
+  Suppresses ID synthesis onto an ID-less step when two or more compatible
+  slots in the same planner batch carry distinct non-empty IDs, so out-of-order
+  completion cannot mislabel one call with a sibling's ID.
+  """
+  if (
+      best_calls is None
+      or not (0 <= slot_pos < len(best_calls))
+      or not isinstance(best_calls[slot_pos], Mapping)
+  ):
+    return False
+  chosen_id = str(best_calls[slot_pos].get("id") or "")
+  if not chosen_id:
+    return False
+  hint_tool = tool_name if tool_name and tool_name.strip().lower() != "unknown" else ""
+  hint_stype = (
+      step_type
+      if step_type and step_type.strip().upper() not in ("", "GENERIC", "TOOL")
+      else ""
+  )
+  if not hint_tool and not hint_stype:
+    hint_tool = str(best_calls[slot_pos].get("name") or "")
+  if not hint_tool and not hint_stype:
+    return True
+  used_set: set[int] = set()
+  if planner_key and isinstance(used_planner_slots, Mapping):
+    raw_used = used_planner_slots.get(planner_key)
+    if isinstance(raw_used, Collection) and not isinstance(
+        raw_used, (str, bytes, bytearray)
+    ):
+      used_set = {
+          int(u)
+          for u in raw_used
+          if isinstance(u, int)
+          and not isinstance(u, bool)
+          and 0 <= u < len(best_calls)
+      }
+  reordered = any(u < slot_pos for u in range(slot_pos) if u not in used_set)
+  unused_compat_ids: set[str] = set()
+  all_compat_ids: set[str] = set()
+  for i, slot in enumerate(best_calls):
+    if not isinstance(slot, Mapping):
+      continue
+    s_id = str(slot.get("id") or "")
+    if not s_id:
+      continue
+    if _slot_name_matches_hint(
+        str(slot.get("name") or ""),
+        tool_name=hint_tool,
+        step_type=hint_stype,
+    ):
+      all_compat_ids.add(s_id)
+      if i not in used_set or i == slot_pos:
+        unused_compat_ids.add(s_id)
+      if len(unused_compat_ids) > 1 or (reordered and len(all_compat_ids) > 1):
+        return False
+  return True
 
 
 def _planner_slot_for_step(
@@ -2176,6 +2243,14 @@ def steps_to_rows(
               not active_slot_name
               or _tool_names_compatible(active_slot_name, tool_name)
               or (matched_slot_name and active_slot_name == matched_slot_name)
+          )
+          and _planner_slot_id_is_unambiguous(
+              best_calls,
+              slot_pos,
+              used_planner_slots=eff_used_slots,
+              planner_key=active_p_key,
+              tool_name=tool_name,
+              step_type=stype,
           )
       ):
         row_tool_call_id = str(best_calls[slot_pos]["id"])

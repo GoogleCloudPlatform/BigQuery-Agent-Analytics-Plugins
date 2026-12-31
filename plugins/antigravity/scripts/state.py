@@ -49,6 +49,7 @@ _MAX_PENDING_LLM_CALLS = 64
 _MAX_PLANNER_STEPS = 64
 _MAX_STEP_TOOL_META = 256
 _MAX_STEP_TOOL_META_QUEUE_PER_STEP = 16
+_MAX_PRIOR_ENDED_BY_TOOL = 32
 _MAX_PLANNER_TOOL_NAMES = 64
 _MAX_PLANNER_TOOL_CALLS = 64
 _MAX_EMITTED_TOOL_STEPS = _MAX_EMITTED_STEPS
@@ -2738,6 +2739,21 @@ def _sanitize_step_tool_meta_entry(
         and 0 <= tval <= _MAX_TIME_MS
     ):
       entry[tkey] = tval
+  raw_prior = v.get("prior_ended_by_tool")
+  if isinstance(raw_prior, dict):
+    clean_prior: dict[str, int] = {}
+    for pk, pv in list(raw_prior.items())[-_MAX_PRIOR_ENDED_BY_TOOL:]:
+      if (
+          isinstance(pk, str)
+          and pk
+          and len(pk) <= 136
+          and isinstance(pv, int)
+          and not isinstance(pv, bool)
+          and 0 < pv <= _MAX_TIME_MS
+      ):
+        clean_prior[pk] = pv
+    if clean_prior:
+      entry["prior_ended_by_tool"] = clean_prior
   return entry or None
 
 

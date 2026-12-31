@@ -1300,9 +1300,55 @@ class _StepCallIndex:
         first_ts = [
             float(c.start_key[0])
             if c.start_key is not None
-            else (float(c.end_key[0]) if c.end_key is not None else 0.0)
+            else (float(c.end_key[0]) if c.end_key is not None else -math.inf)
             for c in calls
         ]
+
+        def _build_max_ts_tree(indices: list[int]) -> tuple[int, list[float]]:
+            m = len(indices)
+            size = 1
+            while size < m:
+                size <<= 1
+            tree = [-math.inf] * (2 * size)
+            for k, idx in enumerate(indices):
+                tree[size + k] = first_ts[idx]
+            for k in range(size - 1, 0, -1):
+                lv = tree[2 * k]
+                rv = tree[2 * k + 1]
+                tree[k] = lv if lv >= rv else rv
+            return size, tree
+
+        def _first_pos_gt(
+            size: int, tree: list[float], m: int, lo: int, thresh: float
+        ) -> int:
+            if lo >= m:
+                return m
+            left = lo + size
+            right = m + size
+            left_nodes: list[int] = []
+            right_nodes: list[int] = []
+            while left < right:
+                if left & 1:
+                    left_nodes.append(left)
+                    left += 1
+                if right & 1:
+                    right -= 1
+                    right_nodes.append(right)
+                left >>= 1
+                right >>= 1
+            right_nodes.reverse()
+            for node in left_nodes + right_nodes:
+                if tree[node] <= thresh:
+                    continue
+                while node < size:
+                    lc = 2 * node
+                    if tree[lc] > thresh:
+                        node = lc
+                    else:
+                        node = lc + 1
+                return node - size
+            return m
+
         next_ats: list[float | None] = [None] * n
         run_start = 0
         while run_start < n:
@@ -1324,44 +1370,54 @@ class _StepCallIndex:
                 run_by_tk.setdefault(tk_j, []).append(j)
                 run_by_cid.setdefault(cid_j, []).append(j)
                 run_all.append(j)
+            tree_by_tk_cid = {
+                k: _build_max_ts_tree(v) for k, v in run_by_tk_cid.items()
+            }
+            tree_by_tk = {k: _build_max_ts_tree(v) for k, v in run_by_tk.items()}
+            tree_by_cid = {k: _build_max_ts_tree(v) for k, v in run_by_cid.items()}
+            tree_all = _build_max_ts_tree(run_all)
             for i in range(run_start, stop_j):
                 c_i = calls[i]
                 if c_i.end_key is None:
                     next_ats[i] = calls[stop_j].max_at if stop_j < n else None
                     continue
                 e_end = float(c_i.end_key[0])
-                j_start = bisect.bisect_right(first_ts, e_end + 1e-9, i + 1, stop_j)
+                thresh = e_end + 1e-9
                 tk_i = _tool_compat_key(c_i.tool_name)
                 cid_i = c_i.tool_call_id
-                cand_lists: list[list[int]] = []
+                cand_lists: list[tuple[list[int], tuple[int, list[float]]]] = []
                 if not tk_i and not cid_i:
-                    cand_lists.append(run_all)
+                    cand_lists.append((run_all, tree_all))
                 elif tk_i and not cid_i:
                     for tk_q in (tk_i, ""):
                         lst_q = run_by_tk.get(tk_q)
                         if lst_q:
-                            cand_lists.append(lst_q)
+                            cand_lists.append((lst_q, tree_by_tk[tk_q]))
                 elif not tk_i and cid_i:
                     for cid_q in (cid_i, ""):
                         lst_q = run_by_cid.get(cid_q)
                         if lst_q:
-                            cand_lists.append(lst_q)
+                            cand_lists.append((lst_q, tree_by_cid[cid_q]))
                 else:
                     for pair_q in ((tk_i, cid_i), (tk_i, ""), ("", cid_i), ("", "")):
                         lst_q = run_by_tk_cid.get(pair_q)
                         if lst_q:
-                            cand_lists.append(lst_q)
+                            cand_lists.append((lst_q, tree_by_tk_cid[pair_q]))
                 best_j: int | None = None
-                for lst_q in cand_lists:
-                    pos_q = bisect.bisect_left(lst_q, j_start)
-                    while pos_q < len(lst_q):
+                for lst_q, (sz_q, tr_q) in cand_lists:
+                    m_q = len(lst_q)
+                    lo_q = bisect.bisect_right(lst_q, i)
+                    while lo_q < m_q:
+                        pos_q = _first_pos_gt(sz_q, tr_q, m_q, lo_q, thresh)
+                        if pos_q >= m_q:
+                            break
                         cand_j = lst_q[pos_q]
                         if best_j is not None and cand_j >= best_j:
                             break
                         if not _is_concurrent_sibling(c_i, calls[cand_j]):
                             best_j = cand_j
                             break
-                        pos_q += 1
+                        lo_q = pos_q + 1
                 if best_j is not None:
                     next_ats[i] = calls[best_j].max_at
                 elif stop_j < n:
@@ -1824,6 +1880,57 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         unpassed_tks_by_step_inv.setdefault(si_key, {}).setdefault(tk, set()).add(cid)
         unpassed_cids_by_step_inv.setdefault(si_key, {}).setdefault(cid, set()).add(tk)
 
+    def _rekey_unpassed(
+        step_num: int,
+        call: _HookCall,
+        old_inv: str,
+        old_tk: str,
+        old_cid: str,
+    ) -> None:
+        new_inv = call.inv
+        new_tk = _tool_compat_key(call.tool_name)
+        new_cid = call.tool_call_id
+        if (new_inv, new_tk, new_cid) == (old_inv, old_tk, old_cid):
+            return
+        by_inv = unpassed_by_step_inv.get(step_num)
+        if not by_inv:
+            return
+        old_buckets = by_inv.get(old_inv)
+        if not old_buckets:
+            return
+        old_bkey = (old_tk, old_cid)
+        lst_old = old_buckets.get(old_bkey)
+        if not lst_old:
+            return
+        found_idx = -1
+        for idx_u, item in enumerate(lst_old):
+            if item is call:
+                found_idx = idx_u
+                break
+        if found_idx < 0:
+            return
+        lst_old.pop(found_idx)
+        if not lst_old:
+            del old_buckets[old_bkey]
+            old_si = (step_num, old_inv)
+            old_tk_idx = unpassed_tks_by_step_inv.get(old_si)
+            if old_tk_idx and old_tk in old_tk_idx:
+                old_tk_idx[old_tk].discard(old_cid)
+                if not old_tk_idx[old_tk]:
+                    del old_tk_idx[old_tk]
+            old_cid_idx = unpassed_cids_by_step_inv.get(old_si)
+            if old_cid_idx and old_cid in old_cid_idx:
+                old_cid_idx[old_cid].discard(old_tk)
+                if not old_cid_idx[old_cid]:
+                    del old_cid_idx[old_cid]
+        if not old_buckets:
+            del by_inv[old_inv]
+            old_si = (step_num, old_inv)
+            unpassed_tks_by_step_inv.pop(old_si, None)
+            unpassed_cids_by_step_inv.pop(old_si, None)
+        if not call.passed:
+            _note_unpassed(step_num, new_inv, call)
+
     def _update_closed_bucket(
         store: dict[Any, tuple[float, float, float, float]],
         b_key: Any,
@@ -2187,6 +2294,9 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 allow_partial_id=False,
             )
             if cur is not None:
+                old_inv = cur.inv
+                old_tk = _tool_compat_key(cur.tool_name)
+                old_cid = cur.tool_call_id
                 cur.started = True
                 cur.start_key = key
                 if span_id and not cur.span_id:
@@ -2195,6 +2305,9 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     cur.tool_name = tool_name
                 if tool_call_id and not cur.tool_call_id:
                     cur.tool_call_id = tool_call_id
+                if inv and not cur.inv:
+                    cur.inv = inv
+                _rekey_unpassed(step, cur, old_inv, old_tk, old_cid)
                 _note_closed_inv(step, cur.inv or inv, cur)
                 _note_step_inv_max(step, cur.inv or inv, cur.max_at)
             else:
@@ -2257,6 +2370,9 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 allow_partial_id=True,
             )
             if cur is not None:
+                old_inv = cur.inv
+                old_tk = _tool_compat_key(cur.tool_name)
+                old_cid = cur.tool_call_id
                 cur.end_key = key
                 cur.provisional_row = row
                 cur.exit_code = exit_code
@@ -2269,6 +2385,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     cur.tool_call_id = tool_call_id
                 if inv and not cur.inv:
                     cur.inv = inv
+                _rekey_unpassed(step, cur, old_inv, old_tk, old_cid)
                 provisional_calls.append(cur)
                 eff_inv_c = cur.inv or inv
                 _note_closed_inv(step, eff_inv_c, cur)

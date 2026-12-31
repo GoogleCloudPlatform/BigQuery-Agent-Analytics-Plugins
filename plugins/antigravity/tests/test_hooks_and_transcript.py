@@ -72647,6 +72647,361 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
             )
         )
 
+  def test_reordered_mixed_batch_with_multiple_id_slots_avoids_bogus_id_synthesis(
+      self,
+  ) -> None:
+    """Reordered mixed planner batches bind compatible slots without guessing sibling IDs."""
+    planner = {
+        "1": [
+            {"id": "c1", "name": "read_file"},
+            {"id": "c2", "name": "run_command"},
+            {"id": "c3", "name": "run_command"},
+        ]
+    }
+    _, calls, pos = transcript._planner_slot_with_step_key(
+        2,
+        planner,
+        set(),
+        tool_name="run_command",
+        step_type="RUN_COMMAND",
+    )
+    self.assertIsNotNone(calls)
+    self.assertEqual(pos, 1)
+    self.assertEqual(calls[pos]["name"], "run_command")
+
+    # Once all compatible run_command slots are used, an explicit RUN_COMMAND
+    # does not fall back onto the unused read_file slot, whereas a GENERIC
+    # step still exposes slot 0 so mismatched run_command meta is rejected.
+    _, calls_exhausted, pos_explicit = transcript._planner_slot_with_step_key(
+        4,
+        planner,
+        {2, 3},
+        used_planner_slots={"1": [1, 2]},
+        tool_name="run_command",
+        step_type="RUN_COMMAND",
+    )
+    self.assertEqual(pos_explicit, len(calls_exhausted))
+    ok_generic, _ = transcript.step_matches_tool_meta(
+        {
+            "step_index": 4,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "1970-01-01T00:00:10Z",
+            "content": "file text",
+        },
+        {
+            "tool_name": "run_command",
+            "span_id": "sp-extra-cmd",
+            "trace_id": "tr-1",
+            "turn_ms": 10_000,
+        },
+        trace_id="tr-1",
+        planner_tool_calls=planner,
+        emitted_tool_steps={2, 3},
+        used_planner_slots={"1": [1, 2]},
+    )
+    self.assertFalse(ok_generic)
+
+    env, tfile, _ = self._make_env("reordered_mixed_batch_two_id_cmds")
+    captured: list[dict[str, object]] = []
+    common = {
+        "conversationId": "conv-reordered-two-id-cmds",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+    clock = [10_000]
+    with mock.patch.object(
+        hook_entrypoint, "_now_ms", side_effect=lambda: clock[0]
+    ):
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {**common, "invocationNum": 0, "lastUserInput": "mixed 3 calls"},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      for step_i, tname in ((2, "run_command"), (3, "run_command"), (4, "read_file")):
+        clock[0] += 10
+        hook_entrypoint.handle_hook(
+            "PreToolUse",
+            {**common, "stepIdx": step_i, "toolCall": {"name": tname}},
+            env=env,
+            enqueue_fn=lambda _c, r: captured.extend(r),
+        )
+      for step_obj in (
+          {
+              "step_index": 0,
+              "source": "USER_EXPLICIT",
+              "type": "USER_INPUT",
+              "status": "DONE",
+              "created_at": "1970-01-01T00:00:10Z",
+              "content": "mixed 3 calls",
+          },
+          {
+              "step_index": 1,
+              "source": "MODEL",
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "created_at": "1970-01-01T00:00:10Z",
+              "tool_calls": [
+                  {"id": "c1", "name": "read_file"},
+                  {"id": "c2", "name": "run_command"},
+                  {"id": "c3", "name": "run_command"},
+              ],
+          },
+          {
+              "step_index": 2,
+              "source": "MODEL",
+              "type": "GENERIC",
+              "status": "DONE",
+              "created_at": "1970-01-01T00:00:10Z",
+              "content": "cmd a output",
+          },
+          {
+              "step_index": 3,
+              "source": "MODEL",
+              "type": "RUN_COMMAND",
+              "status": "DONE",
+              "created_at": "1970-01-01T00:00:10Z",
+              "exit_code": 0,
+              "content": "cmd b output",
+          },
+          {
+              "step_index": 4,
+              "source": "MODEL",
+              "type": "VIEW_FILE",
+              "status": "DONE",
+              "created_at": "1970-01-01T00:00:10Z",
+              "path": "/tmp/missing.py",
+              "content": "",
+          },
+      ):
+        self._append(tfile, step_obj)
+      clock[0] = 10_200
+      hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              **common,
+              "stepIdx": 4,
+              "toolCall": {"name": "read_file"},
+              "error": "File not found",
+              "result": "",
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+
+    rows_by_step: dict[int, list[dict[str, object]]] = {}
+    for row in captured:
+      if row["event_type"] != "TOOL_COMPLETED":
+        continue
+      sidx = json.loads(str(row["attributes"])).get("step_index")
+      if isinstance(sidx, int):
+        rows_by_step.setdefault(sidx, []).append(row)
+
+    self.assertEqual(len(rows_by_step.get(4, [])), 1)
+    s4_attrs = json.loads(str(rows_by_step[4][0]["attributes"]))
+    self.assertFalse(s4_attrs.get("transcript_pending"))
+    self.assertEqual(rows_by_step[4][0]["status"], "ERROR")
+    self.assertEqual(s4_attrs.get("tool_call_id"), "c1")
+
+    self.assertEqual(len(rows_by_step.get(2, [])), 1)
+    self.assertEqual(len(rows_by_step.get(3, [])), 1)
+    s2_attrs = json.loads(str(rows_by_step[2][0]["attributes"]))
+    s3_attrs = json.loads(str(rows_by_step[3][0]["attributes"]))
+    self.assertEqual(s2_attrs.get("tool_name"), "run_command")
+    self.assertEqual(s3_attrs.get("tool_name"), "run_command")
+    self.assertIsNone(s2_attrs.get("tool_call_id"))
+    self.assertIsNone(s3_attrs.get("tool_call_id"))
+
+  def test_reused_step_sibling_chain_preserves_after_ms_across_reconcile(
+      self,
+  ) -> None:
+    """A->B->C same-turn sibling displacement retains A.ended_ms for C even after A reconciles."""
+    # Direct sanitizer bounds check for prior_ended_by_tool.
+    oversized = {f"u:tool_{i}": 10_000 + i for i in range(40)}
+    oversized["bad_bool"] = True  # type: ignore[assignment]
+    oversized["bad_zero"] = 0
+    sanitized = state._sanitize_step_tool_meta_entry({
+        "tool_name": "view_file",
+        "trace_id": "tr-1",
+        "ended_ms": 11_400,
+        "prior_ended_by_tool": oversized,
+    })
+    self.assertIsNotNone(sanitized)
+    clean_prior = sanitized.get("prior_ended_by_tool")
+    self.assertIsInstance(clean_prior, dict)
+    self.assertLessEqual(len(clean_prior), state._MAX_PRIOR_ENDED_BY_TOOL)
+    self.assertNotIn("bad_bool", clean_prior)
+    self.assertNotIn("bad_zero", clean_prior)
+
+    # Distinct-ID parallel siblings do not poison each other across B displacement,
+    # whereas crossing into a new turn promotes the max prior-turn ended_ms.
+    a_id = {
+        "trace_id": "tr-1",
+        "tool_name": "run_command",
+        "tool_call_id": "c1",
+        "ended_ms": 11_200,
+    }
+    b_after, b_prior = hook_entrypoint._inherited_after_ms(
+        a_id,
+        trace_id="tr-1",
+        tool_name="view_file",
+        tool_call_id="c2",
+        transcript_mod=transcript,
+    )
+    self.assertEqual(b_after, 0)
+    b_id = {
+        "trace_id": "tr-1",
+        "tool_name": "view_file",
+        "tool_call_id": "c2",
+        "ended_ms": 11_400,
+        "prior_ended_by_tool": b_prior,
+    }
+    c_after, _ = hook_entrypoint._inherited_after_ms(
+        b_id,
+        trace_id="tr-1",
+        tool_name="run_command",
+        tool_call_id="c3",
+        transcript_mod=transcript,
+    )
+    self.assertEqual(c_after, 0)
+    retry_same_id_after, _ = hook_entrypoint._inherited_after_ms(
+        b_id,
+        trace_id="tr-1",
+        tool_name="run_command",
+        tool_call_id="c1",
+        transcript_mod=transcript,
+    )
+    self.assertEqual(retry_same_id_after, 11_200)
+    next_turn_after, next_turn_prior = hook_entrypoint._inherited_after_ms(
+        b_id,
+        trace_id="tr-2",
+        tool_name="run_command",
+        tool_call_id="c4",
+        transcript_mod=transcript,
+    )
+    self.assertEqual(next_turn_after, 11_400)
+    self.assertEqual(next_turn_prior, {"t:": 11_400})
+
+    # End-to-end: A (run_command) reconciles at 11_200 and leaves the queue,
+    # B (view_file) displaces A and ends at 11_400, then C (run_command)
+    # starts at 11_500 and must still inherit after_ms >= 11_200.
+    env, tfile, state_dir = self._make_env("abc_chain_post_reconcile")
+    captured: list[dict[str, object]] = []
+    common = {
+        "conversationId": "conv-abc-post-reconcile",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+    clock = [10_000]
+    with mock.patch.object(
+        hook_entrypoint, "_now_ms", side_effect=lambda: clock[0]
+    ):
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {**common, "invocationNum": 0, "lastUserInput": "abc chain"},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      self._append(
+          tfile,
+          {
+              "step_index": 0,
+              "source": "USER_EXPLICIT",
+              "type": "USER_INPUT",
+              "status": "DONE",
+              "created_at": "1970-01-01T00:00:10Z",
+              "content": "abc chain",
+          },
+      )
+      clock[0] = 10_100
+      hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {**common, "stepIdx": 5, "toolCall": {"name": "run_command"}},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      self._append(
+          tfile,
+          {
+              "step_index": 5,
+              "source": "MODEL",
+              "type": "RUN_COMMAND",
+              "status": "DONE",
+              "created_at": "1970-01-01T00:00:10Z",
+              "exit_code": 0,
+              "content": "out-A",
+          },
+      )
+      clock[0] = 11_200
+      hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              **common,
+              "stepIdx": 5,
+              "toolCall": {"name": "run_command"},
+              "result": "out-A",
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      clock[0] = 11_300
+      hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {**common, "stepIdx": 5, "toolCall": {"name": "view_file"}},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      clock[0] = 11_400
+      hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              **common,
+              "stepIdx": 5,
+              "toolCall": {"name": "view_file"},
+              "result": "file-B",
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      clock[0] = 11_500
+      hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {**common, "stepIdx": 5, "toolCall": {"name": "run_command"}},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      st = json.loads(next(state_dir.glob("*.json")).read_text(encoding="utf-8"))
+      c_meta = (st.get("step_tool_meta") or {}).get("5") or {}
+      self.assertGreaterEqual(int(c_meta.get("after_ms") or 0), 11_200)
+      # Stale 10s step is rejected for C, while a fresh 12s step matches C.
+      ok_stale, _ = transcript.step_matches_tool_meta(
+          {
+              "step_index": 5,
+              "type": "RUN_COMMAND",
+              "status": "DONE",
+              "created_at": "1970-01-01T00:00:10Z",
+              "exit_code": 0,
+              "content": "out-A",
+          },
+          c_meta,
+          trace_id=str(c_meta.get("trace_id") or ""),
+      )
+      self.assertFalse(ok_stale)
+      ok_fresh, _ = transcript.step_matches_tool_meta(
+          {
+              "step_index": 5,
+              "type": "RUN_COMMAND",
+              "status": "DONE",
+              "created_at": "1970-01-01T00:00:12Z",
+              "exit_code": 0,
+              "content": "out-C",
+          },
+          c_meta,
+          trace_id=str(c_meta.get("trace_id") or ""),
+      )
+      self.assertTrue(ok_fresh)
+
 
 if __name__ == "__main__":
   unittest.main()

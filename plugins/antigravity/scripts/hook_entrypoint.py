@@ -2675,45 +2675,159 @@ def _find_existing_step_meta(
   return None
 
 
+def _tool_compat_key_for_after_ms(
+    tool_name: str, transcript_mod: Any
+) -> str:
+  t = str(tool_name or "").strip().lower()
+  if not t or t == "unknown":
+    return ""
+  if t in transcript_mod._COMMAND_TOOL_NAMES:
+    return "run_command"
+  if t in ("view_file", "read_file"):
+    return "read_file"
+  return t
+
+
+def _record_prior_ended_entry(
+    target: dict[str, int],
+    *,
+    tool_key: str,
+    tool_call_id: str,
+    ended_ms: int,
+) -> None:
+  if ended_ms <= 0:
+    return
+  keys: tuple[str, ...]
+  if not tool_call_id:
+    keys = (f"u:{tool_key}", "u:*")
+  else:
+    keys = (
+        f"a:{tool_key}",
+        "a:*",
+        f"i:{tool_call_id}:{tool_key}",
+        f"i:{tool_call_id}:*",
+    )
+  for k in keys:
+    if ended_ms > target.get(k, 0):
+      target[k] = ended_ms
+
+
 def _inherited_after_ms(
     prev_meta: Any,
     *,
+    queued_metas: Sequence[Any] = (),
     trace_id: str,
     tool_name: str,
     tool_call_id: str,
     transcript_mod: Any,
-) -> int:
-  """Returns the lower-bound step timestamp inherited from a displaced entry.
+    max_prior_keys: int = 32,
+) -> tuple[int, dict[str, int]]:
+  """Returns `(after_ms, prior_ended_by_tool)` inherited from prior step entries.
 
-  Same-turn parallel siblings reusing a step index (distinguished by distinct
-  non-empty call IDs or incompatible known tool names) can execute sequentially
-  in hooks while sharing a coarse batch timestamp; keep any prior `after_ms`
-  floor without advancing it to the sibling's `ended_ms`.
+  Inspects both `prev_meta` and any queued displaced entries for the same step
+  index. Same-turn parallel siblings (distinguished by distinct non-empty call
+  IDs or incompatible known tool names) do not advance `after_ms` to each
+  other's `ended_ms`, while a bounded same-turn `prior_ended_by_tool` map
+  preserves earlier compatible `ended_ms` floors across sibling displacements
+  even after the earlier call reconciles and leaves the queue.
   """
-  if not isinstance(prev_meta, Mapping):
-    return 0
-  prev_after = int(prev_meta.get("after_ms") or 0)
-  prev_ended = int(prev_meta.get("ended_ms") or 0)
-  prev_trace = str(prev_meta.get("trace_id") or "")
-  if trace_id and prev_trace == trace_id:
-    prev_cid = str(prev_meta.get("tool_call_id") or "")
-    if tool_call_id and prev_cid and tool_call_id != prev_cid:
-      return prev_after
-    prev_tool = str(prev_meta.get("tool_name") or "").strip().lower()
-    cur_tool = str(tool_name or "").strip().lower()
-    if (
-        prev_tool
-        and cur_tool
-        and prev_tool != "unknown"
-        and cur_tool != "unknown"
-        and not transcript_mod._tool_names_compatible(prev_tool, cur_tool)
-        and not (
-            prev_tool in transcript_mod._COMMAND_TOOL_NAMES
-            and cur_tool in transcript_mod._COMMAND_TOOL_NAMES
-        )
-    ):
-      return prev_after
-  return max(prev_ended, prev_after)
+  entries: list[Mapping[str, Any]] = []
+  if isinstance(prev_meta, Mapping):
+    entries.append(prev_meta)
+  if isinstance(queued_metas, Sequence) and not isinstance(
+      queued_metas, (str, bytes, bytearray)
+  ):
+    for q_entry in queued_metas:
+      if isinstance(q_entry, Mapping):
+        entries.append(q_entry)
+  if not entries:
+    return 0, {}
+
+  cur_tk = _tool_compat_key_for_after_ms(tool_name, transcript_mod)
+  after_ms = 0
+  carried_prior: dict[str, int] = {}
+
+  for entry in entries:
+    e_after = int(entry.get("after_ms") or 0)
+    e_ended = int(entry.get("ended_ms") or 0)
+    e_trace = str(entry.get("trace_id") or "")
+    if not (trace_id and e_trace == trace_id):
+      cross_floor = max(e_ended, e_after)
+      raw_prior_x = entry.get("prior_ended_by_tool")
+      if isinstance(raw_prior_x, Mapping):
+        for pv in raw_prior_x.values():
+          if isinstance(pv, int) and not isinstance(pv, bool) and pv > cross_floor:
+            cross_floor = pv
+      if cross_floor > after_ms:
+        after_ms = cross_floor
+      if cross_floor > carried_prior.get("t:", 0):
+        carried_prior["t:"] = cross_floor
+      continue
+    raw_prior = entry.get("prior_ended_by_tool")
+    if isinstance(raw_prior, Mapping):
+      for pk, pv in raw_prior.items():
+        if (
+            isinstance(pk, str)
+            and pk
+            and isinstance(pv, int)
+            and not isinstance(pv, bool)
+            and pv > 0
+            and pv > carried_prior.get(pk, 0)
+        ):
+          carried_prior[pk] = pv
+    elif e_after > 0:
+      if e_after > after_ms:
+        after_ms = e_after
+      if e_after > carried_prior.get("t:", 0):
+        carried_prior["t:"] = e_after
+    e_cid = str(entry.get("tool_call_id") or "")
+    e_tk = _tool_compat_key_for_after_ms(
+        str(entry.get("tool_name") or ""), transcript_mod
+    )
+    if e_ended > 0:
+      _record_prior_ended_entry(
+          carried_prior,
+          tool_key=e_tk,
+          tool_call_id=e_cid,
+          ended_ms=e_ended,
+      )
+      is_parallel_sib = (
+          bool(tool_call_id and e_cid and tool_call_id != e_cid)
+          or bool(cur_tk and e_tk and cur_tk != e_tk)
+      )
+      if not is_parallel_sib:
+        after_ms = max(after_ms, e_ended)
+
+  if carried_prior:
+    if not tool_call_id and not cur_tk:
+      lookup_keys: tuple[str, ...] = ("t:", "u:*", "a:*")
+    elif not tool_call_id and cur_tk:
+      lookup_keys = ("t:", f"u:{cur_tk}", "u:", f"a:{cur_tk}", "a:")
+    elif tool_call_id and not cur_tk:
+      lookup_keys = ("t:", "u:*", f"i:{tool_call_id}:*")
+    else:
+      lookup_keys = (
+          "t:",
+          f"u:{cur_tk}",
+          "u:",
+          f"i:{tool_call_id}:{cur_tk}",
+          f"i:{tool_call_id}:",
+      )
+    for lk in lookup_keys:
+      lv = carried_prior.get(lk, 0)
+      if lv > after_ms:
+        after_ms = lv
+    if len(carried_prior) > max_prior_keys:
+      turn_floor = carried_prior.pop("t:", 0)
+      keep_n = max(0, max_prior_keys - (1 if turn_floor > 0 else 0))
+      top_items = sorted(
+          carried_prior.items(), key=lambda kv: kv[1], reverse=True
+      )[:keep_n]
+      carried_prior = dict(top_items)
+      if turn_floor > 0:
+        carried_prior["t:"] = turn_floor
+
+  return after_ms, carried_prior
 
 
 def _enqueue_displaced_step_meta(
@@ -10686,12 +10800,14 @@ def handle_hook(
                 or s_key_pre in emitted_tool_sigs
                 or step_idx < int(st.get("pre_inv_step_baseline") or 0)
             )
-            after_ms = _inherited_after_ms(
+            after_ms, prior_ended_by_tool = _inherited_after_ms(
                 prev_meta,
+                queued_metas=step_tool_meta_queue.get(s_key_pre, ()),
                 trace_id=trace_id,
                 tool_name=tool_name,
                 tool_call_id=tool_call_id,
                 transcript_mod=transcript_mod,
+                max_prior_keys=state_mod._MAX_PRIOR_ENDED_BY_TOOL,
             )
             if isinstance(prev_meta, Mapping):
               _enqueue_displaced_step_meta(
@@ -10708,6 +10824,8 @@ def handle_hook(
             meta_entry = {}
             if after_ms > 0:
               meta_entry["after_ms"] = after_ms
+            if prior_ended_by_tool:
+              meta_entry["prior_ended_by_tool"] = prior_ended_by_tool
             if comp_reused:
               meta_entry["reused_step"] = True
             step_tool_meta[s_key_pre] = meta_entry
@@ -10808,16 +10926,18 @@ def handle_hook(
                   and tool_span in emitted_tool_spans
               )
           )
-          after_ms = (
+          after_ms, prior_ended_by_tool = (
               _inherited_after_ms(
                   prev_meta,
+                  queued_metas=step_tool_meta_queue.get(s_key_pre, ()),
                   trace_id=trace_id,
                   tool_name=tool_name,
                   tool_call_id=tool_call_id,
                   transcript_mod=transcript_mod,
+                  max_prior_keys=state_mod._MAX_PRIOR_ENDED_BY_TOOL,
               )
               if existing_pre is None
-              else 0
+              else (0, {})
           )
           if int(st.get("transcript_offset") or 0) > 0:
             emitted_steps.discard(step_idx)
@@ -10883,6 +11003,8 @@ def handle_hook(
               new_meta["turn_ms"] = cur_turn_ms
             if after_ms > 0:
               new_meta["after_ms"] = after_ms
+            if prior_ended_by_tool:
+              new_meta["prior_ended_by_tool"] = prior_ended_by_tool
             if step_reused:
               new_meta["reused_step"] = True
             step_tool_meta[s_key_pre] = new_meta
@@ -11174,6 +11296,15 @@ def handle_hook(
           ):
             pre_existing_emitted = False
         else:
+          after_ms, prior_ended_by_tool = _inherited_after_ms(
+              prev_meta,
+              queued_metas=step_tool_meta_queue.get(s_key_pt, ()),
+              trace_id=trace_id,
+              tool_name=tool_name,
+              tool_call_id=tool_call_id,
+              transcript_mod=transcript_mod,
+              max_prior_keys=state_mod._MAX_PRIOR_ENDED_BY_TOOL,
+          )
           if isinstance(prev_meta, Mapping):
             _enqueue_displaced_step_meta(
                 step_tool_meta_queue,
@@ -11183,7 +11314,6 @@ def handle_hook(
                 max_per_step=state_mod._MAX_STEP_TOOL_META_QUEUE_PER_STEP,
                 max_keys=state_mod._MAX_STEP_TOOL_META,
             )
-          after_ms = 0
           existing_spans_pt = _step_meta_spans(
               step_tool_meta, step_tool_meta_queue, s_key_pt
           )
@@ -11205,13 +11335,6 @@ def handle_hook(
               or prior_turn_reused
               or has_new_disk_tool_step
               or (pre_existing_emitted and not own_unhooked_emitted)
-          )
-          after_ms = _inherited_after_ms(
-              prev_meta,
-              trace_id=trace_id,
-              tool_name=tool_name,
-              tool_call_id=tool_call_id,
-              transcript_mod=transcript_mod,
           )
           had_prior_emitted_pt = bool(
               (pre_existing_emitted and not own_unhooked_emitted)
@@ -11280,6 +11403,8 @@ def handle_hook(
             meta_entry["turn_ms"] = eff_turn_ms
           if after_ms > 0:
             meta_entry["after_ms"] = after_ms
+          if prior_ended_by_tool:
+            meta_entry["prior_ended_by_tool"] = prior_ended_by_tool
           if step_reused_pt:
             meta_entry["reused_step"] = True
           step_tool_meta[s_key_pt] = meta_entry
@@ -12110,10 +12235,22 @@ def handle_hook(
                   )
               )
           ):
+            can_synth_slot_id = (
+                not tool_call_id
+                and bool(best_c[slot_p].get("id"))
+                and transcript_mod._planner_slot_id_is_unambiguous(
+                    best_c,
+                    slot_p,
+                    used_planner_slots=used_planner_slots,
+                    planner_key=active_p_key,
+                    tool_name=eff_pt_name,
+                    step_type=cand_stype,
+                )
+            )
             _record_used_planner_slot(
                 used_planner_slots, active_p_key, slot_p, len(best_c)
             )
-            if not tool_call_id and best_c[slot_p].get("id"):
+            if can_synth_slot_id:
               tool_call_id = str(best_c[slot_p]["id"])
           if tool_call_id and isinstance(meta_entry, dict):
             meta_entry["tool_call_id"] = tool_call_id

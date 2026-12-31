@@ -6536,6 +6536,153 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
         self.assertEqual(len(retry_prov), 1)
         self.assertEqual(retry_prov[0]["span_id"], "sp-2")
 
+    def test_step_call_index_handles_non_monotonic_late_tool_starting_skew(
+        self,
+    ) -> None:
+        """Non-monotonic start timestamps from skewed TOOL_STARTING do not skip earlier next_ats."""
+        import trace_inspector as ti
+
+        c0 = ti._HookCall(
+            inv="inv-1",
+            step=5,
+            span_id="s0",
+            tool_name="run_command",
+            tool_call_id="",
+            turn_start_at=9.0,
+            first_step=1,
+            prev_turn_at=0.0,
+            earlier_end_at=0.0,
+            started=True,
+            start_key=(10.0, "f", 1),
+            end_key=(10.5, "f", 2),
+        )
+        c1 = ti._HookCall(
+            inv="inv-1",
+            step=5,
+            span_id="s1",
+            tool_name="run_command",
+            tool_call_id="",
+            turn_start_at=9.0,
+            first_step=1,
+            prev_turn_at=0.0,
+            earlier_end_at=0.0,
+            started=True,
+            start_key=(15.0, "f", 5),
+            end_key=(11.0, "f", 3),
+        )
+        c2 = ti._HookCall(
+            inv="inv-1",
+            step=5,
+            span_id="s2",
+            tool_name="view_file",
+            tool_call_id="",
+            turn_start_at=9.0,
+            first_step=1,
+            prev_turn_at=0.0,
+            earlier_end_at=0.0,
+            started=True,
+            start_key=(10.2, "f", 4),
+            end_key=(11.2, "f", 6),
+        )
+        c3 = ti._HookCall(
+            inv="inv-1",
+            step=5,
+            span_id="s3",
+            tool_name="run_command",
+            tool_call_id="",
+            turn_start_at=9.0,
+            first_step=1,
+            prev_turn_at=0.0,
+            earlier_end_at=0.0,
+            started=True,
+            start_key=(11.4, "f", 7),
+            end_key=(11.5, "f", 8),
+        )
+        idx = ti._StepCallIndex([c0, c1, c2, c3])
+        self.assertEqual(idx.next_ats[0], c1.max_at)
+        self.assertEqual(idx.next_ats[1], c3.max_at)
+
+    def test_promoted_unattributed_tool_starting_migrates_unpassed_invocation(
+        self,
+    ) -> None:
+        """Promoting an unattributed TOOL_STARTING onto an invocation migrates unpassed tracking."""
+        import trace_inspector as ti
+
+        def _mk(
+            ts: float,
+            seq: int,
+            et: str,
+            inv: str,
+            span: str,
+            step: int | None,
+            tool: str,
+            cid: str = "",
+            *,
+            prov: bool = False,
+        ) -> tuple[tuple[object, ...], dict[str, object]]:
+            attrs: dict[str, object] = {}
+            if step is not None:
+                attrs["step_index"] = step
+            if tool:
+                attrs["tool_name"] = tool
+            if cid:
+                attrs["tool_call_id"] = cid
+            if prov:
+                attrs["transcript_pending"] = True
+            return (
+                (ts, "f", seq),
+                {
+                    "event_type": et,
+                    "invocation_id": inv,
+                    "span_id": span,
+                    "status": "OK",
+                    "attributes": json.dumps(attrs),
+                    "content": json.dumps({"tool": tool, "tool_call_id": cid}),
+                },
+            )
+
+        items = [
+            _mk(9.0, 0, "INVOCATION_STARTING", "inv-1", "i1", None, ""),
+            _mk(10.0, 1, "TOOL_STARTING", "", "sp-1", 5, "run_command", "c1"),
+            _mk(10.5, 2, "TOOL_COMPLETED", "inv-1", "sp-1", 5, "run_command", "c1", prov=True),
+            _mk(10.8, 3, "TOOL_STARTING", "inv-1", "sp-2", 5, "view_file", "c2"),
+            _mk(11.0, 4, "TOOL_COMPLETED", "inv-1", "sp-2", 5, "view_file", "c2", prov=True),
+            _mk(10.0, 5, "TOOL_COMPLETED", "inv-1", "tx-1", 5, "run_command", ""),
+            _mk(10.0, 6, "TOOL_COMPLETED", "inv-1", "tx-2", 5, "view_file", ""),
+        ]
+        out = ti._timeline(items)
+        comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(comps), 2)
+        self.assertTrue(
+            all(
+                not json.loads(str(r["attributes"])).get("transcript_pending")
+                for r in comps
+            )
+        )
+
+
+        # Also verify a delayed transcript flush attributed to a later turn
+        # still reconciles sp-1 (proving sp-1 was not falsely marked passed by
+        # its same-invocation parallel sibling sp-2 after inv promotion).
+        delayed_items = [
+            _mk(9.0, 0, "INVOCATION_STARTING", "inv-1", "i1", None, ""),
+            _mk(10.0, 1, "TOOL_STARTING", "", "sp-1", 5, "run_command", "c1"),
+            _mk(10.5, 2, "TOOL_COMPLETED", "inv-1", "sp-1", 5, "run_command", "c1", prov=True),
+            _mk(10.8, 3, "TOOL_STARTING", "inv-1", "sp-2", 5, "view_file", "c2"),
+            _mk(11.0, 4, "TOOL_COMPLETED", "inv-1", "sp-2", 5, "view_file", "c2", prov=True),
+            _mk(10.0, 5, "TOOL_COMPLETED", "inv-2", "tx-1", 5, "run_command", ""),
+            _mk(10.0, 6, "TOOL_COMPLETED", "inv-1", "tx-2", 5, "view_file", ""),
+        ]
+        delayed_out = ti._timeline(delayed_items)
+        delayed_comps = [r for r in delayed_out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(delayed_comps), 2)
+        self.assertTrue(
+            all(
+                not json.loads(str(r["attributes"])).get("transcript_pending")
+                for r in delayed_comps
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
