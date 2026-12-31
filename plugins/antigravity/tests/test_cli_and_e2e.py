@@ -2019,6 +2019,54 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(r_flush.returncode, 0, r_flush.stdout + r_flush.stderr)
         self.assertEqual(json.loads(r_flush.stdout)["rows_sent"], len(dry_ids))
 
+    def test_drain_once_subprocess_e2e(self) -> None:
+        # Keep one real child-process E2E smoke test for the `drain` CLI subcommand
+        # (argv parsing, exit code, JSON stdout schema, and loopback upload).
+        r_en = self._run_cli([
+            "enable",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--gcp-project", "demo-gcp",
+            "--dataset", "agent_analytics",
+            "--agy-project", "e2e-proj",
+        ])
+        self.assertEqual(r_en.returncode, 0, r_en.stderr)
+
+        tfile = self._write_transcript(
+            "conv-drain-subproc", self._sample_transcript_lines(), trailing_newline=True
+        )
+        r_imp = self._run_cli([
+            "import",
+            str(tfile),
+            "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+        ])
+        self.assertEqual(r_imp.returncode, 0, r_imp.stdout + r_imp.stderr)
+        imp_payload = json.loads(r_imp.stdout)
+        expected_ids = imp_payload["event_ids"]
+        self.assertGreaterEqual(len(expected_ids), 1)
+        self.assertEqual(len(self.server.inserted_rows), 0)
+
+        r_drain = self._run_cli([
+            "drain",
+            "--once",
+            "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+        ], in_process=False)
+        self.assertEqual(r_drain.returncode, 0, r_drain.stdout + r_drain.stderr)
+        drain_payload = json.loads(r_drain.stdout)
+        self.assertEqual(drain_payload["action"], "drain")
+        self.assertTrue(drain_payload["ok"])
+        self.assertEqual(drain_payload["outcome"], "ok")
+        self.assertEqual(drain_payload["rows_sent"], len(expected_ids))
+        self.assertEqual(drain_payload["pending_remaining"], 0)
+        self.assertEqual(
+            [r["event_id"] for r in self.server.inserted_rows], expected_ids
+        )
+        self.assertEqual(self._spooled_envelopes(), [])
+
     def test_import_refuses_to_enqueue_rows_without_a_destination(self) -> None:
         import bqaa_agy  # noqa: PLC0415
 
@@ -8794,6 +8842,25 @@ class CliAndE2ETests(unittest.TestCase):
         })
         self.assertEqual(len(queues), 1, queues)
         return queues[0], rows
+
+    def test_invalid_drain_timeouts_are_rejected_before_queue_changes(self) -> None:
+        dest, _ = self._spool_rows_for_flush_wait("--dry-run")
+        pending = set(dest.glob("*.json"))
+        transcript = self.root / "wait-conv" / "transcript_full.jsonl"
+        base_args = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+        for command, raw in (
+            (["flush"], "nan"),
+            (["drain", "--once"], "inf"),
+            (["backfill"], "-1"),
+            (["import", str(transcript), "--flush"], "1e999"),
+        ):
+            with self.subTest(command=command, timeout=raw):
+                proc = self._run_cli([*command, f"--timeout={raw}", "--json", *base_args])
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                payload = json.loads(proc.stdout)
+                self.assertFalse(payload["ok"])
+                self.assertIn("--timeout to be a finite number of seconds >= 0", payload["error"])
+        self.assertEqual(set(dest.glob("*.json")), pending)
 
     def test_flush_wait_rejects_timeouts_that_are_not_finite_and_non_negative(self) -> None:
         base_args = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
