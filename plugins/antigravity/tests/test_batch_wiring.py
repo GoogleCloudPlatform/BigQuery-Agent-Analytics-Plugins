@@ -5480,15 +5480,37 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
                         release_peer.set()
                         worker.join(timeout=5.0)
                 else:
-                    timer = threading.Timer(0.15, release_peer.set)
-                    timer.start()
+                    real_acquire = drainer.acquire_dest_lock
+                    released = threading.Event()
+                    timers: list[threading.Timer] = []
+
+                    @contextlib.contextmanager
+                    def release_once_waiting(
+                        dest_dir: Path, *args: Any, **kwargs: Any
+                    ) -> Any:
+                        if (
+                            dest_dir == dest
+                            and float(kwargs.get("wait_s", 0.0) or 0.0) > 0.0
+                            and not released.is_set()
+                        ):
+                            released.set()
+                            timer = threading.Timer(0.05, release_peer.set)
+                            timers.append(timer)
+                            timer.start()
+                        with real_acquire(dest_dir, *args, **kwargs) as acquired:
+                            yield acquired
+
                     try:
-                        rc, out, err = self._run_cli(
-                            env, ws, cfg_path, "flush", "--wait", "--timeout", "5", "--json"
-                        )
+                        with mock.patch.object(
+                            drainer, "acquire_dest_lock", release_once_waiting
+                        ):
+                            rc, out, err = self._run_cli(
+                                env, ws, cfg_path, "flush", "--wait", "--timeout", "5", "--json"
+                            )
                     finally:
                         release_peer.set()
-                        timer.cancel()
+                        for timer in timers:
+                            timer.cancel()
                         worker.join(timeout=5.0)
                 payload = json.loads(out)
                 self.assertEqual(rc, 1, out + err)
@@ -5544,8 +5566,24 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
         )
         self.server.reply_done = True
         self.server.running_gets = 0
+        drainer_locked = threading.Event()
         drainer_done = threading.Event()
         drainer_res: dict[str, Any] = {}
+        drainer_err: list[BaseException] = []
+        real_acquire = drainer.acquire_dest_lock
+
+        @contextlib.contextmanager
+        def signal_when_load_job_locked(
+            dest_dir: Path, *args: Any, **kwargs: Any
+        ) -> Any:
+            with real_acquire(dest_dir, *args, **kwargs) as acquired:
+                if (
+                    dest_dir == dest
+                    and acquired
+                    and acquired.holder_lease_id.startswith("load_job:")
+                ):
+                    drainer_locked.set()
+                yield acquired
 
         def run_load_job_drainer() -> None:
             try:
@@ -5557,25 +5595,32 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
                         idle_exit_s=0.05,
                     )
                 )
+            except BaseException as exc:
+                drainer_err.append(exc)
             finally:
                 drainer_done.set()
+                drainer_locked.set()
 
-        bg = threading.Thread(target=run_load_job_drainer, daemon=True)
-        bg.start()
-        deadline = time.monotonic() + 15.0
-        while (
-            not drainer.is_load_job_drainer_locked(dest)
-            and not drainer_done.is_set()
-            and time.monotonic() < deadline
-        ):
-            time.sleep(0.02)
-        self.assertTrue(drainer.is_load_job_drainer_locked(dest), drainer_res)
-        asked, errors = bqaa_agy._request_load_job_flushes([dest], plan_insert)
-        if not asked:
-            # Ensure background drainer exits promptly even on fail-first before fix.
-            batch_exporter.request_flush(dest)
-        self.assertTrue(drainer_done.wait(timeout=10.0))
-        bg.join(timeout=5.0)
+        asked: list[Path] = []
+        errors: list[str] = []
+        with mock.patch.object(drainer, "acquire_dest_lock", signal_when_load_job_locked):
+            bg = threading.Thread(target=run_load_job_drainer, daemon=True)
+            bg.start()
+            try:
+                self.assertTrue(drainer_locked.wait(timeout=15.0))
+                self.assertEqual(drainer_err, [])
+                self.assertFalse(drainer_done.is_set(), drainer_res)
+                self.assertTrue(drainer.is_load_job_drainer_locked(dest), drainer_res)
+                asked, errors = bqaa_agy._request_load_job_flushes([dest], plan_insert)
+                if not asked:
+                    # Ensure background drainer exits promptly even on fail-first before fix.
+                    batch_exporter.request_flush(dest)
+                self.assertTrue(drainer_done.wait(timeout=10.0))
+            finally:
+                if not drainer_done.is_set():
+                    batch_exporter.request_flush(dest)
+                bg.join(timeout=5.0)
+        self.assertEqual(drainer_err, [])
         self.assertEqual((asked, errors), ([dest], []))
         self.assertEqual(drainer_res.get("outcome"), "ok", drainer_res)
         if (dest / _MARKER).exists():
