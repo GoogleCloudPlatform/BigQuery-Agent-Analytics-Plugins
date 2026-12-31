@@ -21720,9 +21720,60 @@ _NAME_VALUE_FLAG = (
     r"|tlscert|tlskey|url|user|volume|workdir)"
 )
 _NAME_VALUE_FLAG_RE = re.compile(rf"-[A-Za-z]*[ugh]|{_NAME_VALUE_FLAG}")
-_DOCKER_VALUE_FLAG_RE = re.compile(
-    rf"-[Dditq]*[acefHhlmpuvw]|{_NAME_VALUE_FLAG}"
+_DOCKER_EXTRA_VALUE_FLAG = (
+    r"--(?:add-host|attach|authfile|cap-add|cap-drop|cert-dir|cgroupns|cidfile"
+    r"|cpus|device|dns|dns-option|dns-search|domainname|expose|gpus|group-add"
+    r"|identity|ip|ipc|label|label-file|log-driver|log-opt|mac-address|memory"
+    r"|mount|pid|platform|pod|pull|restart|runtime|secret|security-opt"
+    r"|shm-size|stop-signal|stop-timeout|sysctl|tmpfs|tz|ulimit|userns|uts"
+    r"|volumes-from)"
 )
+_DOCKER_VALUE_FLAG_RE = re.compile(
+    rf"-[Dditq]*[acefHhlmpuvw]|{_NAME_VALUE_FLAG}|{_DOCKER_EXTRA_VALUE_FLAG}"
+)
+_DOCKER_SUBCOMMANDS = frozenset((
+    "build",
+    "commit",
+    "compose",
+    "container",
+    "cp",
+    "create",
+    "diff",
+    "down",
+    "events",
+    "exec",
+    "export",
+    "history",
+    "images",
+    "import",
+    "info",
+    "inspect",
+    "kill",
+    "load",
+    "logs",
+    "network",
+    "pause",
+    "port",
+    "ps",
+    "pull",
+    "push",
+    "restart",
+    "rm",
+    "rmi",
+    "run",
+    "save",
+    "start",
+    "stats",
+    "stop",
+    "system",
+    "tag",
+    "top",
+    "unpause",
+    "up",
+    "version",
+    "volume",
+    "wait",
+))
 _VALUE_FLAG_RES: dict[str, re.Pattern[str]] = {
     "docker": _DOCKER_VALUE_FLAG_RE,
     "docker-compose": _DOCKER_VALUE_FLAG_RE,
@@ -21745,12 +21796,17 @@ _CLI_NAMES = (
 _CLI_NAME_RE = re.compile(
     rf"((?:[A-Za-z]:)?[^=:]*[/\\])?(?P<name>{_CLI_NAMES})"
 )
+_CLI_EXEC_PREFIX_RE = re.compile(
+    r"^(?:[A-Za-z]:[/\\]|\.{1,2}[/\\]|[/\\]).*bin[/\\]$"
+)
 _CLI_NAME_AHEAD_RE = re.compile(rf"{_CLI_NAMES}\s")
-# `&` is plain in a URL (`x?a=1&b=2`) and in `2>&1`.
+# `&` is plain in a URL (`x?a=1&b=2`) and in `2>&1`. Only ASCII space and tab
+# split shell words, so NBSP (`\u00a0`) inside an unquoted password stays whole.
+_CLI_LINE_CLASS = r"[\r\n\x0b\x0c\x1c-\x1f\x85\u2028\u2029]"
 _CLI_TOKEN_RE = re.compile(
-    rf"(?P<escape>\\+)|(?P<quote>[\"'])|(?P<gap>{_HORIZ_WS_RE_CLASS}+)"
-    rf"|(?P<line>\s+)|(?P<redirect>[<>])"
-    rf"|(?P<plain>(?:[^\s\\\"'`;|&<>()]|&(?=[^\s&])(?!{_CLI_NAMES}\s))+)"
+    r"(?P<escape>\\+)|(?P<quote>[\"'])|(?P<gap>[ \t]+)"
+    rf"|(?P<line>{_CLI_LINE_CLASS}+)|(?P<redirect>[<>])"
+    rf"|(?P<plain>(?:[^ \t\r\n\x0b\x0c\x1c-\x1f\x85\u2028\u2029\\\"'`;|&<>()]|&(?=[^\s&])(?!{_CLI_NAMES}\s))+)"
     r"|(?P<end>&&|[`;|&()])"
 )
 # A sign between JSON strings, but not an IPv6 address (`::1`).
@@ -21762,7 +21818,7 @@ _CLI_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\(?!\\)")
 # A single quote inside a string in single quotes: `'\\''` or `'"'"'`.
 _CLI_NESTED_QUOTE_RE = re.compile(r"'(?:\\+'|\\*\"'\\*\")'")
 _CLI_NESTED = -2
-_CLI_GAP_RE = re.compile(rf"{_HORIZ_WS_RE_CLASS}*")
+_CLI_GAP_RE = re.compile(r"[ \t]*")
 # Escaped tabs between a flag and its password (`"-a\\t\\t-PW"`). Before other
 # text they may be a part of the password.
 _CLI_ESCAPED_TABS_RE = re.compile(r"(?:(?:\\+t)+(?=\[REDACTED|\Z))?")
@@ -21775,12 +21831,17 @@ _MAX_CLI_DEPTH = 16
 class _CliString:
   """The command line in one string in quotes, or outside of all strings."""
 
-  def __init__(self, level: int, start: int, unit: int) -> None:
+  def __init__(
+      self, level: int, start: int, unit: int, *, is_json: bool = False
+  ) -> None:
     # 0 for a single quote, 1 for a plain double quote, 2 for one in a JSON
     # string (`\\"`), then 4 and 8. ``unit`` backslashes stand for one here.
     self.level = level
     self.unit = unit
     self.start = start
+    self.is_json = is_json
+    self.prev_char = ""
+    self.in_code_span = False
     self.word = -1  # Where the current word starts.
     # Where the strings in the word start and end, and their last quotes.
     self.parts: list[tuple[int, int, str]] = []
@@ -21794,9 +21855,10 @@ class _CliString:
     self.in_args = False  # A command whose arguments are no commands.
     self.args_only = False  # No later word is a command, not even in prose.
     self.saw_flag = False  # If so, the end of a phrase leaves that as it is.
-    # What the next word is after docker or ssh: a "subcommand", an "image", or
-    # a "target" (a host or a container). With a "port", flags before that word
-    # may take one, as ssh is then an argument, but sshpass may run it.
+    self.after_phrase = False  # Immediately follows a phrase-ending `.` or `,`.
+    # What the next word is after docker or ssh: a "subcommand", an "image", an
+    # "entrypoint", or a "target" (a host or a container). With a "port", flags
+    # before that word may take one, as ssh is then an argument.
     self.want = ""
 
   def take_args(self) -> None:
@@ -21845,6 +21907,12 @@ def _collect_short_flag_spans(
     else:
       at, end = _assign_val_span(text, at, end)[:2]
     val = text[at:end]
+    if (
+        val[-1:] in ("'", '"')
+        and not parts
+        and _is_already_redacted_val(val[:-1])
+    ):
+      return
     # Punctuation alone ends a sentence (`Type mysql -p.`).
     if val.strip(".,:;!?") and not _is_blank_or_redacted_assign_val(val):
       spans.append((at, end, repl, 1, 1))
@@ -21855,17 +21923,23 @@ def _collect_short_flag_spans(
     if start == -1:
       return
     parts, line.parts = line.parts, []
+    after_phrase, line.after_phrase = line.after_phrase, False
     first_end, quote = 0, ""
     if parts and parts[0][0] == start:
       _, first_end, quote = parts[0]
     word = text[start:end].strip("\\\"'")
+    trailing_punct = (
+        text[end - 1 : end] in (",", ".")
+        and (not parts or parts[-1][1] < end)
+        and (word[-2:-1].isalnum() or text[end - 2 : end - 1] in ("'", '"'))
+    )
     pending, line.pending = line.pending, None
     if pending is not None:
       # mysql asks for the password when a space comes after `-p`, so a flag
       # there is no password. The others take one with a dash, but not `-h` or
-      # a whole flag of another client (`-su`).
+      # a whole flag of another client (`-su`). Quoted tokens stay values.
       dashes = "-" if pending is _MYSQL_PASSWORD_FLAG_RE else "--"
-      if (
+      if quote or (
           not word.startswith(dashes)
           and pending.match(word) is None
           and not any(
@@ -21873,7 +21947,17 @@ def _collect_short_flag_spans(
           )
       ):
         if line.want == "port":
-          is_port = word.isdigit()
+          is_port = word.isdigit() and (
+              _SHORT_PASSWORD_FLAGS["sshpass"] in line.flags
+              or 1 <= int(word) <= 65535
+          )
+        elif (
+            pending is _MYSQL_PASSWORD_FLAG_RE
+            and _REDIS_PASSWORD_FLAG_RE in line.flags
+            and word.isdigit()
+            and 1 <= int(word) <= 65535
+        ):
+          is_port = True
         else:  # `docker run -p 80:80`
           is_port = (dashes == "-" or line.want == "image") and (
               _CLI_PORTS_RE.fullmatch(word) is not None
@@ -21881,8 +21965,11 @@ def _collect_short_flag_spans(
         if not is_port:
           _mask(pending, start, end, parts)
         line.is_value = False
+        if trailing_punct or (not parts and _is_already_redacted_val(word)):
+          line.after_phrase = True
         return
     is_flag = False
+    flag_redacted = False
     # A word may fit the flags of two clients (`-puser` is `-p -u ser` for
     # curl), so all of them count, and the mysql rule for `-p -PW` comes last.
     for flag_re in line.flags:
@@ -21899,29 +21986,53 @@ def _collect_short_flag_spans(
       at = _CLI_ESCAPED_TABS_RE.match(text, at, end).end()
       if at < end:
         _mask(flag_re, at, end, parts)
+        if _is_already_redacted_val(text[at:end]):
+          flag_redacted = True
       elif line.pending in (None, _MYSQL_PASSWORD_FLAG_RE):
         line.pending = flag_re
       is_flag = True
     if is_flag:
       line.args_only = line.saw_flag = True
       line.is_value = False
+      if line.pending is None and (flag_redacted or trailing_punct):
+        line.after_phrase = True
       return
     ends_phrase = word[-1:] in (",", ".", ":") and word[-2:-1].isalnum()
+    if trailing_punct:
+      line.after_phrase = True
     if (
-        word.lower() in ("and", "or", "then")
-        or (not line.is_value and _CLI_JSON_SIGN_RE.match(word))
+        (not line.is_value and not parts and word.lower() in ("and", "or", "then"))
+        or (
+            not line.is_value
+            and _CLI_JSON_SIGN_RE.match(word)
+            and not (line.saw_flag and word == ",")
+        )
         # `Run ls -la, mysql -pPW`. This misses no password, as only commands
         # that take none end here.
         or (ends_phrase and line.in_args and not line.flags)
     ):
       line.new_command()
+    elif not line.is_value and line.saw_flag and word == ",":
+      line.args_only = False
+      line.after_phrase = True
     elif ends_phrase and not line.is_value and not line.saw_flag:
       line.args_only = False
     if word == "--":
       line.args_only = line.is_value = False  # `kubectl exec x -- mysql`
       return
+    if line.want == "image" and word == "--entrypoint":
+      line.args_only = line.saw_flag = True
+      line.want = "entrypoint"
+      return
     if line.want == "image" and word.startswith("--entrypoint="):
-      word = word[len("--entrypoint=") :]  # This runs, not the image.
+      ep_m = _CLI_NAME_RE.fullmatch(word[len("--entrypoint=") :])
+      ep_name = ep_m.group("name").removesuffix(".exe") if ep_m else ""
+      ep_flag_re = _SHORT_PASSWORD_FLAGS.get(ep_name)
+      if ep_flag_re is not None:
+        line.take_args()
+        line.add_flag(ep_flag_re)
+        line.want = "target"
+      return
     if word.startswith("-"):
       line.args_only = line.saw_flag = True
       line.is_value = line.value_flag_re.fullmatch(word) is not None
@@ -21934,27 +22045,51 @@ def _collect_short_flag_spans(
     want, line.want = line.want, ""
     if want == "subcommand":
       if word == "exec":
+        line.flags = ()
+        line.in_args = line.args_only = False
         line.want = "target"
       elif word in ("create", "run"):
+        line.flags = ()
+        line.in_args = line.args_only = False
         line.want = "image"
       elif word in ("compose", "container"):
+        line.flags = ()
         line.want = want
+      elif word == "login":
+        line.take_args()
+        line.add_flag(_LOGIN_PASSWORD_FLAG_RE)
+      elif word in _DOCKER_SUBCOMMANDS:
+        line.flags = ()
+        line.take_args()
       else:
         line.take_args()
-        if word == "login":
-          line.add_flag(_LOGIN_PASSWORD_FLAG_RE)
       return
     if want == "target":
       return
-    name_m = _CLI_NAME_RE.fullmatch(
-        word.partition(":")[0] if want == "image" else word
-    )
+    if want == "entrypoint":
+      ep_m = _CLI_NAME_RE.fullmatch(word)
+      ep_name = ep_m.group("name").removesuffix(".exe") if ep_m else ""
+      ep_flag_re = _SHORT_PASSWORD_FLAGS.get(ep_name)
+      if ep_flag_re is not None:
+        line.take_args()
+        line.add_flag(ep_flag_re)
+        line.want = "target"
+      else:
+        line.want = "image"
+      return
+    if want == "image":
+      image_leaf = word.partition("@")[0].rsplit("/", 1)[-1].partition(":")[0]
+      name_m = _CLI_NAME_RE.fullmatch(image_leaf)
+    else:
+      name_m = _CLI_NAME_RE.fullmatch(word)
     name = name_m.group("name").removesuffix(".exe") if name_m else ""
     flag_re = _SHORT_PASSWORD_FLAGS.get(name)
     if want:
       if flag_re is not None:
-        line.take_args()
-        line.add_flag(flag_re)
+        line.in_args = True
+        line.args_only = False
+        line.flags = (flag_re, *(f for f in line.flags if f is not flag_re))
+        line.value_flag_re = _VALUE_FLAG_RES.get(name, _ANY_FLAG_RE)
       return
     if not line.in_args:
       line.flags = ()  # The command that sshpass runs starts here.
@@ -21962,21 +22097,28 @@ def _collect_short_flag_spans(
       return
     if line.in_args:
       # Only prose has a command here (`Use ssh to run mysql -pPW`).
-      if name_m.group(1) and not name_m.group(1).endswith(("bin/", "bin\\")):
+      if name_m.group(1) and _CLI_EXEC_PREFIX_RE.match(name_m.group(1)) is None:
         return
       if line.args_only:
-        # An argument is no new command. In prose it may be one, so its flags
-        # count as well.
-        if line.flags and flag_re is _LOGIN_PASSWORD_FLAG_RE:
+        if after_phrase and flag_re is None and name != "node":
+          pass  # Start the new command after a phrase boundary.
+        elif line.flags and flag_re is _LOGIN_PASSWORD_FLAG_RE:
           line.want = "subcommand"
+          line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
+          return
         elif line.flags and flag_re is not None:
           line.add_flag(flag_re)
-        elif name == "ssh" and _SHORT_PASSWORD_FLAGS["sshpass"] in line.flags:
+          line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
+          return
+        elif name == "ssh" and (
+            _SHORT_PASSWORD_FLAGS["sshpass"] in line.flags
+            or _MYSQL_PASSWORD_FLAG_RE in line.flags
+        ):
           line.want = "port"
+          line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
+          return
         else:
           return
-        line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
-        return
     flags = line.flags
     line.new_command()
     line.value_flag_re = _VALUE_FLAG_RES.get(name, _ANY_FLAG_RE)
@@ -22005,17 +22147,22 @@ def _collect_short_flag_spans(
     before = text[at - 1 : at]
     after = text[end : end + 1]
     starts_word = after not in _CLI_AFTER_STRING and after not in "\\\"'$"
-    is_opener = (line.word == -1 and before != ")") or before in "=([{,:" or (
+    is_opener = (line.word == -1 and before != ")") or before in "=([{,:+" or (
         at - line.word < 32
         and any(f.fullmatch(text, line.word, at) for f in line.flags)
     )
     i = _find_level(level)
-    if i and not (is_opener and starts_word):
+    is_empty_close = i == len(strings) - 1 and at == line.start + (end - at)
+    if i and (is_empty_close or not (is_opener and starts_word)):
       while len(strings) > i:
         _end_word(at)
         start = strings.pop().start
       strings[-1].parts.append((start, end, text[at:end]))
       return True
+    if not i and not starts_word and line.word != -1 and text.endswith(
+        REDACTED, line.word, at
+    ):
+      return False
     if level > line.unit and not (
         line.unit == 1 and is_opener and starts_word
     ):
@@ -22033,7 +22180,10 @@ def _collect_short_flag_spans(
       return False
     if line.word == -1:
       line.word = at
-    inner = _CliString(level, at, 2 * level if level > 0 else line.unit)
+    inner_is_json = level > 0 and line.prev_char in ("", "{", "[", ",", ":")
+    inner = _CliString(
+        level, at, 2 * level if level > 0 else line.unit, is_json=inner_is_json
+    )
     if i:
       for outer in reversed(strings):
         if outer.flags:
@@ -22043,12 +22193,43 @@ def _collect_short_flag_spans(
     strings.append(inner)
     return True
 
+  def _scan_backtick_arg(start: int, stop: int, line: _CliString) -> int:
+    """Scans a backtick command substitution argument on the current line."""
+    j = start + 1
+    while j < stop:
+      ch = text[j]
+      if ch == "`":
+        return j + 1
+      if ch in ("\r", "\n"):
+        return j
+      if ch == '"':
+        if line.level == 1:
+          return j
+      elif ch == "'":
+        if line.level == 0:
+          return j
+      elif ch == "\\":
+        run_end = j + 1
+        while run_end < stop and text[run_end] == "\\":
+          run_end += 1
+        run = run_end - j
+        nxt = text[run_end : min(run_end + 1, stop)]
+        if nxt == '"' and line.level > 0 and ((run + 1) & -(run + 1)) == line.level:
+          return j
+        if nxt in ("\r", "\n"):
+          return j
+        j = run_end + (1 if run_end < stop and run % 2 else 0)
+        continue
+      j += 1
+    return j
+
   pos = 0
   for stop in (*nul_bounds, len(text)):
     while pos < stop:
       token = _CLI_TOKEN_RE.match(text, pos, stop)
       kind, end = token.lastgroup, token.end()
       line = strings[-1]
+      is_crlf = False
       if kind == "escape":
         run = end - pos
         char = text[end : min(end + 1, stop)]
@@ -22058,6 +22239,7 @@ def _collect_short_flag_spans(
           if line.word == -1 and level <= run:
             line.word = pos
           if _read_quote(end + 1 - level, end + 1, level):
+            strings[-1].prev_char = ""
             pos = end + 1
             continue
           end += 1
@@ -22083,11 +22265,23 @@ def _collect_short_flag_spans(
             end += 2 if text.startswith("\r\n", end) else 1
         elif (
             char in ("r", "n", "t")
-            and lowest <= max(line.unit // 2, 1)
+            and (
+                lowest <= max(line.unit // 2, 1)
+                or (
+                    char == "t"
+                    and line.is_json
+                    and lowest == line.unit
+                    and text.startswith("-", end + 1)
+                )
+            )
             and (len(strings) > 1 or _CLI_NAME_AHEAD_RE.match(text, end + 1))
             and (
                 line.word == -1
-                or (char != "t" or text.startswith("-", end + 1))
+                or (
+                    char != "t"
+                    or line.is_json
+                    or text.startswith("-", end + 1)
+                )
                 and _CLI_WINDOWS_PATH_RE.match(text, line.word) is None
                 and not (
                     line.pending is _CURL_USER_FLAG_RE
@@ -22101,6 +22295,8 @@ def _collect_short_flag_spans(
           line_feed = "\\" * lowest + "n"
           if char == "r" and text.startswith(line_feed, end):
             end += len(line_feed)
+            if kind == "line":
+              is_crlf = True
         elif run // line.unit % 2:
           end = min(end + 1, stop)
       elif kind == "quote":
@@ -22111,15 +22307,80 @@ def _collect_short_flag_spans(
         if _read_quote(pos, end, level):
           pos = end
           continue
+      elif kind == "end" and text[pos] == "`":
+        prev_bt = text[pos - 1 : pos] == "`"
+        nxt_ch = text[pos + 1 : pos + 2]
+        if (
+            not line.in_code_span
+            and not prev_bt
+            and line.flags
+            and nxt_ch in ("\r", "\n")
+        ):
+          kind = "gap"
+          end = pos + (3 if text.startswith("\r\n", pos + 1, stop) else 2)
+        elif (
+            not line.in_code_span
+            and not prev_bt
+            and line.flags
+            and len(strings) > 1
+            and nxt_ch == "\\"
+        ):
+          bs_end = pos + 1
+          while bs_end < stop and text[bs_end] == "\\":
+            bs_end += 1
+          bs_run = bs_end - (pos + 1)
+          bs_low = bs_run & -bs_run
+          esc_ch = text[bs_end : min(bs_end + 1, stop)]
+          if esc_ch in ("r", "n") and bs_low <= max(line.unit // 2, 1):
+            kind = "gap"
+            end = bs_end + 1
+            lf = "\\" * bs_low + "n"
+            if esc_ch == "r" and text.startswith(lf, end):
+              end += len(lf)
+        elif (
+            not line.in_code_span
+            and not prev_bt
+            and nxt_ch not in _CLI_AFTER_STRING
+            and (
+                (line.word == -1 and line.pending is not None)
+                or (
+                    line.word != -1
+                    and (
+                        line.pending is not None
+                        or any(
+                            f.match(text, line.word, pos) for f in line.flags
+                        )
+                    )
+                )
+            )
+        ):
+          end = _scan_backtick_arg(pos, stop, line)
+          kind = "plain"
+        elif not prev_bt and nxt_ch != "`":
+          line.in_code_span = not line.in_code_span
+      elif kind == "line" and "\r\n" in text[pos:end]:
+        is_crlf = True
       if kind in ("gap", "line", "end", "redirect"):
         _end_word(pos)
         if kind == "redirect":
           line.pending = None
           line.is_value = bool(line.flags)  # The file, not a tag (`<b>`).
+        elif kind == "line":
+          line.in_code_span = False
+          keep_on_crlf = False
+          if is_crlf and line.flags:
+            next_pos = _CLI_GAP_RE.match(text, end, stop).end()
+            keep_on_crlf = any(
+                f.match(text, next_pos, stop) for f in line.flags
+            )
+          if not keep_on_crlf:
+            line.new_command()
         elif kind != "gap":
           line.new_command()
       elif line.word == -1:
         line.word = pos
+      if kind != "gap":
+        line.prev_char = text[end - 1]
       pos = end
     _end_word(pos)
   while strings:
