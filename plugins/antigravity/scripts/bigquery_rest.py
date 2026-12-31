@@ -1404,6 +1404,7 @@ def _diag_next_entry(
     string_end = -1
     empty_joined = False
     one = closed = False
+    tells: bool | None = None
     if secret and not outer:
         tells, string_end, closed = _diag_quote_opens(text, stop, opened, memo)
         opens = opens or tells
@@ -1450,12 +1451,34 @@ def _diag_next_entry(
     if end == i or end <= lo and string_end == -1:
         return None
     if (
-        not closed
-        and not (secret and outer)
+        not (secret and outer)
         and text[key_end:key_pos] == "="
-        and all(ch in "+/" for ch in text[end:i])
         and end > lo
+        and all(ch in "+/" for ch in text[end:i])
         and all(ch.isalnum() or ch in "+/" for ch in text[lo:end])
+        and (
+            not closed
+            or tells is False
+            or _DIAG_AFTER_STRING_RE.match(text, string_end) is None
+            or (
+                string_end > stop + 2
+                and (
+                    text[string_end : string_end + 1] == text[stop]
+                    or text[string_end - 2].isspace()
+                )
+            )
+            or (
+                (not run or text[stop] == '"')
+                and _diag_quotes_pair_up(
+                    text,
+                    stop + 1,
+                    1 << opened.bit_length(),
+                    opened,
+                    False,
+                    memo,
+                )
+            )
+        )
     ):
         # Padded Base64 inside quotes (`'ab+cde0='xy`, `'ab+token='xy`) is not a
         # new key=value entry.

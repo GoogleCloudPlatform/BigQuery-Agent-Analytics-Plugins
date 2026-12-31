@@ -1314,8 +1314,42 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 "tool --password abc_token='ab+token='xy",
                 "tool --password [REDACTED]",
             ),
+            # Padded Base64 value followed later on the line by another quoted
+            # argument must stay intact and not leak the Base64 segment.
+            (
+                "tool --password abc_token='ab+MySecretVal='xy && echo 'hello'",
+                "tool --password [REDACTED] && echo 'hello'",
+            ),
+            (
+                "tool --password abc_token='ab+cSecret99='xy && echo 'hello'",
+                "tool --password [REDACTED] && echo 'hello'",
+            ),
+            (
+                "tool --password abc_token='ab/MySecretVal='xy && echo 'hello'",
+                "tool --password [REDACTED] && echo 'hello'",
+            ),
+            (
+                "tool --password abc_token='ab+token='xy && echo 'hello'",
+                "tool --password [REDACTED] && echo 'hello'",
+            ),
+            (
+                "tool --password abc_token='ab+MySecretVal='xy && echo ''",
+                "tool --password [REDACTED] && echo ''",
+            ),
+            (
+                "tool --password abc_token='ab+MySecretVal='xy; echo '' && tool --password abc_token='ab/MySecretVal='xy",
+                "tool --password [REDACTED]; echo '' && tool --password [REDACTED]",
+            ),
         ):
             self._assert_all_surfaces_exact(text, want)
+
+        # Unclosed later quote after a padded Base64 CLI value must not leak.
+        unclosed_later = "tool --password abc_token='ab+MySecretVal='xy && echo 'unclosed"
+        for label, fn in self._surfaces():
+            with self.subTest(surface=label, text=unclosed_later):
+                got = fn(unclosed_later)
+                self.assertNotIn("MySecretVal", got)
+                self.assertEqual(fn(got), got)
 
         # Real closed secret entry after a path-like prefix must still redact.
         closed_ctrl = "tool --password '/path/token='S3cr3tVal'"
@@ -1359,6 +1393,20 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                         if expect_json:
                             json.loads(pass1)
                 self.assertEqual(outputs["RD"], outputs["ST"])
+
+        # Earlier redactions inside a JSON string that change single-quote parity
+        # must not break two-pass idempotency on a trailing `grep 'token=' f`.
+        for compound in (
+            '{"m": "grep \'token=\' f | tool --password abc_token=\'it\\\\\'s\'xy|grep KEEP, grep \'token=\' f"}',
+            '{"m": "tool --password abc_token=\'ab+token=\'xy, grep \'token=\' f"}',
+        ):
+            for surface, fn in self._surfaces():
+                with self.subTest(compound=compound[:40], surface=surface):
+                    pass1 = fn(compound)
+                    pass2 = fn(pass1)
+                    self.assertEqual(pass2, pass1, "Two-pass idempotency failed")
+                    self.assertNotIn("ab+token=", pass1)
+                    json.loads(pass1)
 
     def test_escaped_apostrophe_embedded_cli_flag_preserves_stop_delimiters(self) -> None:
         for text, want in (

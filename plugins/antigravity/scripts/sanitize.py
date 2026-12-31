@@ -19524,6 +19524,7 @@ def _next_entry_before_quote(
   opened = 0
   empty_joined = False
   one = closed = False
+  tells: bool | None = None
   if secret and not outer:
     if memo is not None:
       depth = _leading_backslashes(text, lo - 1)
@@ -19578,12 +19579,36 @@ def _next_entry_before_quote(
   if end == i or end <= lo and string_end == -1:
     return None
   if (
-      not closed
-      and not (secret and outer)
+      not (secret and outer)
       and text[key_end:key_pos] == "="
-      and all(ch in "+/" for ch in text[end:i])
       and end > lo
+      and all(ch in "+/" for ch in text[end:i])
       and all(ch.isalnum() or ch in "+/" for ch in text[lo:end])
+      and (
+          not closed
+          or tells is False
+          or _AFTER_STRING_RE.match(text, string_end, stop) is None
+          or (
+              string_end > quote_at + 2
+              and (
+                  text[string_end : string_end + 1] == text[quote_at]
+                  or text[string_end - 2].isspace()
+              )
+          )
+          or (
+              memo is not None
+              and (not run or text[quote_at] == '"')
+              and _quotes_pair_up(
+                  text,
+                  quote_at + 1,
+                  1 << opened.bit_length(),
+                  opened,
+                  False,
+                  stop,
+                  memo,
+              )
+          )
+      )
   ):
     # Padded Base64 inside quotes (`'ab+cde0='xy`, `'ab+token='xy`) is not a new entry.
     return None
@@ -21103,6 +21128,27 @@ def _end_after_last_key(
   return end
 
 
+def _is_sq_quoted_key(text: str, val_start: int) -> bool:
+  """True when the single quote at ``val_start`` closes a single-quoted key ending
+  in ``=`` or ``:`` (e.g. ``grep 'token=' f``), independent of earlier line edits."""
+  i = val_start - 1
+  while i >= 0 and text[i] in " \t":
+    i -= 1
+  if i <= 0 or text[i] not in "=:":
+    return False
+  i -= 1
+  end = i
+  while i >= 0 and (text[i].isalnum() or text[i] in "_.-"):
+    i -= 1
+  return (
+      i < end
+      and i >= 0
+      and text[i] == "'"
+      and (i == 0 or text[i - 1] != "\\")
+      and _is_single_quote_opener(text, i)
+  )
+
+
 def _find_quote_outside_prior(
     text: str,
     quote: str,
@@ -21304,16 +21350,7 @@ def _scan_assign_val_part(
               first == "'"
               and (
                   sq_open
-                  or (
-                      not later
-                      and dq_open
-                      and not _no_open_sq_before(
-                          text,
-                          val_start,
-                          _open_dq_levels(text, quote_cursor, val_start),
-                          pair_memo,
-                      )
-                  )
+                  or (not later and dq_open and _is_sq_quoted_key(text, val_start))
               )
           )
       ) and _is_closing_boundary(text, val_start + 1, line_end, first):
