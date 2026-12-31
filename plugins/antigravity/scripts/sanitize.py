@@ -21731,6 +21731,9 @@ _DOCKER_EXTRA_VALUE_FLAG = (
 _DOCKER_VALUE_FLAG_RE = re.compile(
     rf"-[Dditq]*[acefHhlmpuvw]|{_NAME_VALUE_FLAG}|{_DOCKER_EXTRA_VALUE_FLAG}"
 )
+_CLI_CRLF_FLAG_RE = re.compile(
+    r"(?:-[A-Za-z]|--[A-Za-z][A-Za-z0-9-]*)(?=$|[ \t\r\n=\\])"
+)
 _DOCKER_SUBCOMMANDS = frozenset((
     "build",
     "commit",
@@ -21929,7 +21932,7 @@ def _collect_short_flag_spans(
       _, first_end, quote = parts[0]
     word = text[start:end].strip("\\\"'")
     trailing_punct = (
-        text[end - 1 : end] in (",", ".")
+        text[end - 1 : end] in (",", ".", ":")
         and (not parts or parts[-1][1] < end)
         and (word[-2:-1].isalnum() or text[end - 2 : end - 1] in ("'", '"'))
     )
@@ -21947,14 +21950,18 @@ def _collect_short_flag_spans(
           )
       ):
         if line.want == "port":
-          is_port = word.isdigit() and (
+          is_port = _is_ascii_digits(word) and (
               _SHORT_PASSWORD_FLAGS["sshpass"] in line.flags
               or 1 <= int(word) <= 65535
           )
         elif (
-            pending is _MYSQL_PASSWORD_FLAG_RE
+            pending in (
+                _MYSQL_PASSWORD_FLAG_RE,
+                _LOGIN_PASSWORD_FLAG_RE,
+                _SHORT_PASSWORD_FLAGS["sshpass"],
+            )
             and _REDIS_PASSWORD_FLAG_RE in line.flags
-            and word.isdigit()
+            and _is_ascii_digits(word)
             and 1 <= int(word) <= 65535
         ):
           is_port = True
@@ -22094,6 +22101,8 @@ def _collect_short_flag_spans(
     if not line.in_args:
       line.flags = ()  # The command that sshpass runs starts here.
     if name_m is None:
+      if after_phrase:
+        line.after_phrase = True
       return
     if line.in_args:
       # Only prose has a command here (`Use ssh to run mysql -pPW`).
@@ -22147,13 +22156,27 @@ def _collect_short_flag_spans(
     before = text[at - 1 : at]
     after = text[end : end + 1]
     starts_word = after not in _CLI_AFTER_STRING and after not in "\\\"'$"
-    is_opener = (line.word == -1 and before != ")") or before in "=([{,:+" or (
-        at - line.word < 32
+    flag_opener = (
+        line.word != -1
+        and at - line.word < 32
         and any(f.fullmatch(text, line.word, at) for f in line.flags)
+    )
+    is_opener = (
+        (line.word == -1 and before != ")")
+        or before in "=([{,:+"
+        or flag_opener
     )
     i = _find_level(level)
     is_empty_close = i == len(strings) - 1 and at == line.start + (end - at)
-    if i and (is_empty_close or not (is_opener and starts_word)):
+    is_concat_close = (
+        after == "+"
+        and line.word != -1
+        and not flag_opener
+        and not (line.parts and line.parts[-1][1] == at - 1)
+    )
+    if i and (
+        is_empty_close or is_concat_close or not (is_opener and starts_word)
+    ):
       while len(strings) > i:
         _end_word(at)
         start = strings.pop().start
@@ -22218,7 +22241,16 @@ def _collect_short_flag_spans(
           return j
         if nxt in ("\r", "\n"):
           return j
-        j = run_end + (1 if run_end < stop and run % 2 else 0)
+        if (
+            nxt in ("r", "n")
+            and line.level > 0
+            and (run & -run) <= max(line.unit // 2, 1)
+            and (run // (run & -run) // 2) % 2 == 0
+        ):
+          return j
+        j = run_end + (
+            1 if run_end < stop and (run // line.unit) % 2 else 0
+        )
         continue
       j += 1
     return j
@@ -22370,8 +22402,9 @@ def _collect_short_flag_spans(
           keep_on_crlf = False
           if is_crlf and line.flags:
             next_pos = _CLI_GAP_RE.match(text, end, stop).end()
-            keep_on_crlf = any(
-                f.match(text, next_pos, stop) for f in line.flags
+            keep_on_crlf = (
+                any(f.match(text, next_pos, stop) for f in line.flags)
+                or _CLI_CRLF_FLAG_RE.match(text, next_pos, stop) is not None
             )
           if not keep_on_crlf:
             line.new_command()
@@ -22379,7 +22412,7 @@ def _collect_short_flag_spans(
           line.new_command()
       elif line.word == -1:
         line.word = pos
-      if kind != "gap":
+      if kind not in ("gap", "line"):
         line.prev_char = text[end - 1]
       pos = end
     _end_word(pos)
@@ -24179,7 +24212,51 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
   # containing U+2028/2029 stay intact. Collapse contiguous UTF-16LE/BE
   # NUL-interleaved runs while keeping remaining ANSI/inline control characters
   # intact for dual-view + control-stripped span merging.
-  cleaned, kept_tabs = _normalize_diag_hws(window)
+  pre_window = window
+  # Preserve Unicode horizontal whitespace (e.g. NBSP `\u00a0`, em-space
+  # `\u2003`) inside unquoted short-flag passwords before `_normalize_diag_hws`
+  # turns those characters into ASCII spaces.
+  if _DIAGNOSTIC_UNI_HWS_RE.search(pre_window) is not None:
+    sf_src = (
+        _collapse_nul_interleaved(pre_window)
+        if "\x00" in pre_window
+        else pre_window
+    )
+    sf_spans: list[tuple[int, int, str, int, int]] = []
+    if _SHORT_FLAG_CMD_RE.search(sf_src) is not None:
+      sf_nul = (
+          tuple(i for i, ch in enumerate(sf_src) if ch == "\x00")
+          if "\x00" in sf_src
+          else ()
+      )
+      sf_spans.extend(
+          sp
+          for sp in _collect_short_flag_spans(sf_src, sf_nul)
+          if _DIAGNOSTIC_UNI_HWS_RE.search(sf_src, sp[0], sp[1]) is not None
+      )
+    if "\x1b" in sf_src or _INLINE_CONTROL_CHARS_RE.search(sf_src) is not None:
+      collapsed, spaced, c2o, s2c, _ = _build_views(sf_src)
+      c_nul, s_nul = (
+          _extract_nul_bounds(sf_src) if "\x00" in sf_src else ((), ())
+      )
+      for c_start, c_end, repl, red_count, prio in _collect_short_flag_spans(
+          collapsed, c_nul
+      ):
+        if c_start < c_end:
+          o_start, o_end = c2o[c_start], c2o[c_end - 1] + 1
+          if _DIAGNOSTIC_UNI_HWS_RE.search(sf_src, o_start, o_end) is not None:
+            sf_spans.append((o_start, o_end, repl, red_count, prio))
+      for s_start, s_end, repl, red_count, prio in _collect_short_flag_spans(
+          spaced, s_nul
+      ):
+        p_start, p_end = s2c[s_start], s2c[s_end]
+        if p_start < p_end:
+          o_start, o_end = c2o[p_start], c2o[p_end - 1] + 1
+          if _DIAGNOSTIC_UNI_HWS_RE.search(sf_src, o_start, o_end) is not None:
+            sf_spans.append((o_start, o_end, repl, red_count, prio))
+    if sf_spans:
+      pre_window = _apply_merged_spans(sf_src, sf_spans, SanitizeStats())
+  cleaned, kept_tabs = _normalize_diag_hws(pre_window)
   if "\u2028" in cleaned or "\u2029" in cleaned:
     cleaned = _normalize_diagnostic_uni_line_seps(cleaned)
   if "\x00" in cleaned:

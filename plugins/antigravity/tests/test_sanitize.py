@@ -29225,9 +29225,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertEqual(sanitize.redact_text(once), once)
       diag_once = sanitize.redact_diagnostic(raw, max_chars=0)
       with self.subTest(case=raw, surface="redact_diagnostic"):
-        self.assertNotIn("SECRET", diag_once)
-        self.assertNotIn("S3cr3t1", diag_once)
-        self.assertNotIn("pw123", diag_once)
+        for secret_tok in ("SECRET", "S3cr3t1", "pw123", "RET_1"):
+          self.assertNotIn(secret_tok, diag_once)
         self.assertEqual(
             sanitize.redact_diagnostic(diag_once, max_chars=0), diag_once
         )
@@ -29290,6 +29289,38 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f'curl -u "bob"+":{red}" https://x',
         ),
         (
+            'mysql -p"foo+"+SECRET_1 db',
+            f"mysql -p{red} db",
+        ),
+        (
+            'curl -u "bob:"+SECRET_1 https://x',
+            f'curl -u "bob:{red}" https://x',
+        ),
+        (
+            'curl -u "bob:"+"SECRET_1" https://x',
+            f'curl -u "bob:{red}" https://x',
+        ),
+        (
+            'mysql -p"foo:"+SECRET_1 db',
+            f"mysql -p{red} db",
+        ),
+        (
+            'mysql -p"foo="+SECRET_1 db',
+            f"mysql -p{red} db",
+        ),
+        (
+            'mysql -p"foo,"+SECRET_1 db',
+            f"mysql -p{red} db",
+        ),
+        (
+            'docker login -p "foo:"+SECRET_1 r.example',
+            f"docker login -p {red} r.example",
+        ),
+        (
+            'sh -c "curl -u "bob:"+"+SECRET_1" https://x"',
+            f'sh -c "curl -u "bob:{red}" https://x"',
+        ),
+        (
             'mysql -p""+SECRET_1, mkdir -p /a',
             f"mysql -p{red} mkdir -p /a",
         ),
@@ -29315,6 +29346,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("`mysql` and `mkdir -p /data`", "`mysql` and `mkdir -p /data`"),
         (
             "curl -u bob:SEC\u00a0RET_1 https://x",
+            f"curl -u bob:{red} https://x",
+        ),
+        (
+            "curl -u bob:SEC\u2003RET_1 https://x",
             f"curl -u bob:{red} https://x",
         ),
         (
@@ -29367,6 +29402,22 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "mysql\r\n-pSECRET_1 db",
             f"mysql\r\n-p{red} db",
         ),
+        (
+            "docker login\r\n-u bob\r\n-p SECRET_1 r.example",
+            f"docker login\r\n-u bob\r\n-p {red} r.example",
+        ),
+        (
+            "docker login\r\n--username=bob\r\n-p SECRET_1 r.example",
+            f"docker login\r\n--username=bob\r\n-p {red} r.example",
+        ),
+        (
+            "mysql\r\n-u root\r\n-pSECRET_1 db",
+            f"mysql\r\n-u root\r\n-p{red} db",
+        ),
+        (
+            "redis-cli\r\n-h 127.0.0.1\r\n-a SECRET_1 ping",
+            f"redis-cli\r\n-h 127.0.0.1\r\n-a {red} ping",
+        ),
     ))
     self._assert_short_flag_text_and_diagnostic_idempotent(
         (
@@ -29375,8 +29426,28 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
                 f'{{"c": "mysql\\r\\n-p{red} db"}}',
             ),
             (
+                '{"c": "docker login\\r\\n-u bob\\r\\n-p SECRET_1 r.example"}',
+                f'{{"c": "docker login\\r\\n-u bob\\r\\n-p {red} r.example"}}',
+            ),
+            (
                 '{"c": "docker\\tlogin\\t-p\\tS3cr3t1"}',
                 f'{{"c": "docker\\tlogin\\t-p\\t{red}"}}',
+            ),
+            (
+                json.dumps(["docker\tlogin\t-p\tS3cr3t1"], indent=2),
+                json.dumps([f"docker\tlogin\t-p\t{red}"], indent=2),
+            ),
+            (
+                json.dumps(["keep", "docker\tlogin\t-p\tS3cr3t1"], indent=2),
+                json.dumps(["keep", f"docker\tlogin\t-p\t{red}"], indent=2),
+            ),
+            (
+                '[\n  "mysql\\\\t-pSECRET_1"\n]',
+                f'[\n  "mysql\\\\t-p{red}"\n]',
+            ),
+            (
+                '{\n  "c":\n    "docker\\tlogin\\t-p\\tS3cr3t1"\n}',
+                f'{{\n  "c":\n    "docker\\tlogin\\t-p\\t{red}"\n}}',
             ),
             (
                 '{"c": "mysql\\\\t-pSECRET_1"}',
@@ -29393,6 +29464,30 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             (
                 '{"c": "mysql -p`echo SECRET_1", "d": "ssh -p 22 h"}',
                 f'{{"c": "mysql -p{red}", "d": "ssh -p 22 h"}}',
+            ),
+            (
+                json.dumps(
+                    {"c": r"mysql -p`echo \`id\` SECRET_1` db", "d": "keep"}
+                ),
+                json.dumps({"c": f"mysql -p{red} db", "d": "keep"}),
+            ),
+            (
+                json.dumps({
+                    "o": json.dumps(
+                        {"c": r"mysql -p`echo \`id\` SECRET_1` db", "d": "keep"}
+                    )
+                }),
+                json.dumps({
+                    "o": json.dumps({"c": f"mysql -p{red} db", "d": "keep"})
+                }),
+            ),
+            (
+                json.dumps({
+                    "c": "mysql -p`echo SECRET_1\nssh -p 2222 host\nmkdir -p /data"
+                }),
+                json.dumps({
+                    "c": f"mysql -p{red}\nssh -p 2222 host\nmkdir -p /data"
+                }),
             ),
         ),
         check_json=False,
@@ -29436,15 +29531,73 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("redis-cli GET mysql -p 6379", "redis-cli GET mysql -p 6379"),
         ("mysql -u root. ssh -p 2222 host", "mysql -u root. ssh -p 2222 host"),
         ("mysql -u root. mkdir -p /var/data", "mysql -u root. mkdir -p /var/data"),
+        ("mysql -u root. Use mkdir -p /var/data", "mysql -u root. Use mkdir -p /var/data"),
+        (
+            "mysql -u root. Please try running mkdir -p /var/data",
+            "mysql -u root. Please try running mkdir -p /var/data",
+        ),
+        ("mysql -u root: mkdir -p /var/data", "mysql -u root: mkdir -p /var/data"),
+        ("mysql -u root: Use mkdir -p /var/data", "mysql -u root: Use mkdir -p /var/data"),
         ('mysql -u "root". mkdir -p /var/data', 'mysql -u "root". mkdir -p /var/data'),
         ("mysql -u root and mkdir -p /data", "mysql -u root and mkdir -p /data"),
         ("mysql -u root -p\r\nmkdir -p /data", "mysql -u root -p\r\nmkdir -p /data"),
         ("mysql -u root. redis-cli -p 6379", "mysql -u root. redis-cli -p 6379"),
         (
+            "docker login -u bob r.example. redis-cli -p 6379",
+            "docker login -u bob r.example. redis-cli -p 6379",
+        ),
+        (
+            "docker login -u bob r.example. redis-cli -p 6379 -a SECRET_123",
+            f"docker login -u bob r.example. redis-cli -p 6379 -a {red}",
+        ),
+        (
+            "podman login -u bob r.example. valkey-cli -p 6379",
+            "podman login -u bob r.example. valkey-cli -p 6379",
+        ),
+        (
+            "sshpass -e curl https://a.example. redis-cli -p 6379",
+            "sshpass -e curl https://a.example. redis-cli -p 6379",
+        ),
+        (
+            "mysql -u root ssh -p \u00b2\u00b2\u00b2 host",
+            f"mysql -u root ssh -p {red} host",
+        ),
+        (
+            "redis-cli GET mysql -p \u00b2\u00b2\u00b2",
+            f"redis-cli GET mysql -p {red}",
+        ),
+        (
             "mysql -u root. docker compose -p myproj up",
             "mysql -u root. docker compose -p myproj up",
         ),
     ))
+    # Verify diagnostic surface also removes NBSP/em-space passwords cleanly.
+    for raw, expected in (
+        (
+            "curl -u bob:SEC\u00a0RET_1 https://x",
+            f"curl -u bob:{red} https://x",
+        ),
+        (
+            "curl -u bob:SEC\u2003RET_1 https://x",
+            f"curl -u bob:{red} https://x",
+        ),
+        (
+            "mysql -pSEC\u00a0RET_1 db",
+            f"mysql -p{red} db",
+        ),
+        (
+            "curl -u bob:SEC\x1b[31m\u00a0RET_1 https://x",
+            f"curl -u bob:{red} https://x",
+        ),
+        (
+            "my\x1b[31msql -pSEC\u00a0RET_1 db",
+            f"my sql -p{red} db",
+        ),
+    ):
+      with self.subTest(diag_nbsp=raw):
+        d1 = sanitize.redact_diagnostic(raw, max_chars=0)
+        self.assertEqual(d1, expected)
+        self.assertEqual(sanitize.redact_diagnostic(d1, max_chars=0), d1)
     # Overlapping KV + short-flag spans must stay idempotent on both surfaces.
     for raw in (
         """mysql -p"Sec901 && grep 'token=' f" && echo 'x' """,
