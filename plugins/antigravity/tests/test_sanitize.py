@@ -29321,6 +29321,34 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f'sh -c "curl -u "bob:{red}" https://x"',
         ),
         (
+            'sh -c "curl -u bob:"+"SECRET_1"',
+            f'sh -c "curl -u bob:{red}"',
+        ),
+        (
+            "sh -c 'curl -u bob:'+'SECRET_1'",
+            f"sh -c 'curl -u bob:{red}'",
+        ),
+        (
+            'mysql -u root. sh -c "curl -u bob:"+"SECRET_1"',
+            f'mysql -u root. sh -c "curl -u bob:{red}"',
+        ),
+        (
+            "mysql -u root. sh -c 'curl -u bob:'+'SECRET_1'",
+            f"mysql -u root. sh -c 'curl -u bob:{red}'",
+        ),
+        (
+            '{"c": "sh -c \\"curl -u bob:\\"+\\"SECRET_1\\"", "d": "ok"}',
+            f'{{"c": "sh -c \\"curl -u bob:{red}\\"", "d": "ok"}}',
+        ),
+        (
+            'echo "a:"+"mysql -pSECRET_1 db"',
+            f'echo "a:"+"mysql -p{red} db"',
+        ),
+        (
+            'sh -c "docker -H tcp://h:"+" login -p SECRET_1 r.example"',
+            f'sh -c "docker -H tcp://h:"+" login -p {red} r.example"',
+        ),
+        (
             'mysql -p""+SECRET_1, mkdir -p /a',
             f"mysql -p{red} mkdir -p /a",
         ),
@@ -29489,6 +29517,22 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
                     "c": f"mysql -p{red}\nssh -p 2222 host\nmkdir -p /data"
                 }),
             ),
+            (
+                '{"c": "sh -c \'mysql -p`echo SECRET_1", "d": "ssh -p 2222 host"}',
+                f'{{"c": "sh -c \'mysql -p{red}", "d": "ssh -p 2222 host"}}',
+            ),
+            (
+                json.dumps({
+                    "o": '{"c": "sh -c \'mysql -p`echo SECRET_1", "d": "ssh -p 2222 host"}'
+                }),
+                json.dumps({
+                    "o": f'{{"c": "sh -c \'mysql -p{red}", "d": "ssh -p 2222 host"}}'
+                }),
+            ),
+            (
+                '{"c": "sh -c \'mysql -p`echo SECRET_1\\nssh -p 2222 host\'", "d": "keep"}',
+                f'{{"c": "sh -c \'mysql -p{red}\\nssh -p 2222 host\'", "d": "keep"}}',
+            ),
         ),
         check_json=False,
     )
@@ -29570,7 +29614,61 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "mysql -u root. docker compose -p myproj up",
             "mysql -u root. docker compose -p myproj up",
         ),
+        (
+            "docker login -u bob r.example. ssh -p 2222 host",
+            "docker login -u bob r.example. ssh -p 2222 host",
+        ),
+        (
+            "redis-cli -n 0 set user: git -a SECRET_123",
+            f"redis-cli -n 0 set user: git -a {red}",
+        ),
+        (
+            "curl -X POST -d key: git -u bob:SECRET_123 https://x",
+            f"curl -X POST -d key: git -u bob:{red} https://x",
+        ),
+        (
+            "mysql -u root db.example. git -pSECRET_123",
+            f"mysql -u root db.example. git -p{red}",
+        ),
+        (
+            "mysql -u root. Run ls -la and mysql -pSECRET_123 db",
+            f"mysql -u root. Run ls -la and mysql -p{red} db",
+        ),
+        (
+            "ls -la and mysql -pSECRET_123 db",
+            f"ls -la and mysql -p{red} db",
+        ),
     ))
+    # Oversized ASCII digit tokens (>4300 digits) must not raise ValueError
+    # under sys.set_int_max_str_digits while still honoring 1..65535 ports.
+    for raw, expected in (
+        (
+            "mysql -u root ssh -p " + "9" * 4301 + " host",
+            f"mysql -u root ssh -p {red} host",
+        ),
+        (
+            "docker login -u bob r.example. redis-cli -p " + "1" * 5000,
+            f"docker login -u bob r.example. redis-cli -p {red}",
+        ),
+        (
+            "mysql -u root ssh -p " + "0" * 5000 + "22 host",
+            "mysql -u root ssh -p " + "0" * 5000 + "22 host",
+        ),
+        (
+            "mysql -u root ssh -p " + "0" * 5000 + " host",
+            f"mysql -u root ssh -p {red} host",
+        ),
+    ):
+      with self.subTest(long_digits=len(raw)):
+        r1 = sanitize.redact_text(raw)
+        self.assertEqual(r1, expected)
+        self.assertEqual(sanitize.redact_text(r1), r1)
+        d1 = sanitize.redact_diagnostic(raw, max_chars=0)
+        self.assertEqual(d1, expected)
+        self.assertEqual(sanitize.redact_diagnostic(d1, max_chars=0), d1)
+        s1 = sanitize.sanitize_string(raw, max_chars=0)
+        self.assertEqual(s1, expected)
+        self.assertEqual(sanitize.sanitize_string(s1, max_chars=0), s1)
     # Verify diagnostic surface also removes NBSP/em-space passwords cleanly.
     for raw, expected in (
         (
@@ -29592,6 +29690,14 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "my\x1b[31msql -pSEC\u00a0RET_1 db",
             f"my sql -p{red} db",
+        ),
+        (
+            "mysql -pSEC\u00a0RET_1 db git -pSECRET_2",
+            f"mysql -p{red} db git -p{red}",
+        ),
+        (
+            "docker login -p SEC\u00a0RET_1 r.example git -p SECRET_2",
+            f"docker login -p {red} r.example git -p {red}",
         ),
     ):
       with self.subTest(diag_nbsp=raw):

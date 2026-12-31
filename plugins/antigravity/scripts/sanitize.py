@@ -269,6 +269,14 @@ def _is_ascii_digits(s: str) -> bool:
   return s.isascii() and s.isdigit()
 
 
+def _is_tcp_port(word: str) -> bool:
+  """True iff `word` is an ASCII decimal TCP/UDP port in 1..65535."""
+  if not _is_ascii_digits(word):
+    return False
+  stripped = word.lstrip("0")
+  return bool(stripped) and len(stripped) <= 5 and 1 <= int(stripped) <= 65535
+
+
 def _rstrip_horiz_ws(s: str) -> str:
   """Trims trailing ASCII/Unicode horizontal whitespace without stripping line breaks."""
   end = len(s)
@@ -21950,10 +21958,12 @@ def _collect_short_flag_spans(
           )
       ):
         if line.want == "port":
-          is_port = _is_ascii_digits(word) and (
-              _SHORT_PASSWORD_FLAGS["sshpass"] in line.flags
-              or 1 <= int(word) <= 65535
-          )
+          is_port = (
+              _is_ascii_digits(word)
+              and _SHORT_PASSWORD_FLAGS["sshpass"] in line.flags
+          ) or _is_tcp_port(word)
+        elif line.want == "path":
+          is_port = "/" in word or "\\" in word or word in (".", "..")
         elif (
             pending in (
                 _MYSQL_PASSWORD_FLAG_RE,
@@ -21961,8 +21971,7 @@ def _collect_short_flag_spans(
                 _SHORT_PASSWORD_FLAGS["sshpass"],
             )
             and _REDIS_PASSWORD_FLAG_RE in line.flags
-            and _is_ascii_digits(word)
-            and 1 <= int(word) <= 65535
+            and _is_tcp_port(word)
         ):
           is_port = True
         else:  # `docker run -p 80:80`
@@ -22008,7 +22017,11 @@ def _collect_short_flag_spans(
     if trailing_punct:
       line.after_phrase = True
     if (
-        (not line.is_value and not parts and word.lower() in ("and", "or", "then"))
+        (
+            not (line.is_value and (line.flags or line.want))
+            and not parts
+            and word.lower() in ("and", "or", "then")
+        )
         or (
             not line.is_value
             and _CLI_JSON_SIGN_RE.match(word)
@@ -22109,9 +22122,7 @@ def _collect_short_flag_spans(
       if name_m.group(1) and _CLI_EXEC_PREFIX_RE.match(name_m.group(1)) is None:
         return
       if line.args_only:
-        if after_phrase and flag_re is None and name != "node":
-          pass  # Start the new command after a phrase boundary.
-        elif line.flags and flag_re is _LOGIN_PASSWORD_FLAG_RE:
+        if line.flags and flag_re is _LOGIN_PASSWORD_FLAG_RE:
           line.want = "subcommand"
           line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
           return
@@ -22122,8 +22133,13 @@ def _collect_short_flag_spans(
         elif name == "ssh" and (
             _SHORT_PASSWORD_FLAGS["sshpass"] in line.flags
             or _MYSQL_PASSWORD_FLAG_RE in line.flags
+            or (after_phrase and _LOGIN_PASSWORD_FLAG_RE in line.flags)
         ):
           line.want = "port"
+          line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
+          return
+        elif after_phrase and name == "mkdir":
+          line.want = "path"
           line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
           return
         else:
@@ -22169,13 +22185,24 @@ def _collect_short_flag_spans(
     i = _find_level(level)
     is_empty_close = i == len(strings) - 1 and at == line.start + (end - at)
     is_concat_close = (
-        after == "+"
+        i == len(strings) - 1
+        and i > 0
+        and after == "+"
         and line.word != -1
         and not flag_opener
+        and not (line.flags or line.pending is not None or line.want)
         and not (line.parts and line.parts[-1][1] == at - 1)
     )
+    is_plus_bridge_close = (
+        i == len(strings) - 1
+        and before == "+"
+        and at == line.start + (end - at) + 1
+    )
     if i and (
-        is_empty_close or is_concat_close or not (is_opener and starts_word)
+        is_empty_close
+        or is_concat_close
+        or is_plus_bridge_close
+        or not (is_opener and starts_word)
     ):
       while len(strings) > i:
         _end_word(at)
@@ -22226,7 +22253,7 @@ def _collect_short_flag_spans(
       if ch in ("\r", "\n"):
         return j
       if ch == '"':
-        if line.level == 1:
+        if any(s.level == 1 for s in strings[1:]):
           return j
       elif ch == "'":
         if line.level == 0:
@@ -22237,13 +22264,16 @@ def _collect_short_flag_spans(
           run_end += 1
         run = run_end - j
         nxt = text[run_end : min(run_end + 1, stop)]
-        if nxt == '"' and line.level > 0 and ((run + 1) & -(run + 1)) == line.level:
+        if nxt == '"' and any(
+            s.level > 0 and ((run + 1) & -(run + 1)) == s.level
+            for s in strings[1:]
+        ):
           return j
         if nxt in ("\r", "\n"):
           return j
         if (
             nxt in ("r", "n")
-            and line.level > 0
+            and line.unit > 1
             and (run & -run) <= max(line.unit // 2, 1)
             and (run // (run & -run) // 2) % 2 == 0
         ):
