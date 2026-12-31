@@ -1992,7 +1992,9 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(res_iso.returncode, 0)
     self.assertEqual(json.loads(res_iso.stdout), {"decision": "allow"})
 
-    # 2. Contended state lock -> hook_entrypoint.py PreToolUse fails open quickly (<0.6s).
+    # 2. Contended state lock -> hook_entrypoint.py PreToolUse fails open quickly
+    #    (<5.0s end-to-end subprocess bound matching hooks.json; <0.5s in-process
+    #    lock + fail-open path).
     if state_mod.fcntl is not None:
       state_dir = self.root / "contended_state"
       state_mod.ensure_private_dir(state_dir)
@@ -2031,22 +2033,62 @@ class TestParityAndTranscript(unittest.TestCase):
             "toolCall": {"name": "read_file", "id": "tc-lk"},
             "stepIdx": 1,
         }
-        # Verify cross-process fail-open end to end through hook_entrypoint.py.
+        contended_json = json.dumps(contended_payload)
+        # Verify cross-process fail-open end to end through hook_entrypoint.py
+        # within the 5s PreToolUse hook budget in hooks.json (allowing cold
+        # no-bytecode startup headroom on busy CI runners while catching hangs).
+        proc_t0 = time.perf_counter()
         res_lk = subprocess.run(
             [sys.executable, "./scripts/hook_entrypoint.py", "PreToolUse"],
             cwd=str(_PLUGIN_DIR),
-            input=json.dumps(contended_payload),
+            input=contended_json,
             text=True,
             capture_output=True,
             env=env,
             timeout=5,
             check=False,
         )
+        proc_elapsed = time.perf_counter() - proc_t0
         self.assertEqual(res_lk.returncode, 0)
         self.assertEqual(json.loads(res_lk.stdout), {"decision": "allow"})
-        # Measure contended lock-wait bound in-process (POSIX flock is per
-        # open-file-description, so handle_hook's own open still contends)
-        # without cold Python startup / import jitter under CPU load.
+        self.assertLess(
+            proc_elapsed,
+            5.0,
+            f"Contended hook subprocess stalled for {proc_elapsed:.3f}s",
+        )
+        errors_log = state_dir / "errors.log"
+        self.assertTrue(errors_log.is_file(), "Expected errors.log after contended subprocess")
+        subproc_matches = [
+            line
+            for line in errors_log.read_text(encoding="utf-8").splitlines()
+            if "Hook PreToolUse fail-open (TimeoutError):" in line
+        ]
+        self.assertEqual(len(subproc_matches), 1, subproc_matches)
+        # Measure contended lock-wait + main() fail-open error-logging path
+        # in-process (POSIX flock is per open-file-description, so open() still
+        # contends) without cold Python startup / import jitter under CPU load.
+        main_out = io.StringIO()
+        t_main = time.perf_counter()
+        with (
+            mock.patch.object(hook_entrypoint.sys, "stdin", io.StringIO(contended_json)),
+            mock.patch.object(hook_entrypoint.sys, "stdout", main_out),
+            mock.patch.dict(hook_entrypoint.os.environ, env, clear=True),
+        ):
+          rc_main = hook_entrypoint.main(["hook_entrypoint.py", "PreToolUse"])
+        main_elapsed = time.perf_counter() - t_main
+        self.assertEqual(rc_main, 0)
+        self.assertEqual(json.loads(main_out.getvalue()), {"decision": "allow"})
+        self.assertLess(
+            main_elapsed,
+            0.5,
+            f"Contended main() fail-open path stalled for {main_elapsed:.3f}s",
+        )
+        inproc_matches = [
+            line
+            for line in errors_log.read_text(encoding="utf-8").splitlines()
+            if "Hook PreToolUse fail-open (TimeoutError):" in line
+        ]
+        self.assertEqual(len(inproc_matches), 2, inproc_matches)
         t0 = time.perf_counter()
         with self.assertRaises(TimeoutError):
           hook_entrypoint.handle_hook(
