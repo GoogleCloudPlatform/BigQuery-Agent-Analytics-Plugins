@@ -964,8 +964,10 @@ warning.
 - **Turning it off**: set `"transport": "insert_all"`, or remove the key. The
   running drainer keeps its settings until it ends; the next one finishes the
   batch in flight with its load job, then streams the rest. Before you go back
-  to a plugin version without this transport, run `flush` until `status` shows
-  no load job, or the rows of a batch in flight may load twice.
+  to a plugin version without this transport, run `bqaa_agy.py flush --all --wait`
+  (and check `bqaa_agy.py status` for every workspace whose config uses a
+  separate `spool_dir`) until no queue shows a load job in flight, or the rows
+  of a batch in flight may load twice.
 - **Failures**: a job that refuses a row (reason `invalid`) is not sent
   again: its files go through `insertAll`, which rejects only the bad rows.
   So do the files of a batch whose first upload the endpoint does not take
@@ -1886,9 +1888,13 @@ wait for the running drainer instead; `--timeout` (default `30`) then becomes
 one budget shared by every lock wait and drain, across all destinations with
 `--all`:
 
-- Once a lock frees, `flush` drains whatever the other drainer left. If that
-  drainer already sent everything, the destination reports `idle` and `flush`
-  exits `0`.
+- Once a lock frees, `flush` drains whatever the other drainer left and merges
+  any rows the peer delivered, dead-lettered, or set aside in
+  `load-uncertain/` while waiting. If that drainer already sent everything
+  cleanly, the destination reports `ok` (with the peer's `rows_sent` and
+  `files_drained`) and `flush` exits `0`; if the peer dead-lettered rows, set
+  rows aside in `load-uncertain/`, or hit an error, `flush` reports those
+  dispositions and exits `1`.
 - A lock still held at the deadline reports `outcome: "locked"` with
   `last_error: "lock_wait_timeout"`. A destination reached after the budget is
   spent is counted but not locked or drained, and reports `outcome: "timeout"`

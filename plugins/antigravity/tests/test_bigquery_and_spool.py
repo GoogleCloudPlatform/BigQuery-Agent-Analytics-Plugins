@@ -2921,7 +2921,11 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         once_calls = [0]
 
         def _deny_once(p: Path, *args: Any, **kwargs: Any) -> None:
-            if p == corrupt_once:
+            if p == corrupt_once or (
+                p.parent == dest_once
+                and p.name.startswith(drainer._CORRUPT_CLAIM_PREFIX)
+                and p.name.endswith(corrupt_once.name)
+            ):
                 once_calls[0] += 1
                 raise PermissionError(errno.EACCES, "Permission denied", str(p))
             return real_unlink(p, *args, **kwargs)
@@ -2946,7 +2950,11 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         daemon_calls = [0]
 
         def _deny_daemon(p: Path, *args: Any, **kwargs: Any) -> None:
-            if p == corrupt_daemon:
+            if p == corrupt_daemon or (
+                p.parent == dest_daemon
+                and p.name.startswith(drainer._CORRUPT_CLAIM_PREFIX)
+                and p.name.endswith(corrupt_daemon.name)
+            ):
                 daemon_calls[0] += 1
                 raise PermissionError(errno.EACCES, "Permission denied", str(p))
             return real_unlink(p, *args, **kwargs)

@@ -22,9 +22,11 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import collections
 import contextlib
 import copy
 import errno
+import hashlib
 import importlib
 import inspect
 import json
@@ -32,6 +34,7 @@ import math
 import os
 import random
 import re
+import secrets
 import shlex
 import stat
 import subprocess
@@ -101,6 +104,25 @@ _LOAD_STATE_FILENAMES = (_LOAD_MANIFEST_FILENAME, _LOAD_COMPLETED_FILENAME)
 # directory, a drain invokes the exporter even when no pending .json files are
 # listed so crash-leftover claims recover immediately.
 _LOAD_CLAIM_PREFIX = ".load_claim-"
+_CORRUPT_CLAIM_PREFIX = ".corrupt_claim-"
+_RETRY_CLAIM_PREFIX = ".retry_claim-"
+_DRAINER_CLAIM_PREFIXES = (_CORRUPT_CLAIM_PREFIX, _RETRY_CLAIM_PREFIX)
+_LINK_UNSUPPORTED_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, name, None)
+        for name in (
+            "EPERM",
+            "EXDEV",
+            "ENOSYS",
+            "ENOTSUP",
+            "EOPNOTSUPP",
+            "EACCES",
+            "EMLINK",
+        )
+    )
+    if code is not None
+)
 # The folder where the exporter sets aside rows that a load job may have loaded
 # (batch_exporter.uncertain_dir). Nothing sends them again, so status and
 # doctor count its files.
@@ -144,6 +166,13 @@ _LOAD_JOB_CONFIG_ATTRS = (
     "load_job_max_bytes",
     "load_job_project",
 )
+_LOAD_JOB_CLAIM_SECURITY_PREFIXES = (
+    "load_job_io_error: Refusing non-regular claim file:",
+    "load_job_io_error: Claim file ",
+    "load_job_io_error: Refusing symlink directory:",
+    "load_job_io_error: Refusing world-writable directory:",
+    "load_job_io_error: Refusing unsafe directory:",
+)
 _LOAD_JOB_BLOCKED_PREFIXES = (
     "load_job_manifest_version:",
     "load_job_manifest_unreadable:",
@@ -153,6 +182,7 @@ _LOAD_JOB_BLOCKED_PREFIXES = (
     "load_job_completed_unreadable:",
     "load_job_completed_refused:",
     "load_job_completed_quarantine_error:",
+    *_LOAD_JOB_CLAIM_SECURITY_PREFIXES,
 )
 _LOAD_JOB_REFUSAL_PREFIXES = (
     "load_job_io_error:",
@@ -163,11 +193,23 @@ _LOAD_JOB_REFUSAL_PREFIXES = (
     "load_job_completed_refused:",
     "load_job_completed_quarantine_error:",
 )
+_CUMULATIVE_DISPOSITION_KEYS = (
+    "rows_sent",
+    "files_drained",
+    "rows_dead_lettered",
+    "files_dead_lettered",
+    *_LOAD_JOB_COUNTERS,
+)
 
 
 def _is_blocked_load_job_error(err: Any) -> bool:
     """Return True when ``err`` is a non-recoverable exporter block (_LEFT_ALONE)."""
     return isinstance(err, str) and err.startswith(_LOAD_JOB_BLOCKED_PREFIXES)
+
+
+def _is_claim_security_refusal_error(err: Any) -> bool:
+    """Return True when ``err`` is a non-retryable claim/directory security refusal."""
+    return isinstance(err, str) and err.startswith(_LOAD_JOB_CLAIM_SECURITY_PREFIXES)
 
 
 def _is_load_job_refusal_error(err: Any) -> bool:
@@ -220,47 +262,109 @@ def _clear_flush_marker_if_unchanged(
         return False
 
 
-def _read_status_seq(dest_dir: Path) -> int:
-    """Return the current ``status_seq`` recorded in ``.drain_status.json``, or ``0``."""
-    try:
-        rec = _spool.read_drain_status(dest_dir)
-    except OSError:
-        return 0
-    if isinstance(rec, dict):
-        raw_seq = rec.get("status_seq")
-        if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0:
-            return raw_seq
+def _safe_nonneg_int(val: Any) -> int:
+    """Return ``val`` when it is a non-bool non-negative int, else ``0``."""
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return val
     return 0
 
 
-def _merge_peer_status(stats: dict[str, Any], peer: Mapping[str, Any]) -> bool:
-    """Merge irreversible dispositions from a peer drain that finished while waiting.
+def _read_status_snapshot(dest_dir: Path) -> dict[str, Any] | None:
+    """Return the current ``.drain_status.json`` mapping, ``{}`` if absent, or ``None`` if unreadable."""
+    try:
+        rec = _spool.read_drain_status(dest_dir, raise_on_read_error=True)
+    except OSError:
+        return None
+    if rec is None:
+        return {}
+    return dict(rec) if isinstance(rec, dict) else None
 
-    Returns True when ``peer`` recorded an unhandled queue ``error`` outcome.
+
+def _status_seq_from_record(rec: Mapping[str, Any] | None) -> int:
+    if not isinstance(rec, Mapping):
+        return 0
+    return _safe_nonneg_int(rec.get("status_seq"))
+
+
+def _read_status_seq(dest_dir: Path) -> int:
+    """Return the current ``status_seq`` recorded in ``.drain_status.json``, or ``0``."""
+    return _status_seq_from_record(_read_status_snapshot(dest_dir))
+
+
+def _merge_peer_status(
+    stats: dict[str, Any],
+    peer: Mapping[str, Any],
+    *,
+    pre_status: Mapping[str, Any] | None = None,
+    merged_out: dict[str, int] | None = None,
+) -> bool:
+    """Merge irreversible dispositions from peer drain(s) that finished while waiting.
+
+    When ``peer`` carries monotonic ``cumulative`` disposition counters and
+    ``pre_status`` is provided, computes deltas across all intervening peers so
+    an idle peer finishing after a failing peer never erases the failure. Falls
+    back to single-run counters for legacy ``.drain_status.json`` records.
+    Returns True when any peer during the wait recorded an ``error`` outcome.
     """
-    for key in ("rows_sent", "files_drained", "rows_dead_lettered", "files_dead_lettered"):
-        val = peer.get(key)
-        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-            stats[key] = int(stats.get(key, 0)) + val
+    peer_cum = peer.get("cumulative")
+    use_cumulative = isinstance(peer_cum, Mapping) and (
+        pre_status is not None or _status_seq_from_record(peer) == 1
+    )
+    pre_cum = (
+        pre_status.get("cumulative")
+        if isinstance(pre_status, Mapping)
+        and isinstance(pre_status.get("cumulative"), Mapping)
+        else {}
+    )
     peer_uncertain = 0
+    peer_dead = 0
+    for key in ("rows_sent", "files_drained", "rows_dead_lettered", "files_dead_lettered"):
+        if use_cumulative:
+            val = max(0, _safe_nonneg_int(peer_cum.get(key)) - _safe_nonneg_int(pre_cum.get(key)))
+        else:
+            val = _safe_nonneg_int(peer.get(key))
+        if val > 0:
+            stats[key] = int(stats.get(key, 0)) + val
+            if merged_out is not None:
+                merged_out[key] = merged_out.get(key, 0) + val
+            if key in ("rows_dead_lettered", "files_dead_lettered"):
+                peer_dead += val
     for key in _LOAD_JOB_COUNTERS:
-        val = peer.get(key)
-        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        if use_cumulative:
+            val = max(0, _safe_nonneg_int(peer_cum.get(key)) - _safe_nonneg_int(pre_cum.get(key)))
+        else:
+            val = _safe_nonneg_int(peer.get(key))
+        if val > 0:
             for counter_key in _LOAD_JOB_COUNTERS:
                 stats.setdefault(counter_key, 0)
             stats[key] = int(stats.get(key, 0)) + val
+            if merged_out is not None:
+                merged_out[key] = merged_out.get(key, 0) + val
             if key in ("rows_uncertain", "files_uncertain"):
                 peer_uncertain += val
-    peer_dead = peer.get("rows_dead_lettered")
-    has_peer_dead = isinstance(peer_dead, int) and not isinstance(peer_dead, bool) and peer_dead > 0
     peer_outcome = peer.get("outcome")
-    if (
-        stats.get("last_error") is None
-        and peer.get("last_error")
-        and (has_peer_dead or peer_uncertain > 0 or peer_outcome in ("rejected", "partial", "error"))
-    ):
-        stats["last_error"] = peer["last_error"]
-    return peer_outcome == "error"
+    error_delta = (
+        max(
+            0,
+            _safe_nonneg_int(peer_cum.get("error_outcomes"))
+            - _safe_nonneg_int(pre_cum.get("error_outcomes")),
+        )
+        if use_cumulative
+        else 0
+    )
+    peer_had_error = error_delta > 0 or peer_outcome == "error"
+    has_peer_failure = (
+        peer_dead > 0
+        or peer_uncertain > 0
+        or peer_had_error
+        or peer_outcome in ("rejected", "partial", "error")
+    )
+    peer_err = peer.get("last_error") or (
+        peer_cum.get("last_error") if use_cumulative else None
+    )
+    if stats.get("last_error") is None and peer_err and has_peer_failure:
+        stats["last_error"] = peer_err
+    return peer_had_error
 
 
 def _has_scheduled_load_job_retry(dest_dir: Path, res: Mapping[str, Any]) -> bool:
@@ -322,6 +426,7 @@ class _DryRunScanResult(NamedTuple):
     timed_out: bool
     pending_files: list[Path]
     pending_count: int
+    drainer_claim_names: tuple[str, ...] = ()
 
 
 def _scan_pending_for_dry_run(
@@ -339,6 +444,7 @@ def _scan_pending_for_dry_run(
     subdirectories, and symlinks are never counted).
     """
     pending_files: list[Path] = []
+    drainer_claim_names: list[str] = []
     has_dry_run = False
     timed_out = False
 
@@ -351,6 +457,9 @@ def _scan_pending_for_dry_run(
                 entry = next(entries)
             except StopIteration:
                 break
+            if entry.name.startswith(_DRAINER_CLAIM_PREFIXES):
+                drainer_claim_names.append(entry.name)
+                continue
             if not _spool._is_pending_filename(entry.name):
                 continue
             if deadline is not None and time.monotonic() >= deadline:
@@ -376,11 +485,13 @@ def _scan_pending_for_dry_run(
                     continue
 
     pending_files.sort(key=lambda p: p.name)
+    drainer_claim_names.sort()
     return _DryRunScanResult(
         has_dry_run=has_dry_run,
         timed_out=timed_out,
         pending_files=pending_files,
         pending_count=len(pending_files),
+        drainer_claim_names=tuple(drainer_claim_names),
     )
 
 
@@ -482,6 +593,8 @@ def _persist_drain_status(
     lease_id: str | None = None,
     expected_lease_id: str | None = None,
     deadline: float | None = None,
+    peer_merged_counts: Mapping[str, int] | None = None,
+    peer_had_error: bool = False,
 ) -> bool:
     """Persist the latest drain summary to ``dest_dir/.drain_status.json``.
 
@@ -577,11 +690,18 @@ def _persist_drain_status(
         min_seq: int = 0,
         repair_written_seq: int | None = None,
         repair_last_error: str | None = None,
+        repair_cumulative: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         prev_seq = max(0, int(min_seq))
+        merged_counts = peer_merged_counts or {}
+        own_rows_sent = max(
+            0,
+            _safe_nonneg_int(stats.get("rows_sent"))
+            - _safe_nonneg_int(merged_counts.get("rows_sent")),
+        )
         # Nothing was delivered and nothing failed, so the last failure stands.
         keeps_last_error = (
-            stats["last_error"] in (None, _LOCK_WAIT_TIMEOUT) and not stats["rows_sent"]
+            stats["last_error"] in (None, _LOCK_WAIT_TIMEOUT) and not own_rows_sent
         )
         existing: Any = None
         read_error = False
@@ -644,6 +764,43 @@ def _persist_drain_status(
             recorded = existing.get("last_error")
             if recorded and recorded != _LOCK_WAIT_TIMEOUT:
                 last_error = recorded
+        raw_existing_cum = existing.get("cumulative") if isinstance(existing, dict) else None
+        prev_cum: dict[str, Any] = {
+            k: _safe_nonneg_int(raw_existing_cum.get(k))
+            if isinstance(raw_existing_cum, dict)
+            else 0
+            for k in (*_CUMULATIVE_DISPOSITION_KEYS, "error_outcomes")
+        }
+        if (
+            isinstance(raw_existing_cum, dict)
+            and isinstance(raw_existing_cum.get("last_error"), str)
+            and raw_existing_cum["last_error"]
+        ):
+            prev_cum["last_error"] = raw_existing_cum["last_error"]
+        if repair_written_seq is not None and isinstance(repair_cumulative, Mapping):
+            cumulative: dict[str, Any] = dict(repair_cumulative)
+        elif require_dest_lock_held or stats.get("outcome") == "locked":
+            cumulative = dict(prev_cum)
+        else:
+            cumulative = dict(prev_cum)
+            own_dead = 0
+            own_uncertain = 0
+            for key in _CUMULATIVE_DISPOSITION_KEYS:
+                own_val = max(
+                    0,
+                    _safe_nonneg_int(stats.get(key))
+                    - _safe_nonneg_int(merged_counts.get(key)),
+                )
+                cumulative[key] = prev_cum[key] + own_val
+                if key in ("rows_dead_lettered", "files_dead_lettered"):
+                    own_dead += own_val
+                elif key in ("rows_uncertain", "files_uncertain"):
+                    own_uncertain += own_val
+            own_error = stats.get("outcome") == "error" and not peer_had_error
+            if own_error:
+                cumulative["error_outcomes"] = prev_cum["error_outcomes"] + 1
+            if (own_dead > 0 or own_uncertain > 0 or own_error) and stats.get("last_error"):
+                cumulative["last_error"] = stats["last_error"]
         rec: dict[str, Any] = {
             "last_run_at": time.time(),
             "status_seq": prev_seq + 1,
@@ -657,6 +814,7 @@ def _persist_drain_status(
             "pending_count_complete": bool(stats.get("pending_count_complete", True)),
             "scan_timed_out": bool(stats.get("scan_timed_out", False)),
             "last_error": last_error,
+            "cumulative": cumulative,
         }
         for key in _LOAD_JOB_COUNTERS:
             if key in stats:
@@ -698,6 +856,7 @@ def _persist_drain_status(
                     min_seq=written_seq,
                     repair_written_seq=written_seq,
                     repair_last_error=written_rec.get("last_error"),
+                    repair_cumulative=written_rec.get("cumulative"),
                 )
                 if repaired is not None:
                     _spool.write_drain_status(dest_dir, repaired)
@@ -942,11 +1101,12 @@ def acquire_dest_lock(
                 locked = True
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     observed_lease = _read_fd_lease_id(fd)
                     yield _DestLockLease(False, holder_lease_id=observed_lease)
                     return
-                time.sleep(0.05)
+                time.sleep(min(0.05, remaining))
         lease_id = ""
         if stamp_lease:
             lease_id = _new_lease_id()
@@ -970,6 +1130,8 @@ def is_drainer_locked(dest_dir: Path) -> bool:
 def is_load_job_drainer_locked(dest_dir: Path) -> bool:
     """Return True if a running load-job drainer currently holds ``.drainer.lock``."""
     if fcntl is None or not dest_dir.is_dir():
+        return False
+    if not _read_lock_lease_id(dest_dir).startswith("load_job:"):
         return False
     try:
         with acquire_dest_lock(dest_dir, wait_s=0.0, stamp_lease=False) as acquired:
@@ -1566,6 +1728,448 @@ def _has_load_claims(dest_dir: Path) -> bool:
         return False
 
 
+def _has_drainer_claims(dest_dir: Path) -> bool:
+    """Return True if ``dest_dir`` holds any leftover ``.corrupt_claim-*`` or ``.retry_claim-*``."""
+    try:
+        with _spool.open_dir_entries(dest_dir) as entries:
+            return any(
+                entry.name.startswith(_DRAINER_CLAIM_PREFIXES) for entry in entries
+            )
+    except OSError:
+        return False
+
+
+def _is_safe_pending_name(name: str) -> bool:
+    """Return True when ``name`` is a valid single-segment pending envelope filename."""
+    if (
+        not name
+        or name in (".", "..")
+        or name.startswith(".")
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or not name.endswith(".json")
+    ):
+        return False
+    return len(name.encode("utf-8", "surrogatepass")) <= 255
+
+
+def _bounded_claim_name(prefix: str, filename: str) -> str:
+    """Build a dot-prefixed claim filename well under the 255-byte NAME_MAX limit."""
+    token = secrets.token_hex(8)
+    raw = filename.encode("utf-8", "surrogatepass")
+    if len(raw) <= 180 and _is_safe_pending_name(filename):
+        short = filename
+    else:
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        short = f"long-{digest}.json"
+    return f"{prefix}{token}-{short}"
+
+
+def _fresh_restored_name(target_name: str) -> str:
+    """Build a unique pending filename under 255 bytes for non-clobber restoration."""
+    token = secrets.token_hex(8)
+    raw = target_name.encode("utf-8", "surrogatepass")
+    if len(raw) <= 180 and _is_safe_pending_name(target_name):
+        return f"restored-{token}-{target_name}"
+    return f"restored-{token}.json"
+
+
+def _parse_drainer_claim_name(claim_name: str) -> str:
+    """Recover the original safe pending filename from a drainer claim name, or ``""``."""
+    for prefix in _DRAINER_CLAIM_PREFIXES:
+        if claim_name.startswith(prefix):
+            rest = claim_name[len(prefix) :]
+            token, sep, tail = rest.partition("-")
+            if (
+                sep
+                and 16 <= len(token) <= 32
+                and all(ch in "0123456789abcdef" for ch in token.lower())
+                and _is_safe_pending_name(tail)
+            ):
+                return tail
+            return ""
+    return ""
+
+
+def _same_inode(a: Path, b: Path) -> bool:
+    try:
+        sa, sb = os.lstat(a), os.lstat(b)
+    except OSError:
+        return False
+    return sa.st_ino == sb.st_ino and sa.st_dev == sb.st_dev and sa.st_ino != 0
+
+
+def _link_nofollow(src: Path, dst: Path) -> None:
+    if os.link in getattr(os, "supports_follow_symlinks", ()):
+        os.link(str(src), str(dst), follow_symlinks=False)
+    else:
+        os.link(str(src), str(dst))
+
+
+def _claim_pending_file(
+    dest_dir: Path, filename: str, *, prefix: str
+) -> Path | None:
+    """Atomically rename a regular owned pending file to a bounded dot-prefixed claim."""
+    src = dest_dir / filename
+    try:
+        st = os.lstat(src)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise _spool.SpoolSecurityError(f"Refusing non-regular file: {src}")
+    euid = _spool._euid()
+    if euid is not None and st.st_uid != euid:
+        raise _spool.SpoolSecurityError(f"File {src} owned by another uid")
+    dst = dest_dir / _bounded_claim_name(prefix, filename)
+    try:
+        os.replace(str(src), str(dst))
+    except FileNotFoundError:
+        return None
+    return dst
+
+
+def _restore_claimed_envelope(src_claim: Path, orig_path: Path | None) -> Path:
+    """Restore a claimed envelope to pending without ever overwriting ``orig_path``.
+
+    Refuses symlinks, non-regular files, and foreign-owned claim files. Uses
+    ``os.link(..., follow_symlinks=False)`` where supported; on POSIX
+    filesystems without hard-link support, falls back directly to a fresh unique
+    pending filename rather than a TOCTOU ``lexists -> rename``.
+    """
+    st = os.lstat(src_claim)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise _spool.SpoolSecurityError(f"Refusing non-regular claim file: {src_claim}")
+    euid = _spool._euid()
+    if euid is not None and st.st_uid != euid:
+        raise _spool.SpoolSecurityError(f"Claim file {src_claim} owned by another uid")
+    dest = src_claim.parent
+    target_name = orig_path.name if orig_path is not None else ""
+    preferred = (
+        dest / target_name
+        if orig_path is not None and _is_safe_pending_name(target_name)
+        else None
+    )
+    if preferred is not None:
+        try:
+            _link_nofollow(src_claim, preferred)
+        except FileExistsError:
+            if _same_inode(src_claim, preferred):
+                try:
+                    os.unlink(str(src_claim))
+                except OSError:
+                    pass
+                _spool._fsync_dir(dest)
+                return preferred
+        except OSError as exc:
+            if exc.errno not in _LINK_UNSUPPORTED_ERRNOS and os.name != "nt":
+                raise
+            if os.name == "nt":
+                try:
+                    os.rename(str(src_claim), str(preferred))
+                except FileExistsError:
+                    pass
+                else:
+                    _spool._fsync_dir(dest)
+                    return preferred
+        else:
+            try:
+                os.unlink(str(src_claim))
+            except OSError:
+                pass
+            _spool._fsync_dir(dest)
+            return preferred
+    for _ in range(8):
+        fresh = dest / _fresh_restored_name(target_name)
+        if os.path.lexists(fresh):
+            continue
+        try:
+            os.rename(str(src_claim), str(fresh))
+        except FileExistsError:
+            continue
+        _spool._fsync_dir(dest)
+        return fresh
+    raise OSError(errno.EEXIST, f"Could not restore claimed file: {src_claim}")
+
+
+def _try_restore_claimed_envelope(src_claim: Path, orig_path: Path | None) -> Path | None:
+    """Best-effort claim restoration used while already handling an error."""
+    try:
+        return _restore_claimed_envelope(src_claim, orig_path)
+    except OSError:
+        return None
+
+
+def _recover_drainer_claims(
+    dest_dir: Path, *, claim_names: Sequence[str] | None = None
+) -> int:
+    """Restore any leftover ``.corrupt_claim-*`` or ``.retry_claim-*`` files to pending."""
+    if claim_names is None:
+        with _spool.open_dir_entries(dest_dir) as entries:
+            names = sorted(
+                entry.name
+                for entry in entries
+                if entry.name.startswith(_DRAINER_CLAIM_PREFIXES)
+            )
+    else:
+        names = sorted(
+            name for name in claim_names if name.startswith(_DRAINER_CLAIM_PREFIXES)
+        )
+    if not names:
+        return 0
+    euid = _spool._euid()
+    recovered = 0
+    for name in names:
+        claim_path = dest_dir / name
+        try:
+            st = os.lstat(claim_path)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise _spool.SpoolSecurityError(
+                f"Refusing non-regular claim file: {claim_path}"
+            )
+        if euid is not None and st.st_uid != euid:
+            raise _spool.SpoolSecurityError(
+                f"Claim file {claim_path} owned by another uid"
+            )
+        target_name = _parse_drainer_claim_name(name)
+        orig_path = dest_dir / target_name if target_name else None
+        _restore_claimed_envelope(claim_path, orig_path)
+        recovered += 1
+    return recovered
+
+
+def _envelope_dest_key(env: Mapping[str, Any]) -> tuple[Any, ...]:
+    dest = env.get("destination")
+    if isinstance(dest, Mapping):
+        return (
+            dest.get("gcp_project"),
+            dest.get("dataset"),
+            dest.get("table"),
+            dest.get("location"),
+        )
+    return (
+        env.get("gcp_project"),
+        env.get("dataset"),
+        env.get("table"),
+        env.get("location"),
+    )
+
+
+def _shed_already_published_rows(
+    updated: Mapping[str, Any], concurrent_raw: bytes | None
+) -> dict[str, Any] | None:
+    """Remove retry rows already present in a concurrently republished envelope.
+
+    Uses multiplicity-preserving counts and returns ``None`` when every retry
+    row (and any pending dead-letters) is already covered by ``concurrent_raw``,
+    or the (possibly trimmed) envelope dict to publish under a fresh pending
+    filename.
+    """
+    if concurrent_raw is None:
+        return dict(updated)
+    try:
+        theirs = json.loads(concurrent_raw.decode("utf-8"))
+    except Exception:
+        return dict(updated)
+    if (
+        not isinstance(theirs, dict)
+        or updated.get("dry_run")
+        or theirs.get("dry_run")
+        or _envelope_dest_key(updated) != _envelope_dest_key(theirs)
+    ):
+        return dict(updated)
+    mine_rows = updated.get("rows")
+    their_rows = theirs.get("rows")
+    if not isinstance(mine_rows, list) or not isinstance(their_rows, list):
+        return dict(updated)
+    there: collections.Counter[str] = collections.Counter(
+        json.dumps(r, sort_keys=True) for r in their_rows
+    )
+    left_rows = []
+    for r in mine_rows:
+        key = json.dumps(r, sort_keys=True)
+        if there[key] > 0:
+            there[key] -= 1
+        else:
+            left_rows.append(r)
+    mine_dl = updated.get("pending_dead_letters")
+    their_dl = theirs.get("pending_dead_letters")
+    if isinstance(mine_dl, list) and isinstance(their_dl, list):
+        there_dl: collections.Counter[str] = collections.Counter(
+            json.dumps(entry, sort_keys=True) for entry in their_dl
+        )
+        left_dl = []
+        for entry in mine_dl:
+            key = json.dumps(entry, sort_keys=True)
+            if there_dl[key] > 0:
+                there_dl[key] -= 1
+            else:
+                left_dl.append(entry)
+    else:
+        left_dl = list(mine_dl) if isinstance(mine_dl, list) else []
+    if not left_rows and not left_dl:
+        return None
+    trimmed = dict(updated)
+    trimmed["rows"] = left_rows
+    if left_dl:
+        trimmed["pending_dead_letters"] = left_dl
+    else:
+        trimmed.pop("pending_dead_letters", None)
+    return trimmed
+
+
+def _rewrite_screened_envelope(
+    dest_dir: Path,
+    env_path: Path,
+    updated: Mapping[str, Any],
+    *,
+    expected_identity: tuple[int, int, int, int] | None,
+    expected_raw: bytes | None,
+) -> bool:
+    """Single-visible-copy claim/replace/give-back rewrite for retry envelopes.
+
+    Stages ``updated`` in a dot-prefixed temp file first, claims ``env_path``
+    by rename into a dot-prefixed claim file, verifies identity and bytes, and
+    only replaces the claim on an exact match so at most one visible ``.json``
+    copy exists at any instant. On concurrent replacement (for example, outbox
+    recovery before or after claim), sheds any rows already present in the
+    replacement before publishing only unshed rows under a fresh pending
+    filename.
+    Returns ``True`` when ``env_path`` was unchanged and rewritten in place,
+    ``False`` when ``env_path`` was concurrently replaced or removed.
+    """
+    _spool.ensure_secure_dir(dest_dir, root_boundary=dest_dir)
+    content = json.dumps(updated, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    stem = hashlib.sha256(env_path.name.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    staged_name = f".retry_stage-{stem}-{secrets.token_hex(4)}.tmp"
+    staged: Path | None = _spool._write_bytes_atomic(dest_dir, staged_name, content)
+    try:
+        try:
+            claim = _claim_pending_file(
+                dest_dir, env_path.name, prefix=_RETRY_CLAIM_PREFIX
+            )
+        except _spool.SpoolSecurityError:
+            # env_path became a symlink / non-regular / foreign file: leave it
+            # untouched and preserve unshed retry rows under a fresh filename.
+            assert staged is not None
+            _restore_claimed_envelope(staged, None)
+            staged = None
+            return False
+        if claim is None:
+            return False
+        claim_id = _envelope_identity(claim)
+        id_matches = expected_identity is None or (
+            claim_id is not None and claim_id == expected_identity
+        )
+        try:
+            claimed_raw = _spool._open_regular_nofollow_read(claim)
+        except OSError:
+            _try_restore_claimed_envelope(claim, env_path)
+            raise
+        bytes_match = expected_raw is None or claimed_raw == expected_raw
+        if id_matches and bytes_match:
+            assert staged is not None
+            try:
+                os.replace(str(staged), str(claim))
+            except OSError:
+                _try_restore_claimed_envelope(claim, env_path)
+                raise
+            staged = None
+            concurrent_exists = False
+            try:
+                _link_nofollow(claim, env_path)
+            except FileExistsError:
+                concurrent_exists = True
+            except OSError as exc:
+                if exc.errno not in _LINK_UNSUPPORTED_ERRNOS and os.name != "nt":
+                    _try_restore_claimed_envelope(claim, env_path)
+                    raise
+                if os.name == "nt":
+                    try:
+                        os.rename(str(claim), str(env_path))
+                    except FileExistsError:
+                        concurrent_exists = True
+                    else:
+                        _spool._fsync_dir(dest_dir)
+                        return True
+                elif os.path.lexists(env_path):
+                    concurrent_exists = True
+                else:
+                    _restore_claimed_envelope(claim, None)
+                    return True
+            else:
+                try:
+                    os.unlink(str(claim))
+                except OSError:
+                    pass
+                _spool._fsync_dir(dest_dir)
+                return True
+
+            # Another writer placed a file at env_path while we held claim.
+            assert concurrent_exists
+            try:
+                concurrent_raw: bytes | None = _spool._open_regular_nofollow_read(env_path)
+            except OSError:
+                concurrent_raw = None
+            to_publish = _shed_already_published_rows(updated, concurrent_raw)
+            if to_publish is None:
+                try:
+                    os.unlink(str(claim))
+                except OSError:
+                    pass
+                _spool._fsync_dir(dest_dir)
+                return False
+            new_content = json.dumps(
+                to_publish, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+            if new_content != content:
+                trimmed_name = f".retry_stage-{stem}-{secrets.token_hex(4)}.tmp"
+                trimmed_staged = _spool._write_bytes_atomic(dest_dir, trimmed_name, new_content)
+                try:
+                    os.replace(str(trimmed_staged), str(claim))
+                except BaseException:
+                    try:
+                        os.unlink(str(trimmed_staged))
+                    except OSError:
+                        pass
+                    raise
+            _restore_claimed_envelope(claim, None)
+            return False
+
+        # Concurrent replacement happened before claim: restore theirs first.
+        _restore_claimed_envelope(claim, env_path)
+        to_publish = _shed_already_published_rows(updated, claimed_raw)
+        if to_publish is None:
+            return False
+        new_content = json.dumps(
+            to_publish, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        if new_content != content:
+            trimmed_name = f".retry_stage-{stem}-{secrets.token_hex(4)}.tmp"
+            trimmed_staged = _spool._write_bytes_atomic(dest_dir, trimmed_name, new_content)
+            try:
+                assert staged is not None
+                os.replace(str(trimmed_staged), str(staged))
+            except BaseException:
+                try:
+                    os.unlink(str(trimmed_staged))
+                except OSError:
+                    pass
+                raise
+        assert staged is not None
+        _restore_claimed_envelope(staged, None)
+        staged = None
+        return False
+    finally:
+        if staged is not None:
+            try:
+                os.unlink(str(staged))
+            except OSError:
+                pass
+
+
 def _has_active_load_job(dest_dir: Path) -> bool:
     """Return True when ``dest_dir`` has a readable, active (non-delegated) load-job manifest."""
     in_flight = load_job_in_flight(dest_dir)
@@ -1578,13 +2182,18 @@ def _has_active_load_job(dest_dir: Path) -> bool:
 
 def _step_unreadable_backoff(
     env_path: Path,
-    unreadable_backoff: dict[Path, tuple[int, float]],
+    unreadable_backoff: dict[Path, tuple[int, float]] | None,
 ) -> float:
     """Advance per-file exponential backoff for an unreadable envelope and return its wake time."""
-    prev_attempts = unreadable_backoff[env_path][0] if env_path in unreadable_backoff else 0
+    prev_attempts = (
+        unreadable_backoff[env_path][0]
+        if unreadable_backoff is not None and env_path in unreadable_backoff
+        else 0
+    )
     new_attempts = prev_attempts + 1
     retry_at_mono = time.monotonic() + compute_backoff_s(new_attempts)
-    unreadable_backoff[env_path] = (new_attempts, retry_at_mono)
+    if unreadable_backoff is not None:
+        unreadable_backoff[env_path] = (new_attempts, retry_at_mono)
     return retry_at_mono
 
 
@@ -1599,33 +2208,84 @@ def _parse_corrupt_envelope_error(env_path: Path, raw: bytes) -> str | None:
     return None
 
 
-def _restore_claimed_envelope(src_claim: Path, orig_path: Path) -> None:
-    """Restore a claimed envelope without overwriting any concurrent replacement at ``orig_path``."""
-    if hasattr(os, "link"):
+def _quarantine_corrupt_envelope_by_claim(
+    live_path: Path,
+    dest_dir: Path,
+    *,
+    once: bool,
+    stats: dict[str, Any],
+    unreadable_backoff: dict[Path, tuple[int, float]] | None,
+    mark_screened_change: bool,
+) -> float | None:
+    """Claim ``live_path`` by rename, re-verify corruption, and quarantine or restore.
+
+    Uses ``lstat``-guarded bounded claim names so symlinks are never renamed,
+    long filenames never hit ``ENAMETOOLONG``, and a valid replacement published
+    concurrently is restored rather than destroyed.
+    """
+    try:
+        claim_path = _claim_pending_file(
+            dest_dir, live_path.name, prefix=_CORRUPT_CLAIM_PREFIX
+        )
+    except OSError as exc:
+        retry_at_mono = _step_unreadable_backoff(live_path, unreadable_backoff)
+        stats["files_retried"] += 1
+        stats["last_error"] = _bq_rest.redact_diagnostic(
+            f"unreadable_envelope: {exc}", 1000
+        )
+        return retry_at_mono
+    if claim_path is None:
+        if unreadable_backoff is not None:
+            unreadable_backoff.pop(live_path, None)
+        return None
+
+    try:
+        claim_raw = _spool._open_regular_nofollow_read(claim_path)
+    except OSError as exc:
+        _try_restore_claimed_envelope(claim_path, live_path)
+        retry_at_mono = _step_unreadable_backoff(live_path, unreadable_backoff)
+        stats["files_retried"] += 1
+        stats["last_error"] = _bq_rest.redact_diagnostic(
+            f"unreadable_envelope: {exc}", 1000
+        )
+        return retry_at_mono
+
+    claim_error = _parse_corrupt_envelope_error(live_path, claim_raw)
+    if claim_error is None:
         try:
-            os.link(src_claim, orig_path)
-            try:
-                src_claim.unlink()
-            except FileNotFoundError:
-                pass
-            return
-        except FileExistsError:
-            pass
-        except OSError:
-            if not os.path.lexists(orig_path):
-                try:
-                    os.rename(src_claim, orig_path)
-                    return
-                except OSError:
-                    pass
-    elif not os.path.lexists(orig_path):
-        try:
-            os.rename(src_claim, orig_path)
-            return
-        except OSError:
-            pass
-    fallback = orig_path.parent / f"restored-{uuid.uuid4().hex}-{orig_path.name}"
-    os.rename(src_claim, fallback)
+            _restore_claimed_envelope(claim_path, live_path)
+        except OSError as rexc:
+            stats["last_error"] = _bq_rest.redact_diagnostic(
+                f"spool_quarantine_error: {rexc}", 1000
+            )
+            raise _SpoolRewriteError(f"spool_quarantine_error: {rexc}") from rexc
+        if unreadable_backoff is not None:
+            unreadable_backoff.pop(live_path, None)
+        if mark_screened_change and once:
+            stats["files_retried"] += 1
+            stats["last_error"] = "envelope_changed_during_screening"
+        return time.monotonic()
+
+    try:
+        _spool.quarantine_corrupt_file(
+            dest_dir,
+            claim_path,
+            claim_error,
+            original_name=live_path.name,
+        )
+    except OSError as qexc:
+        _try_restore_claimed_envelope(claim_path, live_path)
+        stats["last_error"] = _bq_rest.redact_diagnostic(
+            f"spool_quarantine_error: {qexc}", 1000
+        )
+        raise _SpoolRewriteError(f"spool_quarantine_error: {qexc}") from qexc
+    if unreadable_backoff is not None:
+        unreadable_backoff.pop(live_path, None)
+    stats["files_dead_lettered"] += 1
+    stats["last_error"] = _bq_rest.redact_diagnostic(
+        f"corrupt_envelope: {claim_error}", 1000
+    )
+    return None
 
 
 def _handle_screened_corrupt_file(
@@ -1669,71 +2329,14 @@ def _handle_screened_corrupt_file(
             stats["last_error"] = "envelope_changed_during_screening"
         return time.monotonic()
 
-    claim_path = dest_dir / f".corrupt_claim-{uuid.uuid4().hex}-{live_path.name}"
-    try:
-        os.rename(live_path, claim_path)
-    except FileNotFoundError:
-        unreadable_backoff.pop(live_path, None)
-        return None
-    except OSError as exc:
-        retry_at_mono = _step_unreadable_backoff(live_path, unreadable_backoff)
-        stats["files_retried"] += 1
-        stats["last_error"] = _bq_rest.redact_diagnostic(
-            f"unreadable_envelope: {exc}", 1000
-        )
-        return retry_at_mono
-
-    try:
-        claim_raw = _spool._open_regular_nofollow_read(claim_path)
-    except OSError as exc:
-        try:
-            _restore_claimed_envelope(claim_path, live_path)
-        except OSError:
-            pass
-        retry_at_mono = _step_unreadable_backoff(live_path, unreadable_backoff)
-        stats["files_retried"] += 1
-        stats["last_error"] = _bq_rest.redact_diagnostic(
-            f"unreadable_envelope: {exc}", 1000
-        )
-        return retry_at_mono
-
-    claim_error = _parse_corrupt_envelope_error(live_path, claim_raw)
-    if claim_error is None:
-        try:
-            _restore_claimed_envelope(claim_path, live_path)
-        except OSError as rexc:
-            stats["last_error"] = _bq_rest.redact_diagnostic(
-                f"spool_quarantine_error: {rexc}", 1000
-            )
-            raise _SpoolRewriteError(f"spool_quarantine_error: {rexc}") from rexc
-        unreadable_backoff.pop(live_path, None)
-        if once:
-            stats["files_retried"] += 1
-            stats["last_error"] = "envelope_changed_during_screening"
-        return time.monotonic()
-
-    try:
-        _spool.quarantine_corrupt_file(
-            dest_dir,
-            claim_path,
-            claim_error,
-            original_name=live_path.name,
-        )
-    except OSError as qexc:
-        try:
-            _restore_claimed_envelope(claim_path, live_path)
-        except OSError:
-            pass
-        stats["last_error"] = _bq_rest.redact_diagnostic(
-            f"spool_quarantine_error: {qexc}", 1000
-        )
-        raise _SpoolRewriteError(f"spool_quarantine_error: {qexc}") from qexc
-    unreadable_backoff.pop(live_path, None)
-    stats["files_dead_lettered"] += 1
-    stats["last_error"] = _bq_rest.redact_diagnostic(
-        f"corrupt_envelope: {claim_error}", 1000
+    return _quarantine_corrupt_envelope_by_claim(
+        live_path,
+        dest_dir,
+        once=once,
+        stats=stats,
+        unreadable_backoff=unreadable_backoff,
+        mark_screened_change=True,
     )
-    return None
 
 
 def _process_envelope_file(
@@ -1760,6 +2363,11 @@ def _process_envelope_file(
     by ``batch_exporter.screen_envelope_for_streaming``), processes those exact
     rows without re-reading ``env_path`` from disk.
     """
+    screened_handoff = (
+        envelope is not None
+        or expected_identity is not None
+        or expected_raw is not None
+    )
     if envelope is None:
         if unreadable_backoff is not None and not ignore_backoff:
             prev_entry = unreadable_backoff.get(env_path)
@@ -1797,19 +2405,15 @@ def _process_envelope_file(
             # Leave unreadable files untouched rather than quarantining an empty
             # stub and unlinking unread data.
             return _defer_unreadable(exc)
-        except Exception as exc:
-            try:
-                _spool.quarantine_corrupt_file(dest_dir, env_path, str(exc))
-            except OSError as qexc:
-                stats["last_error"] = _bq_rest.redact_diagnostic(
-                    f"spool_quarantine_error: {qexc}", 1000
-                )
-                raise _SpoolRewriteError(f"spool_quarantine_error: {qexc}") from qexc
-            if unreadable_backoff is not None:
-                unreadable_backoff.pop(env_path, None)
-            stats["files_dead_lettered"] += 1
-            stats["last_error"] = _bq_rest.redact_diagnostic(f"corrupt_envelope: {exc}", 1000)
-            return None
+        except Exception:
+            return _quarantine_corrupt_envelope_by_claim(
+                env_path,
+                dest_dir,
+                once=False,
+                stats=stats,
+                unreadable_backoff=unreadable_backoff,
+                mark_screened_change=False,
+            )
         after_id = _envelope_identity(env_path)
         if before_id is not None and before_id == after_id:
             expected_identity = before_id
@@ -2032,40 +2636,27 @@ def _process_envelope_file(
             updated["pending_dead_letters"] = remaining_dead_letters
         else:
             updated.pop("pending_dead_letters", None)
-        if expected_identity is not None or expected_raw is not None:
-            # Screened handoff: never overwrite env_path in place because a
-            # producer may have replaced it with fresher rows since screening.
-            # Persist the retry state to a fresh envelope file first, then
-            # unlink the original only when its identity and bytes still match.
-            # When the unlink succeeds, restore the original filename via
-            # os.link (which never overwrites a concurrent replacement) so
-            # delegated batch bookkeeping keeps seeing the same name.
+        use_claim_rewrite = screened_handoff or (
+            fcntl is not None
+            and (expected_identity is not None or expected_raw is not None)
+        )
+        if use_claim_rewrite:
             try:
-                new_path = _spool.write_envelope_atomic(dest_dir, updated)
+                rewritten_in_place = _rewrite_screened_envelope(
+                    dest_dir,
+                    env_path,
+                    updated,
+                    expected_identity=expected_identity,
+                    expected_raw=expected_raw,
+                )
             except OSError as exc:
                 stats["files_retried"] += 1
                 stats["last_error"] = _bq_rest.redact_diagnostic(
                     f"spool_rewrite_error: {exc}", 1000
                 )
                 raise _SpoolRewriteError(f"spool_rewrite_error: {exc}") from exc
-            unlinked = _unlink_envelope_or_raise(
-                env_path,
-                stats,
-                expected_identity=expected_identity,
-                expected_raw=expected_raw,
-            )
-            if unlinked and new_path != env_path:
-                try:
-                    os.link(new_path, env_path)
-                except OSError:
-                    pass
-                else:
-                    try:
-                        os.unlink(new_path)
-                    except OSError:
-                        pass
             stats["files_retried"] += 1
-            return retry_at_mono if unlinked else time.monotonic()
+            return retry_at_mono if rewritten_in_place else time.monotonic()
         try:
             _spool.write_envelope_atomic(dest_dir, updated, filename=env_path.name)
         except OSError as exc:
@@ -2178,6 +2769,7 @@ def drain_destination(
     api_base: str | None = None,
     wait_for_lock: bool = False,
     pre_status_seq: int | None = None,
+    pre_status: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Drain spooled envelopes for one destination directory.
 
@@ -2227,7 +2819,11 @@ def drain_destination(
         lock_wait = wait_budget_s
     else:
         overall_deadline = time.monotonic() + max(0.01, float(deadline_s))
-        lock_wait = min(2.0, max(0.0, float(deadline_s))) if once else 0.0
+        lock_wait = (
+            min(2.0, max(0.0, float(deadline_s)))
+            if once
+            else min(0.15, max(0.0, float(deadline_s)))
+        )
 
     stats: dict[str, Any] = {**_new_drain_stats(dest_dir, load_job=load_job), **wait_fields}
 
@@ -2257,14 +2853,37 @@ def drain_destination(
         batch_blocked = False
         saw_flush_request = False
         waited_peer_status: dict[str, Any] | None = None
+        observed_pre_status: Mapping[str, Any] | None = None
+        peer_merged_counts: dict[str, int] = {}
+        peer_had_error = False
+        peer_status_applied = False
         waiting = wait_for_lock and pass_num == 0
+        observe_peer = (
+            wait_for_lock or pre_status is not None or pre_status_seq is not None
+        ) and pass_num == 0
         wait_started = 0.0
         observed_pre_seq = 0
+        if observe_peer:
+            if pre_status is not None:
+                observed_pre_status = pre_status
+                observed_pre_seq = (
+                    _status_seq_from_record(pre_status)
+                    if pre_status_seq is None
+                    else pre_status_seq
+                )
+            elif pre_status_seq is not None:
+                observed_pre_seq = pre_status_seq
+                observed_pre_status = {} if pre_status_seq == 0 else None
+            else:
+                snap = _read_status_snapshot(dest_dir)
+                if snap is None:
+                    # Unreadable status before wait: cannot establish a safe baseline.
+                    observe_peer = False
+                else:
+                    observed_pre_status = snap
+                    observed_pre_seq = _status_seq_from_record(snap)
         if waiting:
             # Wait for the lock only as long as the shared budget allows.
-            observed_pre_seq = (
-                _read_status_seq(dest_dir) if pre_status_seq is None else pre_status_seq
-            )
             wait_started = time.monotonic()
             lock_wait = max(0.0, overall_deadline - wait_started)
         lock_kwargs: dict[str, Any] = {"transport": "load_job"} if load_job else {}
@@ -2300,18 +2919,13 @@ def drain_destination(
 
             release_dest_lock = getattr(acquired, "release", None)
             holder_lease_id = getattr(acquired, "holder_lease_id", "")
-            if waiting:
+            if observe_peer:
                 try:
                     peer_status = _spool.read_drain_status(dest_dir)
                 except OSError:
                     peer_status = None
                 if isinstance(peer_status, dict):
-                    raw_peer_seq = peer_status.get("status_seq")
-                    peer_seq = (
-                        raw_peer_seq
-                        if isinstance(raw_peer_seq, int) and not isinstance(raw_peer_seq, bool)
-                        else 0
-                    )
+                    peer_seq = _status_seq_from_record(peer_status)
                     peer_lease = str(peer_status.get("lease_id") or "").strip()
                     if (
                         peer_seq > observed_pre_seq
@@ -2319,6 +2933,21 @@ def drain_destination(
                         and (not holder_lease_id or peer_lease != holder_lease_id)
                     ):
                         waited_peer_status = peer_status
+
+            def _apply_waited_peer_status() -> bool:
+                nonlocal peer_had_error, peer_status_applied
+                if peer_status_applied or waited_peer_status is None:
+                    return peer_had_error
+                peer_status_applied = True
+                if _merge_peer_status(
+                    stats,
+                    waited_peer_status,
+                    pre_status=observed_pre_status,
+                    merged_out=peer_merged_counts,
+                ):
+                    peer_had_error = True
+                return peer_had_error
+
             initial_pending: list[Path] | None = None
             preflight_flush_marker_id: tuple[int, int, int, int, int] | None = None
             preflight_attempt = 0
@@ -2331,18 +2960,29 @@ def drain_destination(
                 preflight_flush_marker_id = _flush_marker_id(dest_dir)
                 try:
                     scan = _scan_pending_for_dry_run(dest_dir, deadline=overall_deadline)
+                    if scan.drainer_claim_names and not scan.timed_out:
+                        recovered = _recover_drainer_claims(
+                            dest_dir, claim_names=scan.drainer_claim_names
+                        )
+                        if recovered > 0:
+                            scan = _scan_pending_for_dry_run(
+                                dest_dir, deadline=overall_deadline
+                            )
                 except _spool.SpoolSecurityError as exc:
                     stats["last_error"] = _bq_rest.redact_diagnostic(
                         f"queue_dir_unreadable: {exc}", 1000
                     )
                     stats["pending_count_complete"] = False
                     stats["outcome"] = "error"
+                    _apply_waited_peer_status()
                     _persist_drain_status(
                         dest_dir,
                         stats,
                         dest_lock_release=release_dest_lock,
                         lease_id=holder_lease_id,
                         deadline=overall_deadline,
+                        peer_merged_counts=peer_merged_counts,
+                        peer_had_error=peer_had_error,
                     )
                     return stats
                 except OSError as exc:
@@ -2353,12 +2993,15 @@ def drain_destination(
                     if once or remaining_budget <= 0:
                         stats["pending_count_complete"] = False
                         stats["outcome"] = "error"
+                        _apply_waited_peer_status()
                         _persist_drain_status(
                             dest_dir,
                             stats,
                             dest_lock_release=release_dest_lock,
                             lease_id=holder_lease_id,
                             deadline=overall_deadline,
+                            peer_merged_counts=peer_merged_counts,
+                            peer_had_error=peer_had_error,
                         )
                         return stats
                     preflight_attempt += 1
@@ -2375,12 +3018,15 @@ def drain_destination(
                     stats["pending_remaining"] = scan.pending_count
                     stats["pending_count_complete"] = False
                     stats["scan_timed_out"] = True
+                    _apply_waited_peer_status()
                     _persist_drain_status(
                         dest_dir,
                         stats,
                         dest_lock_release=release_dest_lock,
                         lease_id=holder_lease_id,
                         deadline=overall_deadline,
+                        peer_merged_counts=peer_merged_counts,
+                        peer_had_error=peer_had_error,
                     )
                     return stats
                 if scan.has_dry_run:
@@ -2391,12 +3037,15 @@ def drain_destination(
                     stats["pending_files"] = scan.pending_count
                     stats["pending_count_complete"] = True
                     stats["scan_timed_out"] = False
+                    _apply_waited_peer_status()
                     _persist_drain_status(
                         dest_dir,
                         stats,
                         dest_lock_release=release_dest_lock,
                         lease_id=holder_lease_id,
                         deadline=overall_deadline,
+                        peer_merged_counts=peer_merged_counts,
+                        peer_had_error=peer_had_error,
                     )
                     return stats
                 initial_pending = scan.pending_files
@@ -2427,6 +3076,7 @@ def drain_destination(
                 else:
                     flush_marker_id = _flush_marker_id(dest_dir)
                     try:
+                        _recover_drainer_claims(dest_dir)
                         pending = _spool.list_pending_files(dest_dir)
                     except _spool.SpoolSecurityError as exc:
                         stats["last_error"] = _bq_rest.redact_diagnostic(
@@ -2545,16 +3195,20 @@ def drain_destination(
                     batch_blocked = bool(
                         batch.held
                         and not batch.waiting
-                        and not batch.did_work
                         and stats.get("load_job") is None
                         and _is_blocked_load_job_error(stats.get("last_error"))
                     )
                     if (
-                        not had_pending
-                        and not batch.waiting
-                        and not batch.did_work
+                        not batch.waiting
                         and stats.get("load_job") is None
-                        and _is_load_job_refusal_error(stats.get("last_error"))
+                        and (
+                            (
+                                not had_pending
+                                and not batch.did_work
+                                and _is_load_job_refusal_error(stats.get("last_error"))
+                            )
+                            or _is_claim_security_refusal_error(stats.get("last_error"))
+                        )
                     ):
                         queue_error = True
                     if batch.wake_at is not None:
@@ -2711,6 +3365,18 @@ def drain_destination(
                         except OSError:
                             cleanup_pending = [p for p in queued if os.path.lexists(p)]
                     if cleanup_pending is not None:
+                        pre_cleanup_marker_id = _flush_marker_id(dest_dir) if once else None
+                        preserve_once_marker = False
+                        if once and pre_cleanup_marker_id is not None:
+                            if pre_cleanup_marker_id != flush_marker_id:
+                                preserve_once_marker = True
+                            else:
+                                try:
+                                    preserve_once_marker = bool(
+                                        _spool.list_pending_files(dest_dir)
+                                    )
+                                except OSError:
+                                    preserve_once_marker = True
                         try:
                             cleanup = _export_pass(
                                 batch_mod,
@@ -2731,6 +3397,15 @@ def drain_destination(
                             )
                             queue_error = True
                         else:
+                            if (
+                                preserve_once_marker
+                                and _flush_marker_id(dest_dir) is None
+                                and hasattr(batch_mod, "request_flush")
+                            ):
+                                try:
+                                    batch_mod.request_flush(dest_dir)
+                                except OSError:
+                                    pass
                             # The call may leave rows waiting: a batch it sealed and
                             # sent, or files not due yet. The drain may reach its
                             # deadline right after it, and then still reports them
@@ -2754,6 +3429,7 @@ def drain_destination(
                     active_remote_batch
                     or _has_active_load_job(dest_dir)
                     or _has_load_claims(dest_dir)
+                    or _has_drainer_claims(dest_dir)
                 )
                 manifest_idle = (
                     not had_pending
@@ -2785,10 +3461,13 @@ def drain_destination(
                     stats["last_error"] = _bq_rest.redact_diagnostic(
                         f"queue_dir_unreadable: {exc}", 1000
                     )
-            if waited_peer_status is not None:
-                if _merge_peer_status(stats, waited_peer_status):
-                    queue_error = True
-            has_active_batch = _has_active_load_job(dest_dir) or _has_load_claims(dest_dir)
+            if _apply_waited_peer_status():
+                queue_error = True
+            has_active_batch = (
+                _has_active_load_job(dest_dir)
+                or _has_load_claims(dest_dir)
+                or _has_drainer_claims(dest_dir)
+            )
             if dry_run_aborted:
                 stats["outcome"] = "dry_run"
                 stats["pending_files"] = stats["pending_remaining"]
@@ -2824,6 +3503,8 @@ def drain_destination(
                 dest_lock_release=release_dest_lock,
                 lease_id=holder_lease_id,
                 deadline=overall_deadline,
+                peer_merged_counts=peer_merged_counts,
+                peer_had_error=peer_had_error,
             )
 
         # Close the idle-exit wake-up window: after releasing .drainer.lock,
@@ -2841,9 +3522,13 @@ def drain_destination(
         ):
             break
         try:
-            has_more = bool(_spool.list_pending_files(dest_dir)) or (
-                not manifest_idle
-                and (_has_load_claims(dest_dir) or _has_active_load_job(dest_dir))
+            has_more = (
+                bool(_spool.list_pending_files(dest_dir))
+                or _has_drainer_claims(dest_dir)
+                or (
+                    not manifest_idle
+                    and (_has_load_claims(dest_dir) or _has_active_load_job(dest_dir))
+                )
             )
         except OSError:
             break
@@ -2854,11 +3539,20 @@ def drain_destination(
     return stats
 
 
-def _deadline_spent_result(dest_dir: Path, *, load_job: bool = False) -> dict[str, Any]:
+def _deadline_spent_result(
+    dest_dir: Path,
+    *,
+    load_job: bool = False,
+    pre_status_seq: int | None = None,
+    pre_status: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Report a destination reached after the shared ``--wait`` budget ran out.
 
     Counts the queue without taking ``.drainer.lock``, sending, or writing
     ``.drain_status.json``: nothing was attempted, so the last status stays.
+    When ``pre_status`` or ``pre_status_seq`` is supplied, also reconciles any
+    newer peer dispositions recorded in ``.drain_status.json`` since that
+    baseline without locking or writing.
     With ``load_job`` (a queue drained with transport load_job) it also
     carries what such a drain reports: ``transport``, the counters in
     _LOAD_JOB_COUNTERS at 0, and ``load_job``, the batch in flight as
@@ -2872,6 +3566,28 @@ def _deadline_spent_result(dest_dir: Path, *, load_job: bool = False) -> dict[st
     if load_job:
         stats["transport"] = "load_job"
         stats["load_job"] = load_job_in_flight(dest_dir)
+    peer_had_error = False
+    if pre_status is not None or pre_status_seq is not None:
+        observed_pre_seq = (
+            _status_seq_from_record(pre_status)
+            if pre_status_seq is None
+            else pre_status_seq
+        )
+        observed_pre_status = (
+            pre_status
+            if pre_status is not None
+            else ({} if observed_pre_seq == 0 else None)
+        )
+        try:
+            peer_status = _spool.read_drain_status(dest_dir)
+        except OSError:
+            peer_status = None
+        if isinstance(peer_status, dict):
+            peer_seq = _status_seq_from_record(peer_status)
+            if peer_seq > observed_pre_seq and peer_status.get("outcome") != "locked":
+                peer_had_error = _merge_peer_status(
+                    stats, peer_status, pre_status=observed_pre_status
+                )
     try:
         stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
     except OSError as exc:
@@ -2885,9 +3601,19 @@ def _deadline_spent_result(dest_dir: Path, *, load_job: bool = False) -> dict[st
         stats["pending_remaining"] > 0
         or _has_active_load_job(dest_dir)
         or _has_load_claims(dest_dir)
+        or _has_drainer_claims(dest_dir)
     ):
         stats["outcome"] = "timeout"
-        stats["last_error"] = "drain_timeout"
+        if not stats["last_error"]:
+            stats["last_error"] = "drain_timeout"
+    elif peer_had_error:
+        stats["outcome"] = "error"
+    elif stats["rows_dead_lettered"] > 0 and stats["rows_sent"] == 0:
+        stats["outcome"] = "rejected"
+    elif stats["rows_dead_lettered"] > 0:
+        stats["outcome"] = "partial"
+    elif stats["rows_sent"] > 0 or stats["files_drained"] > 0:
+        stats["outcome"] = "ok"
     return stats
 
 
@@ -2897,9 +3623,10 @@ def skipped_destination_result(
     """Report a destination that ``flush`` or ``drain`` leaves queued for ``reason``.
 
     Counts the queue without taking ``.drainer.lock``, sending, or writing
-    ``.drain_status.json``. Queued rows give ``outcome="error"`` with
-    ``last_error=reason``; an empty or missing queue is ``idle``. With
-    ``wait_for_lock`` the result also carries the ``flush --wait`` fields.
+    ``.drain_status.json``. Queued rows, an active load-job manifest, or
+    unrecovered claim files give ``outcome="error"`` with ``last_error=reason``;
+    an empty or missing queue is ``idle``. With ``wait_for_lock`` the result
+    also carries the ``flush --wait`` fields.
     """
     dest_dir = Path(dest_dir)
     stats = _new_drain_stats(dest_dir)
@@ -2914,7 +3641,12 @@ def skipped_destination_result(
             f"{reason}; queue_dir_unreadable: {exc}", 1000
         )
         return stats
-    if stats["pending_remaining"] > 0:
+    if (
+        stats["pending_remaining"] > 0
+        or _has_active_load_job(dest_dir)
+        or _has_load_claims(dest_dir)
+        or _has_drainer_claims(dest_dir)
+    ):
         stats["outcome"] = "error"
         stats["last_error"] = reason
     return stats
@@ -3428,11 +4160,13 @@ def route_queues(
     record theirs), or a config that lets workspaces choose their table does.
     `cfg` counts as on while its project rule is on, as BQAA_TRACE_ENABLED=false
     or a workspace-local config that turns it off stops new rows only. With
-    BQAA_BIGQUERY_API_BASE set, or one endpoint for all, `cfg` sends each queue,
-    unless the global config could not be read when `cfg` was resolved: that
-    file may also turn tracing off or set dry_run, so every queue stays then.
-    When `cfg` is for another endpoint, a config that is on now goes first, as
-    the token command of a rule that is off may be out of use.
+    BQAA_BIGQUERY_API_BASE set, or one endpoint for all, `cfg` sends each queue
+    (inheriting load-job transport/billing settings from an enabled rule sharing
+    the table when `cfg` is disabled or for another table), unless the global
+    config could not be read when `cfg` was resolved: that file may also turn
+    tracing off or set dry_run, so every queue stays then. When `cfg` is for
+    another endpoint, a config that is on now goes first, as the token command
+    of a rule that is off may be out of use.
 
     `config_path` is the global config file (by default the one `cfg` was
     resolved from), and `read_config` reads it as (content, warning).
@@ -3566,7 +4300,7 @@ def route_queues(
             plan[dest] = ENDPOINT_CONFLICT_ANY_TABLE
         else:
             chosen = (on or writers)[0][5]
-            if any(row[5] is cfg for row in writers):
+            if any(row[5] is cfg for row in (on or writers)):
                 plan[dest] = cfg
             elif single_endpoint or rows[0][2] in endpoints:
                 plan[dest] = _with_load_job_settings(cfg, chosen)
@@ -3585,6 +4319,7 @@ def drain_destinations_with_wait(
     api_base: str | None = None,
     cfg_by_dest: Mapping[Path, Any] | None = None,
     pre_status_seq_by_dest: Mapping[Path, int] | None = None,
+    pre_status_by_dest: Mapping[Path, Mapping[str, Any] | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Drain ``dest_dirs`` in order under one shared ``timeout_s`` budget.
 
@@ -3608,12 +4343,24 @@ def drain_destinations_with_wait(
     results: list[dict[str, Any]] = []
     for dest in dest_dirs:
         dest_cfg = cfg_by_dest.get(dest, cfg) if cfg_by_dest is not None else cfg
+        dest_pre_seq = (
+            pre_status_seq_by_dest.get(dest)
+            if pre_status_seq_by_dest is not None
+            else None
+        )
+        dest_pre_status = (
+            pre_status_by_dest.get(dest)
+            if pre_status_by_dest is not None
+            else None
+        )
         remaining_s = deadline - time.monotonic()
         if remaining_s <= 0:
             results.append(
                 _deadline_spent_result(
                     Path(dest),
                     load_job=str(getattr(dest_cfg, "transport", "") or "") == "load_job",
+                    pre_status_seq=dest_pre_seq,
+                    pre_status=dest_pre_status,
                 )
             )
             continue
@@ -3627,11 +4374,8 @@ def drain_destinations_with_wait(
                 client=client,
                 api_base=api_base,
                 wait_for_lock=True,
-                pre_status_seq=(
-                    pre_status_seq_by_dest.get(dest)
-                    if pre_status_seq_by_dest is not None
-                    else None
-                ),
+                pre_status_seq=dest_pre_seq,
+                pre_status=dest_pre_status,
             )
         )
     return results

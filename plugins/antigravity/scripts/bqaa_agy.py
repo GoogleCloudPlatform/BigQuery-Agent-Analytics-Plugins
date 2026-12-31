@@ -4599,9 +4599,9 @@ def _cmd_flush(args: argparse.Namespace) -> int:
     # Each queue goes to the endpoint of the configs that write to it, or stays.
     plan = _drain_configs(cfg, cfg_path, targets)
     drainable = [dest for dest in targets if not isinstance(plan[dest], str)]
-    pre_status_seq_by_dest = (
-        {dest: _drainer._read_status_seq(dest) for dest in drainable} if wait else None
-    )
+    pre_status_by_dest = {
+        dest: _drainer._read_status_snapshot(dest) for dest in drainable
+    }
     # A load-job drainer that holds a queue's lock sends at its next pass when
     # asked; a drain below that gets the lock sends a batch, due or not, itself.
     flush_requested, flush_request_errors = _request_load_job_flushes(drainable, plan)
@@ -4614,7 +4614,7 @@ def _cmd_flush(args: argparse.Namespace) -> int:
             timeout_s=wait_timeout_s,
             ignore_backoff=True,
             cfg_by_dest={dest: plan[dest] for dest in drainable},
-            pre_status_seq_by_dest=pre_status_seq_by_dest,
+            pre_status_by_dest=pre_status_by_dest,
         )
     else:
         for dest in drainable:
@@ -4624,6 +4624,7 @@ def _cmd_flush(args: argparse.Namespace) -> int:
                 once=True,
                 ignore_backoff=True,
                 deadline_s=float(args.timeout),
+                pre_status=pre_status_by_dest[dest],
             )
             drained.append(res)
     # The queues left are counted after the drains, in the order of the targets.
@@ -5425,10 +5426,17 @@ def _cmd_import(args: argparse.Namespace) -> int:
 
     enqueued_files: list[str] = []
     drain_res: dict[str, Any] | None = None
+    flush_requested: list[Path] = []
+    flush_request_errors: list[str] = []
     if args.flush and dry_run:
         notes.append("--flush skipped: dry-run rows are never uploaded")
 
     if not preview and all_rows:
+        import_pre_status: dict[str, Any] | None = None
+        if args.flush and not dry_run:
+            import_pre_status = _drainer._read_status_snapshot(
+                _spool.destination_dir(cfg)
+            )
         written = _spool.enqueue_rows(cfg, all_rows)
         enqueued_files = [str(p) for p in written]
         if args.flush and not dry_run:
@@ -5439,13 +5447,14 @@ def _cmd_import(args: argparse.Namespace) -> int:
             if isinstance(drain_cfg, str):
                 drain_res = _drainer.skipped_destination_result(dest, drain_cfg)
             else:
-                _request_load_job_flushes([dest], plan)
+                flush_requested, flush_request_errors = _request_load_job_flushes([dest], plan)
                 drain_res = _drainer.drain_destination(
                     dest,
                     drain_cfg,
                     once=True,
                     ignore_backoff=True,
                     deadline_s=float(args.timeout),
+                    pre_status=import_pre_status,
                 )
 
     event_ids = [r.get("event_id") for r in all_rows if isinstance(r.get("event_id"), str)]
@@ -5457,6 +5466,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
             and drain_res["files_retried"] == 0
             and drain_res["pending_remaining"] == 0
             and not _set_rows_aside(drain_totals)
+            and not flush_request_errors
             and drain_res.get("outcome") not in ("error", "timeout", "locked", "deferred")
         )
 
@@ -5477,6 +5487,10 @@ def _cmd_import(args: argparse.Namespace) -> int:
     }
     if drain_res is not None:
         payload["rows_already_loaded"] = drain_totals["rows_already_loaded"]
+    if flush_requested:
+        payload["flush_requested"] = len(flush_requested)
+    if flush_request_errors:
+        payload["flush_request_errors"] = flush_request_errors
     if notes:
         payload["notes"] = notes
     summary = f"{len(files)} file(s), {len(all_rows)} row(s)"
@@ -5499,6 +5513,8 @@ def _cmd_import(args: argparse.Namespace) -> int:
         lines.append(flush_result_line)
         lines.extend(_drainer.held_queue_lines([drain_res]))
         lines.extend(_drainer.load_job_lines(drain_totals))
+    for request_error in flush_request_errors:
+        lines.append(f"Flush request error: {request_error}")
     lines.extend(f"  warning: {warning}" for warning in warnings)
     lines.extend(f"  note: {note}" for note in notes)
     _emit(payload, as_json=bool(args.json), text_lines=lines)
