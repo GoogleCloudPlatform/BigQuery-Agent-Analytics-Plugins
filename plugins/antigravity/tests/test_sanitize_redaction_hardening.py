@@ -25,6 +25,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 from typing import Any, Callable
@@ -45,13 +46,30 @@ class _CountingRegex:
     def __init__(self, pattern: re.Pattern[str]) -> None:
         self._pattern = pattern
         self.scanned_chars = 0
+        self.calls = 0
 
     def search(self, text: str, pos: int = 0, endpos: int | None = None) -> re.Match[str] | None:
+        self.calls += 1
         limit = len(text) if endpos is None else min(endpos, len(text))
         match = self._pattern.search(text, pos, limit)
         stop = limit if match is None else match.end()
         self.scanned_chars += max(0, stop - pos)
         return match
+
+    def match(self, text: str, pos: int = 0, endpos: int | None = None) -> re.Match[str] | None:
+        self.calls += 1
+        limit = len(text) if endpos is None else min(endpos, len(text))
+        matched = self._pattern.match(text, pos, limit)
+        if matched is not None:
+            self.scanned_chars += max(0, matched.end() - pos)
+        else:
+            # Count linear prefix scanned even when an anchored match fails
+            # (for example, trailing whitespace before a non-matching token).
+            idx = pos
+            while idx < limit and text[idx] in " \t\r\n":
+                idx += 1
+            self.scanned_chars += max(1, idx - pos)
+        return matched
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._pattern, name)
@@ -125,12 +143,33 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             ("unclosed_short_sq", lambda n: '["--token", \'-x' * n),
             ("unclosed_dq", lambda n: "[" + "'--password', \"--x, " * n),
             ("closed_sq_tail", lambda n: '["--token", \'--x' * n + "' "),
+            ("closed_sq_space_tail", lambda n: '["--token", \'--x' * n + "'" + " " * (20 * n)),
+            ("unclosed_sq_nl_space_tail", lambda n: '["--token", \'--x' * n + "\n" + " " * (20 * n)),
+            (
+                "closed_sq_json_space_tail",
+                lambda n: '["--token", \'--x' * n + "'" + '"' + " " * (20 * n) + "}",
+            ),
         )
         for case_name, build in builders:
-            for label, fn, mod, attr in (
-                ("RT", sanitize.redact_text, sanitize, "_QUOTE_EVENT_RE"),
-                ("RD", lambda t: sanitize.redact_diagnostic(t, 0), sanitize, "_QUOTE_EVENT_RE"),
-                ("ST", self._standalone, self._bq_only, "_DIAG_QUOTE_EVENT_RE"),
+            for label, fn, mod, attrs in (
+                (
+                    "RT",
+                    sanitize.redact_text,
+                    sanitize,
+                    ("_QUOTE_EVENT_RE", "_LINE_GAP_RE", "_JSON_STRING_END_RE"),
+                ),
+                (
+                    "RD",
+                    lambda t: sanitize.redact_diagnostic(t, 0),
+                    sanitize,
+                    ("_QUOTE_EVENT_RE", "_LINE_GAP_RE", "_JSON_STRING_END_RE"),
+                ),
+                (
+                    "ST",
+                    self._standalone,
+                    self._bq_only,
+                    ("_DIAG_QUOTE_EVENT_RE", "_DIAG_LINE_GAP_RE", "_DIAG_JSON_STRING_END_RE"),
+                ),
             ):
                 with self.subTest(case=case_name, surface=label):
                     large = build(1600)
@@ -143,19 +182,88 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                         f"{case_name}/{label} N=1600 unpatched took {elapsed:.3f}s",
                     )
                     self.assertEqual(fn(out), out)
-                    counts: list[int] = []
+                    totals: list[int] = []
+                    per_attr: dict[str, list[int]] = {a: [] for a in attrs}
+                    per_calls: dict[str, list[int]] = {a: [] for a in attrs}
                     for n in (200, 1600):
                         payload = build(n)
-                        counter = _CountingRegex(getattr(mod, attr))
-                        with mock.patch.object(mod, attr, counter):
+                        counters = {a: _CountingRegex(getattr(mod, a)) for a in attrs}
+                        with mock.patch.multiple(mod, **counters):
                             fn(payload)
-                        counts.append(counter.scanned_chars)
+                        totals.append(sum(c.scanned_chars for c in counters.values()))
+                        for a in attrs:
+                            per_attr[a].append(counters[a].scanned_chars)
+                            per_calls[a].append(counters[a].calls)
                     # 8x input size must remain linear (not ~64x quadratic).
                     self.assertLess(
-                        counts[1],
-                        16 * max(counts[0], 1),
-                        f"{case_name}/{label} scanned_chars grew superlinearly: {counts}",
+                        totals[1],
+                        16 * max(totals[0], 1),
+                        f"{case_name}/{label} total scanned_chars grew superlinearly: {totals} ({per_attr})",
                     )
+                    for a, counts in per_attr.items():
+                        if counts[0] > 0:
+                            self.assertLess(
+                                counts[1],
+                                16 * counts[0],
+                                f"{case_name}/{label}/{a} scanned_chars grew superlinearly: {counts}",
+                            )
+                    # Guard memo hit behavior and unclosed short-circuit on repeated
+                    # tail positions: gap and JSON-end match calls stay O(1) at N=1600.
+                    gap_attr, json_end_attr = attrs[1], attrs[2]
+                    if case_name in (
+                        "unclosed_sq",
+                        "unclosed_short_sq",
+                        "unclosed_dq",
+                        "unclosed_sq_nl_space_tail",
+                    ):
+                        self.assertEqual(
+                            per_calls[gap_attr][1],
+                            0,
+                            f"{case_name}/{label} unclosed fragments must skip {gap_attr}",
+                        )
+                    else:
+                        self.assertLessEqual(
+                            per_calls[gap_attr][1],
+                            4,
+                            f"{case_name}/{label} {gap_attr} calls not memoized: {per_calls[gap_attr]}",
+                        )
+                        self.assertLessEqual(
+                            per_calls[json_end_attr][1],
+                            4,
+                            f"{case_name}/{label} {json_end_attr} calls not memoized: {per_calls[json_end_attr]}",
+                        )
+
+    def test_embedded_assign_quote_cursor_scales_linearly(self) -> None:
+        # Repeated embedded quoted assignments must advance quote_cursor
+        # monotonically rather than rescanning from val_start on every match.
+        build = lambda n: ' --password a="token=" ) ' * n
+        for label, fn in (
+            ("RT", sanitize.redact_text),
+            ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+        ):
+            with self.subTest(surface=label):
+                large = build(800)
+                t0 = time.perf_counter()
+                out = fn(large)
+                elapsed = time.perf_counter() - t0
+                self.assertLess(
+                    elapsed,
+                    2.0,
+                    f"embedded_assign/{label} N=800 took {elapsed:.3f}s",
+                )
+                self.assertEqual(fn(out), out)
+                counts: list[int] = []
+                for n in (200, 800):
+                    counter = _CountingRegex(sanitize._DQ_OR_LINE_BREAK_RE)
+                    with mock.patch.object(sanitize, "_DQ_OR_LINE_BREAK_RE", counter):
+                        fn(build(n))
+                    counts.append(counter.scanned_chars)
+                # 4x input size must remain linear (not ~16x quadratic).
+                self.assertLess(
+                    counts[1],
+                    8 * max(counts[0], 1),
+                    f"embedded_assign/{label} scanned_chars grew superlinearly: {counts}",
+                )
 
     def test_list_flag_consecutive_and_nested_flags_remain_redacted(self) -> None:
         for text, want in (
@@ -227,6 +335,85 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             (
                 '{"a": "[\'--password\', \'-p\'"}',
                 '{"a": "[\'--password\', \'-p\'"}',
+            ),
+            # Stray unquoted double quote before a double-quoted list must not
+            # masquerade as an enclosing JSON string and suppress continuations.
+            (
+                '5" ["--password", "-p" "-s", "keep"]',
+                '5" ["--password", "[REDACTED]" "[REDACTED]", "keep"]',
+            ),
+            (
+                '5" ["--password", "-p" "!S3cr3tVal99", "keep"]',
+                '5" ["--password", "[REDACTED]" "[REDACTED]", "keep"]',
+            ),
+            (
+                '5" ["--password", "part1" "--S3cr3tVal987654", "keep"]',
+                '5" ["--password", "[REDACTED]" "[REDACTED]", "keep"]',
+            ),
+            # Valid JSON carrying a stray escaped quote before a double-quoted list
+            # must still redact closed continuation chunks without corrupting JSON.
+            (
+                '{"cmd": "5\\" [\\"--password\\", \\"-p\\" \\"--S3cr3tVal987654\\", \\"keep\\"]", "k": 1}',
+                '{"cmd": "5\\" [\\"--password\\", \\"[REDACTED]\\" \\"[REDACTED]\\", \\"keep\\"]", "k": 1}',
+            ),
+            (
+                '{"cmd": "5\\" [\\"--password\\", \\"-p\\" \\"!K8vR3mQ9xW\\", \\"keep\\"]", "k": 1}',
+                '{"cmd": "5\\" [\\"--password\\", \\"[REDACTED]\\" \\"[REDACTED]\\", \\"keep\\"]", "k": 1}',
+            ),
+            # Unclosed trailing quote closing an outer call/string must NOT be
+            # over-redacted as a continuation chunk.
+            (
+                'run("["--password", "-p"", arg)',
+                'run("["--password", "-p"", arg)',
+            ),
+            (
+                'run("[\'--password\', \'-p\'", arg, "other")',
+                'run("[\'--password\', \'-p\'", arg, "other")',
+            ),
+            (
+                '{"cmd": "run(\\"[\\"--password\\", \\"-p\\"\\", arg)", "k": 1}',
+                '{"cmd": "run(\\"[\\"--password\\", \\"-p\\"\\", arg)", "k": 1}',
+            ),
+            # Continuation chunks starting with comma + digit must be redacted
+            # for both double-quoted and single-quoted flag lists, while valid
+            # enclosing JSON strings followed by JSON numbers stay untouched.
+            (
+                '["--password", "-p" ",1S3cr3t", "keep"]',
+                '["--password", "[REDACTED]" "[REDACTED]", "keep"]',
+            ),
+            (
+                '["--password", "part1" ",1S3cr3t", "keep"]',
+                '["--password", "[REDACTED]" "[REDACTED]", "keep"]',
+            ),
+            # Trailing quote immediately followed by JSON punctuation must NOT
+            # be misclassified as a continuation chunk.
+            (
+                '["--password", "-p"", 123]',
+                '["--password", "-p"", 123]',
+            ),
+            (
+                '["--password", "-p"", "keep"]',
+                '["--password", "-p"", "keep"]',
+            ),
+            (
+                "['--password', '-p' \",1S3cr3t\", 'keep']",
+                "['--password', '[REDACTED]' \"[REDACTED]\", 'keep']",
+            ),
+            (
+                "['--password', '-p' \",123\", 'keep']",
+                "['--password', '[REDACTED]' \"[REDACTED]\", 'keep']",
+            ),
+            (
+                '{"a": "[\'--password\', \'-p\'", 123}',
+                '{"a": "[\'--password\', \'-p\'", 123}',
+            ),
+            (
+                '{"a": "[\'--password\', \'-p\'", -1.5e+2}',
+                '{"a": "[\'--password\', \'-p\'", -1.5e+2}',
+            ),
+            (
+                '{"a": "[\'--password\', \'-p\'", 123, "b": 1}',
+                '{"a": "[\'--password\', \'-p\'", 123, "b": 1}',
             ),
         ):
             self._assert_all_surfaces_exact(text, want)
@@ -304,9 +491,21 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             "secret2",
             "userAuthHeader",
             "myJwtValue",
+            # Mixed-case forms that camelCase splitting breaks apart must stay
+            # sensitive via the case-folded fallback.
+            "passPhrase",
+            "APIkey",
+            "PassWord",
+            "myPassPhrase",
+            "myAPIkey",
+            # Substring-only sensitive flag names (_DIAG_SENSITIVE_SUBSTRINGS).
+            "private-key-file",
+            "api-key-id",
+            "passwordhash",
             # Safe telemetry and non-secret flags must NOT be redacted.
             "max-tokens",
             "maxTokens",
+            "MAXtokens",
             "input-tokens",
             "inputTokens",
             "output-tokens",
@@ -328,6 +527,20 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                     sanitize.is_sensitive_key(flag),
                     f"List-flag sensitivity mismatch for --{flag}",
                 )
+
+        # Names longer than 128 chars must evaluate cleanly without entering the
+        # bounded standalone flag cache (matching sanitize.is_sensitive_key).
+        cache = self._bq_only._DIAG_SENSITIVE_LIST_FLAG_CACHE
+        long_flag = "x" * 120 + "_password"
+        exact_128_flag = "x" * 119 + "_password"
+        self.assertGreater(len(long_flag), 128)
+        self.assertEqual(len(exact_128_flag), 128)
+        cache.pop(long_flag, None)
+        cache.pop(exact_128_flag, None)
+        self.assertTrue(self._bq_only._diag_is_sensitive_list_flag(long_flag))
+        self.assertNotIn(long_flag, cache)
+        self.assertTrue(self._bq_only._diag_is_sensitive_list_flag(exact_128_flag))
+        self.assertIn(exact_128_flag, cache)
 
         for text, want in (
             (
@@ -423,8 +636,100 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 "['--userAuthHeader', 'S3cr3tHdr1234', '--myJwtValue', 'S3cr3tJwt9876', 'keep']",
                 "['--userAuthHeader', '[REDACTED]', '--myJwtValue', '[REDACTED]', 'keep']",
             ),
+            # Mixed-case flags (--passPhrase, --APIkey, --PassWord) must redact
+            # across all surfaces while safe mixed-case telemetry stays intact.
+            (
+                '["helper", "--passPhrase", "exampleValue123"]',
+                '["helper", "--passPhrase", "[REDACTED]"]',
+            ),
+            (
+                '["helper", "--APIkey", "exampleValue123"]',
+                '["helper", "--APIkey", "[REDACTED]"]',
+            ),
+            (
+                "['helper', '--passPhrase', 'exampleValue123']",
+                "['helper', '--passPhrase', '[REDACTED]']",
+            ),
+            (
+                "['helper', '--APIkey', 'exampleValue123']",
+                "['helper', '--APIkey', '[REDACTED]']",
+            ),
+            (
+                '["helper", "--PassWord", "exampleValue123"]',
+                '["helper", "--PassWord", "[REDACTED]"]',
+            ),
+            (
+                '["helper", "--MAXtokens", "4096"]',
+                '["helper", "--MAXtokens", "4096"]',
+            ),
+            # Substring-only sensitive list flags.
+            (
+                "['--private-key-file', 'S3cr3tVal999', 'keep']",
+                "['--private-key-file', '[REDACTED]', 'keep']",
+            ),
+            (
+                "['--api-key-id', 'S3cr3tVal999', 'keep']",
+                "['--api-key-id', '[REDACTED]', 'keep']",
+            ),
+            (
+                "['--passwordhash', 'S3cr3tVal999', 'keep']",
+                "['--passwordhash', '[REDACTED]', 'keep']",
+            ),
         ):
             self._assert_all_surfaces_exact(text, want)
+
+    def test_standalone_sensitive_key_tables_match_sanitize(self) -> None:
+        self.assertEqual(
+            self._bq_only._DIAG_SAFE_TELEMETRY_KEYS, sanitize.SAFE_TELEMETRY_KEYS
+        )
+        self.assertEqual(
+            self._bq_only._DIAG_SENSITIVE_WORDS, sanitize._SENSITIVE_WORDS
+        )
+        self.assertEqual(
+            self._bq_only._DIAG_SENSITIVE_ENDINGS, sanitize._SENSITIVE_ENDINGS
+        )
+        self.assertEqual(
+            self._bq_only._DIAG_SENSITIVE_SUBSTRINGS, sanitize._SENSITIVE_SUBSTRINGS
+        )
+
+    def test_token_command_timeout_redacts_mixed_case_list_flags(self) -> None:
+        import bigquery_rest
+
+        for flag in ("--passPhrase", "--APIkey"):
+            cmd = ["helper", flag, "exampleValue123"]
+            err = subprocess.TimeoutExpired(cmd=cmd, timeout=5)
+            want = (
+                f"Access token command failed: Command '['helper', '{flag}', "
+                "'[REDACTED]']' timed out after 5 seconds"
+            )
+            for label, mod, hide_sanitize in (
+                ("integrated", bigquery_rest, False),
+                ("standalone", self._bq_only, True),
+            ):
+                with self.subTest(flag=flag, mode=label):
+                    provider = mod.TokenProvider(access_token_command=cmd)
+                    saved_san = (
+                        sys.modules.pop("sanitize", None) if hide_sanitize else None
+                    )
+                    saved_path = list(sys.path)
+                    if hide_sanitize:
+                        sys.path = [
+                            p
+                            for p in sys.path
+                            if Path(p).resolve() != _SCRIPTS_DIR.resolve()
+                        ]
+                    try:
+                        if hide_sanitize:
+                            self.assertIsNone(mod._import_sibling("sanitize"))
+                        with mock.patch.object(mod.subprocess, "run", side_effect=err):
+                            with self.assertRaises(mod.TokenError) as ctx:
+                                provider._run_token_command(cmd, {})
+                        self.assertEqual(str(ctx.exception), want)
+                        self.assertNotIn("exampleValue123", str(ctx.exception))
+                    finally:
+                        sys.path = saved_path
+                        if saved_san is not None:
+                            sys.modules["sanitize"] = saved_san
 
     def test_standalone_is_flag_forwarding_preserves_pipes_and_avoids_extra_quotes(self) -> None:
         # Cross-surface parity across RT, RD, and standalone ST for all four
@@ -454,6 +759,86 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 "grep '--password=' f; mysql --password ' v'xy|grep KEEP",
                 "grep '--password=[REDACTED]|grep KEEP",
             ),
+            # Depth-1 JSON escaped-quote flag-pipe cases (exercises
+            # _scan_escaped_quote_assign_end and nested-entry quote stripping).
+            (
+                '{"cmd": "tool --password \\" & api_key=\\"a\\"xy|grep KEEP"}',
+                '{"cmd": "tool --password [REDACTED]|grep KEEP"}',
+            ),
+            (
+                '{"cmd": "tool --password \\" & api_key=\\"a\\"|grep KEEP"}',
+                '{"cmd": "tool --password [REDACTED]|grep KEEP"}',
+            ),
+            (
+                'tool --password " & api_key="a"|grep KEEP',
+                "tool --password [REDACTED]|grep KEEP",
+            ),
+            # Embedded CLI continuations preserve trailing delimiters for both
+            # space-separated and equals-separated flags.
+            (
+                "tool --password abc_token='def'xy,KEEP",
+                "tool --password [REDACTED],KEEP",
+            ),
+            (
+                "tool --password abc_token='def'xy}",
+                "tool --password [REDACTED]}",
+            ),
+            (
+                "tool --password=abc_token='def'xy|grep KEEP",
+                "tool --password=[REDACTED]|grep KEEP",
+            ),
+            (
+                "tool --password=abc_token='def'xy,KEEP",
+                "tool --password=[REDACTED],KEEP",
+            ),
+            (
+                "tool --password=abc_token='def'xy}",
+                "tool --password=[REDACTED]}",
+            ),
+            # Embedded single-quoted values containing escaped apostrophes must
+            # redact the full value without leaking the tail or swallowing pipes.
+            (
+                "tool --password abc_token='it\\'s secret' host=db1",
+                "tool --password [REDACTED] host=db1",
+            ),
+            (
+                "tool --password abc_token='it\\'s_secret'xy|grep KEEP",
+                "tool --password [REDACTED]|grep KEEP",
+            ),
+            (
+                "tool --password abc_token='it\\'s_secret' host=db1",
+                "tool --password [REDACTED] host=db1",
+            ),
+            # Padded Base64 quoted values glued to a suffix must stay intact
+            # instead of splitting at +cde0= / /cde0= inside the quoted span.
+            (
+                "tool --password abc_token='ab+cde0='xy",
+                "tool --password [REDACTED]",
+            ),
+            (
+                "tool --password abc_token='ab+cde0='xy|grep KEEP",
+                "tool --password [REDACTED]|grep KEEP",
+            ),
+            (
+                "tool --password abc_token='ab/cde0='xy|grep KEEP",
+                "tool --password [REDACTED]|grep KEEP",
+            ),
+            (
+                "tool --password abc_token='ab+cde0='xy host='db1'",
+                "tool --password [REDACTED] host='db1'",
+            ),
+            (
+                "tool --password=abc_token='ab+cde0='xy|grep KEEP",
+                "tool --password=[REDACTED]|grep KEEP",
+            ),
+            (
+                "password=abc_token='ab+cde0='xy",
+                "password=[REDACTED]",
+            ),
+            (
+                "password='ab+cde0='xy",
+                "password=[REDACTED]",
+            ),
             # Non-flag controls must keep env stop-char & quote semantics consistently.
             (
                 'password=" & api_key="a"xy|grep KEEP',
@@ -463,8 +848,85 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 "password=abc_token='def'|grep KEEP",
                 "password='[REDACTED]'|grep KEEP",
             ),
+            (
+                'password=abc_token="def"|grep KEEP',
+                'password="[REDACTED]"|grep KEEP',
+            ),
+            (
+                'password=" & api_key="a"|grep KEEP',
+                'password="[REDACTED]"|grep KEEP',
+            ),
+            (
+                '{"cmd": "password=abc_token=\\"def\\"|grep KEEP"}',
+                '{"cmd": "password=\\"[REDACTED]\\"|grep KEEP"}',
+            ),
         ):
             self._assert_all_surfaces_exact(text, want)
+
+        # Spaced '=' flag assignment forwards is_flag=True into _assign_val_span
+        # so the pipe stays intact and no extra single quotes wrap [REDACTED].
+        spaced_eq = "tool --password = abc_token='def'|grep KEEP"
+        for label, fn, want in (
+            ("RT", sanitize.redact_text, "tool --password = [REDACTED]|grep KEEP"),
+            (
+                "RD",
+                lambda t: sanitize.redact_diagnostic(t, 0),
+                "tool --password = [REDACTED]|grep KEEP",
+            ),
+            ("ST", self._standalone, "tool --password=[REDACTED]|grep KEEP"),
+        ):
+            with self.subTest(surface=label, text=spaced_eq):
+                got = fn(spaced_eq)
+                self.assertEqual(got, want)
+                self.assertEqual(fn(got), got)
+
+        # NUL-delimited flag boundary path in sanitize.py also forwards
+        # _FLAG_STOP_CHARS so trailing delimiters stay intact after embedded quotes.
+        nul_flag = "tool --password\x00abc_token='def'xy,KEEP"
+        self.assertEqual(
+            sanitize.redact_text(nul_flag),
+            "tool --password\x00[REDACTED],KEEP",
+        )
+        self.assertEqual(
+            sanitize.redact_diagnostic(nul_flag, 0),
+            "tool --password[REDACTED],KEEP",
+        )
+
+        # Direct pin on _sensitive_env_val_end_at_eq: --flag= forwards
+        # _FLAG_STOP_CHARS so embedded continuations stop before '|', while
+        # non-flag password= retains _ENV_STOP_CHARS behavior.
+        flag_eq = "tool --password=abc_token='def'xy|grep KEEP"
+        flag_end = sanitize._sensitive_env_val_end_at_eq(
+            flag_eq,
+            flag_eq.index("="),
+            0,
+            len(flag_eq),
+            frozenset(),
+            (),
+            frozenset(),
+            [0, 0],
+            {},
+            [0, 0, 0, 0, 0],
+            {},
+            {},
+        )
+        self.assertEqual(flag_eq[flag_end:], "|grep KEEP")
+        non_flag_eq = "password=abc_token='def'xy|grep KEEP"
+        non_flag_end = sanitize._sensitive_env_val_end_at_eq(
+            non_flag_eq,
+            non_flag_eq.index("="),
+            0,
+            len(non_flag_eq),
+            frozenset(),
+            (),
+            frozenset(),
+            [0, 0],
+            {},
+            [0, 0, 0, 0, 0],
+            {},
+            {},
+        )
+        self.assertEqual(non_flag_eq[non_flag_end:], " KEEP")
 
     def test_standalone_quote_ends_cache_separates_flag_and_uses_4tuple_plain_key(self) -> None:
         mod = self._bq_only
@@ -664,7 +1126,10 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                     self.assertEqual(fn(got), got)
 
     def test_escaped_newline_literal_backslash_n_does_not_reset_scan(self) -> None:
-        for prefix in ("echo 'hello\\n' ", 'echo "hello\\n" '):
+        # Include double quotes inside single quotes after literal \\n (paired
+        # with a prior single-quoted quote so raw parity remains even) so a
+        # mistaken reset on literal \\n flips dq_open and fails the test.
+        for prefix in ('echo \'a"b\' \'hello\\n"\' ', 'echo "hello\\n" '):
             text = json.dumps(
                 {
                     "cmd": (
@@ -683,13 +1148,10 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                     self.assertEqual(fn(got), got)
 
     def test_standalone_diag_value_end_preserves_flag_pipe_operator(self) -> None:
-        text = "tool --password abc_token=' & api_key='a'xy|grep KEEP"
-        for label, fn in self._surfaces():
-            with self.subTest(surface=label):
-                got = fn(text)
-                self.assertNotIn("abc_token", got)
-                self.assertIn("|grep KEEP", got)
-                self.assertEqual(fn(got), got)
+        self._assert_all_surfaces_exact(
+            "tool --password abc_token=' & api_key='a'xy|grep KEEP",
+            "tool --password [REDACTED]|grep KEEP",
+        )
 
 
 if __name__ == "__main__":

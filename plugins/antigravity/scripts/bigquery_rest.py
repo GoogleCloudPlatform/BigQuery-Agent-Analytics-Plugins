@@ -1448,6 +1448,13 @@ def _diag_next_entry(
     end = _diag_gap_start(text, lo, end, False)
     if end == i or end <= lo and string_end == -1:
         return None
+    if (
+        not secret
+        and text[key_end:key_pos] == "="
+        and all(ch in "+/" for ch in text[end:i])
+    ):
+        # Padded Base64 inside quotes (`'ab+cde0='xy`) is not a new key=value entry.
+        return None
     if secret and not outer:
         # No string ends right before a word.
         fits = (
@@ -1655,7 +1662,9 @@ _DIAG_JSON_SPACE = r"(?:\s|\\+[nrt])*"
 _DIAG_JSON_STRING_END_RE = re.compile(
     rf'"{_DIAG_JSON_SPACE}(?:[}}\]](?={_DIAG_JSON_SPACE}(?:[,}}\]]|\\*"|\Z)'
     r"|[ \t]*[\r\n])"
-    rf'|,{_DIAG_JSON_SPACE}(?:\\*"|[{{\[]|-?[0-9]|true\b|false\b|null\b)|\Z)'
+    rf'|,{_DIAG_JSON_SPACE}(?:\\*"|[{{\[]'
+    rf'|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?=\s|[,}}\]]|\\+[nrt]|\Z)'
+    rf'|true\b|false\b|null\b)|\Z)'
 )
 # What comes after the next string, and what comes before a string.
 _DIAG_AFTER_JSON_STRING_RE = re.compile(rf"{_DIAG_JSON_SPACE}[,:}}\]]")
@@ -2530,7 +2539,15 @@ def _diag_marker_before(text: str, end: int, is_flag: bool = False) -> str:
     ):
         return "[REDACTED]"
     rest = text[end : _scan_diag_plain_value(text, end)]
-    return "'[REDACTED]'" if rest.strip(")]\\") else "[REDACTED]"
+    if not rest.strip(")]\\"):
+        return "[REDACTED]"
+    if end > 0 and text[end - 1] == '"':
+        run = _diag_leading_backslashes(text, end - 1)
+        if run <= 11:
+            eff_run = ((run + 1) & -(run + 1)) - 1
+            quote = text[end - 1 - eff_run : end]
+            return f"{quote}[REDACTED]{quote}"
+    return "'[REDACTED]'"
 
 
 def _diag_end_after_overlap(
@@ -3408,6 +3425,23 @@ def _diag_list_string_end(
     return end, closed
 
 
+def _diag_is_sensitive_parts(parts: list[str]) -> bool:
+    norm = "_".join(parts)
+    if norm in _DIAG_SENSITIVE_WORDS:
+        return True
+    if any(norm.endswith(ending) for ending in _DIAG_SENSITIVE_ENDINGS):
+        return True
+    if any(sub in norm for sub in _DIAG_SENSITIVE_SUBSTRINGS):
+        return True
+    for part in parts:
+        bare = part.rstrip("0123456789")
+        if bare in _DIAG_SENSITIVE_WORDS or (
+            bare.endswith("s") and bare[:-1] in _DIAG_SENSITIVE_WORDS
+        ):
+            return True
+    return False
+
+
 def _diag_is_sensitive_list_flag(name: str) -> bool:
     """True when a list flag name matches sanitize.is_sensitive_key."""
     cached = _DIAG_SENSITIVE_LIST_FLAG_CACHE.get(name)
@@ -3420,26 +3454,18 @@ def _diag_is_sensitive_list_flag(name: str) -> bool:
         res = False
     else:
         norm = "_".join(parts)
-        if norm in _DIAG_SAFE_TELEMETRY_KEYS:
+        plain_parts = [p for p in _DIAG_NON_ALNUM_RE.split(name.lower()) if p]
+        plain_norm = "_".join(plain_parts)
+        if norm in _DIAG_SAFE_TELEMETRY_KEYS or plain_norm in _DIAG_SAFE_TELEMETRY_KEYS:
             res = False
-        elif norm in _DIAG_SENSITIVE_WORDS:
-            res = True
-        elif any(norm.endswith(ending) for ending in _DIAG_SENSITIVE_ENDINGS):
-            res = True
-        elif any(sub in norm for sub in _DIAG_SENSITIVE_SUBSTRINGS):
-            res = True
         else:
-            res = False
-            for part in parts:
-                bare = part.rstrip("0123456789")
-                if bare in _DIAG_SENSITIVE_WORDS or (
-                    bare.endswith("s") and bare[:-1] in _DIAG_SENSITIVE_WORDS
-                ):
-                    res = True
-                    break
-    if len(_DIAG_SENSITIVE_LIST_FLAG_CACHE) >= 4096:
-        _DIAG_SENSITIVE_LIST_FLAG_CACHE.clear()
-    _DIAG_SENSITIVE_LIST_FLAG_CACHE[name] = res
+            res = _diag_is_sensitive_parts(parts) or (
+                plain_parts != parts and _diag_is_sensitive_parts(plain_parts)
+            )
+    if len(name) <= 128:
+        if len(_DIAG_SENSITIVE_LIST_FLAG_CACHE) >= 4096:
+            _DIAG_SENSITIVE_LIST_FLAG_CACHE.clear()
+        _DIAG_SENSITIVE_LIST_FLAG_CACHE[name] = res
     return res
 
 
@@ -3455,6 +3481,7 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
     levels = [0, 0]
     memo: dict[Any, Any] = {}
     end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]] = {}
+    cont_cache: dict[int, tuple[int, int, bool]] = {}
     pos = 0
     while (m := _DIAG_LIST_FLAG_RE.search(text, pos)) is not None:
         # The next item may be a flag too.
@@ -3482,25 +3509,45 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
             run = _diag_leading_backslashes(text, quote_at)
             end, closed = _diag_list_string_end(text, quote_at, around, end_cache)
             val_end = end - 1 - run if closed else end
-            next_start = _DIAG_LINE_GAP_RE.match(text, end).end()
-            next_quote_at = _diag_backslashes_end(text, next_start)
-            has_continuation = (
-                closed
-                and text[next_quote_at : next_quote_at + 1] in ("'", '"')
-                and _diag_fits_list_quote(
-                    text[next_quote_at], next_quote_at - next_start, first, first_run
-                )
-                and not (
-                    text[next_quote_at] == '"'
-                    and (
-                        opened & (next_quote_at - next_start + 1)
-                        and not _diag_is_word_char(text, next_quote_at + 1)
-                        # Quotes before the list may hide that a string of JSON is open here.
-                        or _DIAG_JSON_STRING_END_RE.match(text, next_quote_at)
+            if not closed:
+                has_continuation = False
+            else:
+                cached_cont = cont_cache.get(end)
+                if cached_cont is None:
+                    next_start = _DIAG_LINE_GAP_RE.match(text, end).end()
+                    next_quote_at = _diag_backslashes_end(text, next_start)
+                    ends_json = (
+                        text[next_quote_at : next_quote_at + 1] == '"'
+                        and _DIAG_JSON_STRING_END_RE.match(text, next_quote_at)
                         is not None
                     )
+                    cached_cont = (next_start, next_quote_at, ends_json)
+                    cont_cache[end] = cached_cont
+                next_start, next_quote_at, ends_json = cached_cont
+                next_run = next_quote_at - next_start
+                has_continuation = (
+                    text[next_quote_at : next_quote_at + 1] in ("'", '"')
+                    and _diag_fits_list_quote(
+                        text[next_quote_at], next_run, first, first_run
+                    )
+                    and not (
+                        text[next_quote_at] == '"'
+                        and (
+                            (
+                                opened & (next_run + 1)
+                                and not _diag_is_word_char(text, next_quote_at + 1)
+                                and (
+                                    not (first == '"' and next_run == first_run)
+                                    or not _diag_list_string_end(
+                                        text, next_quote_at, around, end_cache
+                                    )[1]
+                                )
+                            )
+                            # Quotes before the list may hide that a string of JSON is open here.
+                            or ends_json
+                        )
+                    )
                 )
-            )
             if (
                 first_chunk
                 and not has_continuation
