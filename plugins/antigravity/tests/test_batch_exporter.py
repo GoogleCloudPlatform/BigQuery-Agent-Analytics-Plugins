@@ -16387,6 +16387,571 @@ class ChangedContentTest(_ExporterTestBase):
             ]
             self.assertEqual(step7_uploads, ["v1", "v2"])
 
+    def test_metadata_only_to_full_outbox_symmetry_and_non_outbox_backfill(self) -> None:
+        meta_v1 = _row(
+            "ev-sym",
+            content=None,
+            attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+        )
+        meta_v2 = _row(
+            "ev-sym",
+            content=None,
+            attributes=json.dumps({"model": "m2", "privacy_mode": "metadata_only"}),
+        )
+        full_v0 = _row(
+            "ev-sym",
+            content=json.dumps({"text": "full-v0"}),
+            attributes=json.dumps({"model": "m0", "privacy_mode": "full"}),
+        )
+        full_v2 = _row(
+            "ev-sym",
+            content=json.dumps({"text": "full-v2"}),
+            attributes=json.dumps({"model": "m2", "privacy_mode": "full"}),
+        )
+
+        # Mirror of split_outbox_adrift_uncertain_metadata_only_other_bid:
+        # bid-b000 loads v1_meta, bid-s... ends uncertain with copied="",
+        # then otherbid-b000 arrives with [v1_meta, v2_full] -> v2_full must park
+        # in load-uncertain/, not be silently dropped as already loaded.
+        with self.subTest(case="split_outbox_adrift_uncertain_meta_to_full_other_bid"):
+            self._fresh()
+            bid = "20261231T020000Z-metasym"
+            src_name = f"{bid}-b000-{'0' * 16}.json"
+            self._envelope(src_name, [meta_v1, meta_v2])
+            denied = ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+            self.server.reply_done = True
+            self.server.faults["upload"].extend([None, _UNAVAILABLE])
+            self.server.faults["job"].extend([denied] * 40)
+            self._run(max_retry_age_s=1500, force=True)
+            manifest = self._manifest()
+            self.assertIsNotNone(manifest)
+            assert manifest is not None
+            split_name = manifest["files"][0]["name"]
+            self.assertEqual(batch_exporter._outbox_batch_prefix(split_name), bid)
+            os.unlink(self.dest / split_name)
+            for _ in range(4):
+                self.clock.advance(700)
+                self._run(max_retry_age_s=1500, force=True)
+            self.server.faults.clear()
+            self.assertIsNone(self._manifest())
+            batches = self._record()["batches"]
+            self.assertEqual([b["outcome"] for b in batches], ["loaded", "uncertain"])
+            self.assertEqual(batches[1]["files"][0].get("copied"), "")
+
+            repub_name = f"20261231T020500Z-otherbid-b000-{'1' * 16}.json"
+            self._envelope(repub_name, [meta_v1, full_v2])
+            res = self._run(enabled=False)
+            self.assertEqual(res.delegate, ())
+            self.assertEqual(res.rows_already_loaded, 1)
+            self.assertEqual(self._pending_names(), [])
+            self.assertEqual([copy["rows"] for copy in self._uncertain()], [[full_v2]])
+
+        # Non-outbox CLI metadata_only backfill followed by fresh full outbox must NOT drop.
+        for enabled in (False, True):
+            with self.subTest(case="non_outbox_meta_then_fresh_full_outbox", enabled=enabled):
+                self._fresh()
+                self._envelope("1735536000000000000-1-abcd1234.json", [meta_v1])
+                self.server.reply_done = True
+                self.assertEqual(self._run(force=True), _DONE)
+                self.assertEqual(len(self._uploads()), 1)
+                fresh_outbox = self._envelope(
+                    f"20261231T021000Z-otherbid-b000-{'1' * 16}.json", [full_v2]
+                )
+                res = self._run(enabled=enabled, force=True)
+                self.assertEqual(res.rows_already_loaded, 0)
+                if enabled:
+                    self.assertEqual(res.delegate, ())
+                    self.assertEqual(self._pending_names(), [])
+                    self.assertEqual(len(self._uploads()), 2)
+                else:
+                    self.assertEqual(res.delegate, (fresh_outbox,))
+                    self.assertEqual(len(self._uploads()), 1)
+
+        # An earlier non-blocked full outbox + later non-outbox CLI metadata_only load must NOT
+        # spoof a loaded metadata_only outbox when a fresh full outbox arrives.
+        with self.subTest(case="full_outbox_plus_cli_meta_does_not_spoof_meta_outbox"):
+            self._fresh()
+            self._envelope(f"20261231T021500Z-fullbid-b000-{'0' * 16}.json", [full_v0])
+            self.server.reply_done = True
+            self.assertEqual(self._run(force=True), _DONE)
+            self.clock.advance(60)
+            self._envelope("1735536000000000001-1-abcd1234.json", [meta_v1])
+            self.assertEqual(self._run(force=True), _DONE)
+            self.clock.advance(60)
+            self._envelope(f"20261231T021700Z-nextbid-b000-{'2' * 16}.json", [full_v2])
+            res = self._run(force=True)
+            self.assertEqual(res.rows_already_loaded, 0)
+            self.assertEqual(self._pending_names(), [])
+            self.assertEqual(len(self._uploads()), 3)
+
+    def test_co_released_uncertain_parked_siblings_and_co_pending_cross_privacy_replays(
+        self,
+    ) -> None:
+        full_orig = _row(
+            "ev-r4",
+            content=json.dumps({"text": "FULL_ORIG"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        full_upgraded = _row(
+            "ev-r4",
+            content=json.dumps({"text": "FULL_UPGRADED"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        full_secret = _row(
+            "ev-r4",
+            content=json.dumps({"text": "SECRET_PRE_DOWNGRADE"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        meta_v1 = _row(
+            "ev-r4",
+            content=None,
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+
+        def quarantine_at(wall_s: float, row: dict[str, Any], **extra: Any) -> Path:
+            env = dict(self._envelope_dict([row]), **extra)
+            with (
+                mock.patch.object(spool.time, "time", return_value=wall_s),
+                mock.patch.object(spool.time, "time_ns", return_value=int(wall_s * 1_000_000_000)),
+            ):
+                return spool.quarantine_rows(self.dest, env, [row], "insertAll_rejected")
+
+        def force_replay_order(released: list[Path], first_row: dict[str, Any]) -> None:
+            first_src = next(
+                p for p in released if json.loads(p.read_bytes())["rows"] == [first_row]
+            )
+            others = [p for p in released if p != first_src]
+            ordered = [first_src] + others
+            for idx, src in enumerate(ordered):
+                dst = self.dest / f"replay-{idx:032x}.json"
+                os.replace(src, dst)
+                self._age(dst, 400)
+
+        # Trigger 1a & 1b: uncertain primary + post-switch parked load-uncertain sibling
+        # released together must preserve BOTH rows in both directions and both sort orders.
+        for label, primary_row, parked_row in (
+            ("meta_uncertain_then_full_parked", meta_v1, full_upgraded),
+            ("full_uncertain_then_meta_parked", full_orig, meta_v1),
+        ):
+            for order_label, first_row in (
+                ("primary_first", primary_row),
+                ("parked_first", parked_row),
+            ):
+                with self.subTest(case=f"{label}_{order_label}"):
+                    self._fresh()
+                    self._end_uncertain(self._envelope("u1.json", [primary_row]))
+                    self.clock.advance(120)
+                    self._envelope("u2.json", [parked_row])
+                    self.assertEqual(self._run(enabled=False), _DONE)
+                    unc_files = self._uncertain_files()
+                    self.assertEqual(len(unc_files), 2)
+                    parked_file = next(
+                        p for p in unc_files if json.loads(p.read_bytes())["rows"] == [parked_row]
+                    )
+                    self.assertRegex(
+                        parked_file.name, r"^lu-[0-9]{20}-[0-9a-f]{32}\.json\Z"
+                    )
+                    self.clock.advance(120)
+                    released = self._released()
+                    self.assertEqual(len(released), 2)
+                    force_replay_order(released, first_row)
+                    uploads_before = len(self._uploads())
+                    self.server.reply_done = True
+                    res = self._run(force=True)
+                    self.assertEqual(res, _DONE)
+                    self.assertEqual(res.rows_already_loaded, 0)
+                    self.assertEqual(self._pending_names(), [])
+                    self.assertEqual(self._dead_letters(), [])
+                    self.assertEqual(self._uncertain(), [])
+                    self.assertEqual(len(self._uploads()), uploads_before + 2)
+                    with self.server.lock:
+                        got = [
+                            (
+                                r.get("content"),
+                                (
+                                    json.loads(r["attributes"])
+                                    if isinstance(r.get("attributes"), str)
+                                    else r.get("attributes", {})
+                                ).get("privacy_mode"),
+                            )
+                            for r in self.server.table
+                        ]
+                    self.assertEqual(len(got), 2)
+                    self.assertIn((None, "metadata_only"), got)
+                    expected_text = (
+                        "FULL_UPGRADED" if primary_row is meta_v1 else "FULL_ORIG"
+                    )
+                    self.assertIn(({"text": expected_text}, "full"), got)
+
+        # Trigger 1c: partial release of parked metadata_only while primary full uncertain
+        # stays parked, followed by post-load full parked behind the same job, then release both.
+        with self.subTest(case="partial_release_parked_meta_then_later_full_parked"):
+            self._fresh()
+            self._end_uncertain(self._envelope("u0.json", [full_orig]))
+            self.clock.advance(50)
+            self._envelope("m1.json", [meta_v1])
+            self.assertEqual(self._run(enabled=False), _DONE)
+            unc_files = self._uncertain_files()
+            self.assertEqual(len(unc_files), 2)
+            parked_meta = next(
+                p for p in unc_files if json.loads(p.read_bytes())["rows"] == [meta_v1]
+            )
+            dl_dir = spool.dead_letter_dir(self.dest)
+            spool.ensure_secure_dir(dl_dir, root_boundary=self.dest)
+            self.clock.advance(50)
+            os.replace(parked_meta, dl_dir / parked_meta.name)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            self.server.reply_done = True
+            self.assertEqual(self._run(force=True), _DONE)
+            # Now switch back to full and park FULL_UPGRADED behind the still-unresolved job_0.
+            self.clock.advance(100)
+            self._envelope("f2.json", [full_upgraded])
+            self.assertEqual(self._run(enabled=False), _DONE)
+            self.assertEqual(len(self._uncertain_files()), 2)
+            self.clock.advance(100)
+            released = self._released()
+            self.assertEqual(len(released), 2)
+            force_replay_order(released, full_orig)
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 0)
+            self.assertEqual(self._pending_names(), [])
+            with self.server.lock:
+                contents = [r.get("content") for r in self.server.table]
+            self.assertIn(None, contents)
+            self.assertIn({"text": "FULL_ORIG"}, contents)
+            self.assertIn({"text": "FULL_UPGRADED"}, contents)
+
+        # Trigger 2a: co-pending cross-privacy upgrade dead-letter replays (meta@t0 -> full@t1)
+        # must upload BOTH rows under both SHA sort orders and both dead-letter origins.
+        for dl_kind, gap_s in (
+            ("load_job_dl", 120),
+            ("load_job_dl_same_tick", 0),
+            ("spool_quarantine_dl", 120),
+        ):
+            for order_label, first_row in (
+                ("meta_first", meta_v1),
+                ("full_first", full_upgraded),
+            ):
+                with self.subTest(case=f"co_pending_upgrade_{dl_kind}_{order_label}"):
+                    self._fresh()
+                    if dl_kind.startswith("load_job_dl"):
+                        self._envelope("a.json", [meta_v1])
+                        self.server.reply_done = True
+                        self.server.next_job_errors = [_ACCESS_DENIED]
+                        self.assertEqual(self._run(force=True), _DONE)
+                        self.clock.advance(gap_s)
+                        self._envelope("b.json", [full_upgraded])
+                        self.server.next_job_errors = [_ACCESS_DENIED]
+                        self.assertEqual(self._run(force=True), _DONE)
+                    else:
+                        quarantine_at(self.clock.wall, meta_v1)
+                        self.clock.advance(gap_s)
+                        quarantine_at(self.clock.wall, full_upgraded)
+                    self.clock.advance(120)
+                    self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 2)
+                    replays = sorted(self.dest.glob("replay-*.json"))
+                    self.assertEqual(len(replays), 2)
+                    force_replay_order(replays, first_row)
+                    uploads_before = len(self._uploads())
+                    self.server.reply_done = True
+                    res = self._run(force=True)
+                    self.assertEqual(res, _DONE)
+                    self.assertEqual(res.rows_already_loaded, 0)
+                    self.assertEqual(self._pending_names(), [])
+                    self.assertEqual(len(self._uploads()), uploads_before + 2)
+                    with self.server.lock:
+                        got = [
+                            (
+                                r.get("content"),
+                                (
+                                    json.loads(r["attributes"])
+                                    if isinstance(r.get("attributes"), str)
+                                    else r.get("attributes", {})
+                                ).get("privacy_mode"),
+                            )
+                            for r in self.server.table
+                        ]
+                    self.assertEqual(
+                        got, [(None, "metadata_only"), ({"text": "FULL_UPGRADED"}, "full")]
+                    )
+
+        # Trigger 2b: co-pending cross-privacy downgrade dead-letter replays (full@t0 -> meta@t1)
+        # must NEVER upload SECRET_PRE_DOWNGRADE under either SHA sort order or dead-letter origin.
+        for dl_kind, gap_s in (
+            ("load_job_dl", 120),
+            ("load_job_dl_same_tick", 0),
+            ("spool_quarantine_dl", 120),
+        ):
+            for order_label, first_row in (
+                ("full_first", full_secret),
+                ("meta_first", meta_v1),
+            ):
+                with self.subTest(case=f"co_pending_downgrade_{dl_kind}_{order_label}"):
+                    self._fresh()
+                    if dl_kind.startswith("load_job_dl"):
+                        self._envelope("a.json", [full_secret])
+                        self.server.reply_done = True
+                        self.server.next_job_errors = [_ACCESS_DENIED]
+                        self.assertEqual(self._run(force=True), _DONE)
+                        self.clock.advance(gap_s)
+                        self._envelope("b.json", [meta_v1])
+                        self.server.next_job_errors = [_ACCESS_DENIED]
+                        self.assertEqual(self._run(force=True), _DONE)
+                    else:
+                        quarantine_at(self.clock.wall, full_secret)
+                        self.clock.advance(gap_s)
+                        quarantine_at(self.clock.wall, meta_v1)
+                    self.clock.advance(120)
+                    self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 2)
+                    replays = sorted(self.dest.glob("replay-*.json"))
+                    self.assertEqual(len(replays), 2)
+                    force_replay_order(replays, first_row)
+                    uploads_before = len(self._uploads())
+                    self.server.reply_done = True
+                    res = self._run(force=True)
+                    self.assertEqual(res, _DONE)
+                    self.assertEqual(res.rows_already_loaded, 1)
+                    self.assertEqual(self._pending_names(), [])
+                    self.assertEqual(len(self._uploads()), uploads_before + 1)
+                    with self.server.lock:
+                        got = [
+                            (
+                                r.get("content"),
+                                (
+                                    json.loads(r["attributes"])
+                                    if isinstance(r.get("attributes"), str)
+                                    else r.get("attributes", {})
+                                ).get("privacy_mode"),
+                            )
+                            for r in self.server.table
+                        ]
+                    self.assertEqual(got, [(None, "metadata_only")])
+
+        # Trigger 2c: co-pending triple oscillation (full@t0 -> meta@t1 -> full_upgraded@t2):
+        # meta@t1 suppresses full@t0, then full_upgraded@t2 uploads.
+        with self.subTest(case="co_pending_triple_oscillation_suppresses_pre_downgrade_full"):
+            self._fresh()
+            quarantine_at(self.clock.wall, full_secret)
+            self.clock.advance(100)
+            quarantine_at(self.clock.wall, meta_v1)
+            self.clock.advance(100)
+            quarantine_at(self.clock.wall, full_upgraded)
+            self.clock.advance(100)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 3)
+            replays = sorted(self.dest.glob("replay-*.json"))
+            self.assertEqual(len(replays), 3)
+            force_replay_order(replays, full_secret)
+            self.server.reply_done = True
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 1)
+            self.assertEqual(self._pending_names(), [])
+            with self.server.lock:
+                got = [
+                    (
+                        r.get("content"),
+                        (
+                            json.loads(r["attributes"])
+                            if isinstance(r.get("attributes"), str)
+                            else r.get("attributes", {})
+                        ).get("privacy_mode"),
+                    )
+                    for r in self.server.table
+                ]
+            self.assertEqual(
+                got, [(None, "metadata_only"), ({"text": "FULL_UPGRADED"}, "full")]
+            )
+
+        # Trigger 2d: pre-switch load-job dl-<32hex>.json re-quarantined post-switch by
+        # insertAll into dl-<post_ns>-...json must resolve to its earliest origin (t0) and skip.
+        with self.subTest(case="pre_switch_load_dl_requarantined_post_switch_skips"):
+            self._fresh()
+            self._envelope("pre.json", [full_secret])
+            self.server.reply_done = True
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            dls = sorted(spool.dead_letter_dir(self.dest).glob("dl-*.json"))
+            self.assertEqual(len(dls), 1)
+            load_dl_name = dls[0].name
+            os.unlink(dls[0])
+            self.clock.advance(120)
+            self._envelope("post_meta.json", [meta_v1])
+            self.assertEqual(self._run(force=True), _DONE)
+            self.clock.advance(60)
+            quarantine_at(self.clock.wall, full_secret, replayed_from=load_dl_name)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            uploads_before = len(self._uploads())
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 1)
+            self.assertEqual(self._pending_names(), [])
+            self.assertEqual(len(self._uploads()), uploads_before)
+
+        # Trigger 2e: under force=False, an older-mtime pre-downgrade full replay must NOT
+        # leapfrog a newer-mtime co-pending metadata_only replay waiting for batch interval.
+        with self.subTest(case="co_pending_downgrade_force_false_no_mtime_leapfrog"):
+            self._fresh()
+            quarantine_at(self.clock.wall, full_secret)
+            self.clock.advance(120)
+            quarantine_at(self.clock.wall, meta_v1)
+            self.clock.advance(120)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 2)
+            replays = sorted(self.dest.glob("replay-*.json"))
+            self.assertEqual(len(replays), 2)
+            full_p = next(
+                p for p in replays if json.loads(p.read_bytes())["rows"] == [full_secret]
+            )
+            meta_p = next(p for p in replays if p != full_p)
+            # Make full_p aged/due while meta_p is fresh/not-yet-due.
+            self._age(full_p, 400)
+            os.utime(meta_p, (self.clock.wall, self.clock.wall))
+            self.server.reply_done = True
+            res = self._run(force=False)
+            self.assertTrue(res.waiting)
+            self.assertEqual(len(self._uploads()), 0)
+            # Once the batch interval elapses, meta_v1 loads first and suppresses full_secret.
+            self.clock.advance(self.cfg.load_job_interval_s + 5)
+            self._until_quiet(force=False)
+            self.assertEqual(len(self._uploads()), 1)
+            with self.server.lock:
+                got = [
+                    (
+                        r.get("content"),
+                        (
+                            json.loads(r["attributes"])
+                            if isinstance(r.get("attributes"), str)
+                            else r.get("attributes", {})
+                        ).get("privacy_mode"),
+                    )
+                    for r in self.server.table
+                ]
+            self.assertEqual(got, [(None, "metadata_only")])
+
+        # Schema validation for optional origin_at in .load_completed.json and manifests.
+        with self.subTest(case="origin_at_validation_accepts_finite_rejects_corrupt"):
+            base_entry = {
+                "name": "replay-a.json",
+                "rows_sha256": "0" * 64,
+                "rows": 1,
+                "row_ids": "0" * batch_exporter.ROW_ID_HEX,
+            }
+            self.assertTrue(batch_exporter._rows_listed(base_entry))
+            self.assertTrue(batch_exporter._rows_listed(dict(base_entry, origin_at=1700000000.5)))
+            for bad_val in (True, False, "1700000000", float("nan"), float("inf"), None, []):
+                self.assertFalse(batch_exporter._rows_listed(dict(base_entry, origin_at=bad_val)))
+
+    def test_privacy_mode_oscillation_allows_live_same_mode_outbox_updates(self) -> None:
+        meta_v1 = _row(
+            "ev-osc",
+            content=None,
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+        meta_v2 = _row(
+            "ev-osc",
+            content=None,
+            attributes=json.dumps({"model": "other-model", "privacy_mode": "metadata_only"}),
+        )
+        full_v1 = _row(
+            "ev-osc",
+            content=json.dumps({"text": "FULL_V1"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        full_v2 = _row(
+            "ev-osc",
+            content=json.dumps({"text": "FULL_V2"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+
+        # Direction 1: metadata_only outbox -> full load -> live full outbox update must upload.
+        for gap_s in (60, 0):
+            with self.subTest(case="upgrade_oscillation_meta_to_full_to_full_outbox", gap_s=gap_s):
+                self._fresh()
+                self._envelope(f"20261231T030000Z-bid0-b000-{'0' * 16}.json", [meta_v1])
+                self.server.reply_done = True
+                self.assertEqual(self._run(force=True), _DONE)
+                self.clock.advance(gap_s)
+                self._envelope("1735536000000000000-1-abcd1234.json", [full_v1])
+                self.assertEqual(self._run(force=True), _DONE)
+                self.clock.advance(gap_s)
+                self._envelope(f"20261231T030200Z-bid2-b000-{'2' * 16}.json", [full_v2])
+                res = self._run(force=True)
+                self.assertEqual(res, _DONE)
+                self.assertEqual(res.rows_already_loaded, 0)
+                self.assertEqual(self._pending_names(), [])
+                self.assertEqual(len(self._uploads()), 3)
+                with self.server.lock:
+                    contents = [r.get("content") for r in self.server.table]
+                self.assertEqual(contents, [None, {"text": "FULL_V1"}, {"text": "FULL_V2"}])
+
+        # Direction 2: full outbox -> metadata_only load -> live metadata_only outbox must upload.
+        for gap_s in (60, 0):
+            with self.subTest(case="downgrade_oscillation_full_to_meta_to_meta_outbox", gap_s=gap_s):
+                self._fresh()
+                self._envelope(f"20261231T031000Z-bid0-b000-{'0' * 16}.json", [full_v1])
+                self.server.reply_done = True
+                self.assertEqual(self._run(force=True), _DONE)
+                self.clock.advance(gap_s)
+                self._envelope("1735536000000000001-1-abcd1234.json", [meta_v1])
+                self.assertEqual(self._run(force=True), _DONE)
+                self.clock.advance(gap_s)
+                self._envelope(f"20261231T031200Z-bid2-b000-{'2' * 16}.json", [meta_v2])
+                res = self._run(force=True)
+                self.assertEqual(res, _DONE)
+                self.assertEqual(res.rows_already_loaded, 0)
+                self.assertEqual(self._pending_names(), [])
+                self.assertEqual(len(self._uploads()), 3)
+                with self.server.lock:
+                    got = [
+                        (
+                            r.get("content"),
+                            (
+                                json.loads(r["attributes"])
+                                if isinstance(r.get("attributes"), str)
+                                else r.get("attributes", {})
+                            ).get("model"),
+                        )
+                        for r in self.server.table
+                    ]
+                self.assertEqual(
+                    got,
+                    [({"text": "FULL_V1"}, "test-model"), (None, "test-model"), (None, "other-model")],
+                )
+
+        # Same-tick tie-breaking: the later batch_seq at identical wall clock time wins
+        # as the latest loaded mode and suppresses stale opposite-mode outbox rewrites.
+        with self.subTest(case="same_tick_full_then_meta_suppresses_stale_full_outbox"):
+            self._fresh()
+            self._envelope("1735536000000000010-0-abcd1234.json", [full_v1])
+            self.server.reply_done = True
+            self.assertEqual(self._run(force=True), _DONE)
+            # Same clock tick (no advance): metadata_only outbox loads as batch_seq=1.
+            self._envelope(f"20261231T032000Z-bid1-b000-{'1' * 16}.json", [meta_v1])
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(len(self._uploads()), 2)
+            self._envelope(f"20261231T032000Z-bid2-b000-{'2' * 16}.json", [full_v2])
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 1)
+            self.assertEqual(self._pending_names(), [])
+            self.assertEqual(len(self._uploads()), 2)
+
+        with self.subTest(case="same_tick_meta_then_full_suppresses_stale_meta_outbox"):
+            self._fresh()
+            self._envelope("1735536000000000011-0-abcd1234.json", [meta_v1])
+            self.server.reply_done = True
+            self.assertEqual(self._run(force=True), _DONE)
+            # Same clock tick (no advance): full outbox loads as batch_seq=1.
+            self._envelope(f"20261231T032100Z-bid1-b000-{'1' * 16}.json", [full_v1])
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(len(self._uploads()), 2)
+            self._envelope(f"20261231T032100Z-bid2-b000-{'2' * 16}.json", [meta_v2])
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 1)
+            self.assertEqual(self._pending_names(), [])
+            self.assertEqual(len(self._uploads()), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
