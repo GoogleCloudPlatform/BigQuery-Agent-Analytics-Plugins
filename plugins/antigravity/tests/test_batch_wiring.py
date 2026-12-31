@@ -7155,6 +7155,345 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
         self.assertTrue((self.dest / _MARKER).exists())
         self.assertEqual(self._pending_names(), ["b.json"])
 
+    def test_rewrite_screened_envelope_promotes_unshed_retry_rows_before_restore_and_enospc(
+        self,
+    ) -> None:
+        # 1. Pre-claim concurrent replacement + OSError on final restore leaves trimmed
+        #    unshed retry rows in a recoverable .retry_claim-* (never deleted by finally).
+        self._fresh()
+        rows_all = exporter_tests._rows("pre-restore", 3)
+        orig_path = self._envelope("orig.json", rows_all[:2])
+        expected_id = drainer._envelope_identity(orig_path)
+        expected_raw = orig_path.read_bytes()
+        # Concurrently replace orig.json with [r0, r2].
+        replacement = {
+            "version": spool.SPOOL_VERSION,
+            "created_at": time.time(),
+            "attempts": 0,
+            "next_attempt_at": 0.0,
+            "destination": dict(exporter_tests._DESTINATION),
+            "rows": [rows_all[0], rows_all[2]],
+        }
+        spool.write_envelope_atomic(self.dest, replacement, filename=orig_path.name)
+        updated = {
+            "version": spool.SPOOL_VERSION,
+            "created_at": time.time(),
+            "attempts": 1,
+            "next_attempt_at": 0.0,
+            "destination": dict(exporter_tests._DESTINATION),
+            "rows": rows_all[:2],
+        }
+        real_restore = drainer._restore_claimed_envelope
+        restore_calls = [0]
+
+        def fail_second_restore(src_claim: Path, orig: Path | None) -> Path:
+            restore_calls[0] += 1
+            if restore_calls[0] == 2:
+                raise OSError(errno.ENOSPC, "simulated restore failure")
+            return real_restore(src_claim, orig)
+
+        with mock.patch.object(
+            drainer, "_restore_claimed_envelope", side_effect=fail_second_restore
+        ):
+            with self.assertRaises(OSError):
+                drainer._rewrite_screened_envelope(
+                    self.dest,
+                    orig_path,
+                    updated,
+                    expected_identity=expected_id,
+                    expected_raw=expected_raw,
+                )
+        self.assertEqual(restore_calls[0], 2)
+        stage_left = [p.name for p in self.dest.iterdir() if p.name.startswith(".retry_stage-")]
+        claim_left = [
+            p for p in self.dest.iterdir() if p.name.startswith(drainer._RETRY_CLAIM_PREFIX)
+        ]
+        self.assertEqual(stage_left, [])
+        self.assertEqual(len(claim_left), 1, [p.name for p in self.dest.iterdir()])
+        self.assertEqual(
+            [r["event_id"] for r in json.loads(claim_left[0].read_text("utf-8"))["rows"]],
+            [rows_all[1]["event_id"]],
+        )
+        self.assertEqual(drainer._recover_drainer_claims(self.dest), 1)
+        recovered_ids = sorted(
+            r["event_id"]
+            for p in spool.list_pending_files(self.dest)
+            for r in spool.read_envelope(p)["rows"]
+        )
+        self.assertEqual(recovered_ids, sorted(r["event_id"] for r in rows_all))
+
+        # 2. Pre-claim concurrent replacement + ENOSPC during trim write preserves
+        #    unshed retry rows in a recoverable .retry_claim-* and restores their file.
+        self._fresh()
+        rows_enospc = exporter_tests._rows("pre-enospc", 3)
+        orig2 = self._envelope("orig2.json", rows_enospc[:2])
+        expected_id2 = drainer._envelope_identity(orig2)
+        expected_raw2 = orig2.read_bytes()
+        spool.write_envelope_atomic(
+            self.dest,
+            {
+                "version": spool.SPOOL_VERSION,
+                "created_at": time.time(),
+                "attempts": 0,
+                "next_attempt_at": 0.0,
+                "destination": dict(exporter_tests._DESTINATION),
+                "rows": [rows_enospc[0], rows_enospc[2]],
+            },
+            filename=orig2.name,
+        )
+        updated2 = {
+            "version": spool.SPOOL_VERSION,
+            "created_at": time.time(),
+            "attempts": 1,
+            "next_attempt_at": 0.0,
+            "destination": dict(exporter_tests._DESTINATION),
+            "rows": rows_enospc[:2],
+        }
+        real_write_atomic = spool._write_bytes_atomic
+        write_calls = [0]
+
+        def fail_trim_write(dest_dir: Path, name: str, data: bytes) -> Path:
+            write_calls[0] += 1
+            if write_calls[0] == 2:
+                raise OSError(errno.ENOSPC, "simulated trim enospc")
+            return real_write_atomic(dest_dir, name, data)
+
+        with mock.patch.object(spool, "_write_bytes_atomic", side_effect=fail_trim_write):
+            with self.assertRaises(OSError):
+                drainer._rewrite_screened_envelope(
+                    self.dest,
+                    orig2,
+                    updated2,
+                    expected_identity=expected_id2,
+                    expected_raw=expected_raw2,
+                )
+        self.assertEqual(write_calls[0], 2)
+        self.assertTrue(orig2.exists())
+        self.assertEqual(
+            [p.name for p in self.dest.iterdir() if p.name.startswith(".retry_stage-")], []
+        )
+        claim_left2 = [
+            p for p in self.dest.iterdir() if p.name.startswith(drainer._RETRY_CLAIM_PREFIX)
+        ]
+        self.assertEqual(len(claim_left2), 1, [p.name for p in self.dest.iterdir()])
+        self.assertEqual(drainer._recover_drainer_claims(self.dest), 1)
+        all_ids_after_enospc = {
+            r["event_id"]
+            for p in spool.list_pending_files(self.dest)
+            for r in spool.read_envelope(p)["rows"]
+        }
+        self.assertEqual(all_ids_after_enospc, {r["event_id"] for r in rows_enospc})
+
+        # 3. Pre-claim concurrent replacement where all retry rows are already covered
+        #    creates no .retry_claim-* and leaves only the replacement pending.
+        self._fresh()
+        rows_cov = exporter_tests._rows("pre-covered", 3)
+        orig3 = self._envelope("orig3.json", rows_cov[:2])
+        expected_id3 = drainer._envelope_identity(orig3)
+        expected_raw3 = orig3.read_bytes()
+        spool.write_envelope_atomic(
+            self.dest,
+            {
+                "version": spool.SPOOL_VERSION,
+                "created_at": time.time(),
+                "attempts": 0,
+                "next_attempt_at": 0.0,
+                "destination": dict(exporter_tests._DESTINATION),
+                "rows": rows_cov,
+            },
+            filename=orig3.name,
+        )
+        res_cov = drainer._rewrite_screened_envelope(
+            self.dest,
+            orig3,
+            {
+                "version": spool.SPOOL_VERSION,
+                "created_at": time.time(),
+                "attempts": 1,
+                "next_attempt_at": 0.0,
+                "destination": dict(exporter_tests._DESTINATION),
+                "rows": rows_cov[:2],
+            },
+            expected_identity=expected_id3,
+            expected_raw=expected_raw3,
+        )
+        self.assertFalse(res_cov)
+        self.assertEqual([p.name for p in spool.list_pending_files(self.dest)], ["orig3.json"])
+        self.assertFalse(drainer._has_drainer_claims(self.dest))
+
+        # 4. SpoolSecurityError fallback promotes staged bytes to .retry_claim-* before
+        #    restore so an OSError on restore preserves retry rows for recovery.
+        self._fresh()
+        rows_sec = exporter_tests._rows("sec-fallback", 2)
+        orig4 = self._envelope("orig4.json", rows_sec)
+        updated4 = {
+            "version": spool.SPOOL_VERSION,
+            "created_at": time.time(),
+            "attempts": 1,
+            "next_attempt_at": 0.0,
+            "destination": dict(exporter_tests._DESTINATION),
+            "rows": rows_sec,
+        }
+        with (
+            mock.patch.object(
+                drainer,
+                "_claim_pending_file",
+                side_effect=spool.SpoolSecurityError("simulated symlink"),
+            ),
+            mock.patch.object(
+                drainer,
+                "_restore_claimed_envelope",
+                side_effect=OSError(errno.EACCES, "restore denied"),
+            ),
+        ):
+            with self.assertRaises(OSError):
+                drainer._rewrite_screened_envelope(
+                    self.dest,
+                    orig4,
+                    updated4,
+                    expected_identity=None,
+                    expected_raw=None,
+                )
+        self.assertEqual(
+            [p.name for p in self.dest.iterdir() if p.name.startswith(".retry_stage-")], []
+        )
+        claim_sec = [
+            p for p in self.dest.iterdir() if p.name.startswith(drainer._RETRY_CLAIM_PREFIX)
+        ]
+        self.assertEqual(len(claim_sec), 1, [p.name for p in self.dest.iterdir()])
+        self.assertEqual(drainer._recover_drainer_claims(self.dest), 1)
+        recovered_sec = [
+            p for p in spool.list_pending_files(self.dest) if p.name != "orig4.json"
+        ]
+        self.assertEqual(len(recovered_sec), 1)
+        self.assertEqual(
+            [r["event_id"] for r in spool.read_envelope(recovered_sec[0])["rows"]],
+            [r["event_id"] for r in rows_sec],
+        )
+
+    def test_envelope_dest_key_respects_nested_project_and_matches_flat_gcp_project(
+        self,
+    ) -> None:
+        rows = exporter_tests._rows("dest-key", 1)
+        nested_a = {
+            "destination": {
+                "project": "proj-a",
+                "dataset": "ds",
+                "table": "tbl",
+                "location": "US",
+            },
+            "rows": rows,
+        }
+        nested_b = {
+            "destination": {
+                "project": "proj-b",
+                "dataset": "ds",
+                "table": "tbl",
+                "location": "US",
+            },
+            "rows": rows,
+        }
+        flat_gcp_a = {
+            "gcp_project": "proj-a",
+            "dataset": "ds",
+            "table": "tbl",
+            "location": "US",
+            "rows": rows,
+        }
+        flat_proj_a = {
+            "project": "proj-a",
+            "dataset": "ds",
+            "table": "tbl",
+            "location": "US",
+            "rows": rows,
+        }
+        nested_gcp_a = {
+            "destination": {
+                "gcp_project": "proj-a",
+                "dataset": "ds",
+                "table": "tbl",
+                "location": "US",
+            },
+            "rows": rows,
+        }
+        expected_a = ("proj-a", "ds", "tbl", "US")
+        self.assertEqual(drainer._envelope_dest_key(nested_a), expected_a)
+        self.assertEqual(drainer._envelope_dest_key(flat_gcp_a), expected_a)
+        self.assertEqual(drainer._envelope_dest_key(flat_proj_a), expected_a)
+        self.assertEqual(drainer._envelope_dest_key(nested_gcp_a), expected_a)
+        self.assertEqual(drainer._envelope_dest_key(nested_b), ("proj-b", "ds", "tbl", "US"))
+
+        # Cross-project mismatch must refuse shedding and keep retry rows.
+        kept = drainer._shed_already_published_rows(
+            nested_a, json.dumps(nested_b).encode("utf-8")
+        )
+        self.assertIsNotNone(kept)
+        assert kept is not None
+        self.assertEqual([r["event_id"] for r in kept["rows"]], [rows[0]["event_id"]])
+
+        # Nested destination.project matches flat gcp_project and sheds identically.
+        self.assertIsNone(
+            drainer._shed_already_published_rows(
+                nested_a, json.dumps(flat_gcp_a).encode("utf-8")
+            )
+        )
+        self.assertIsNone(
+            drainer._shed_already_published_rows(
+                flat_gcp_a, json.dumps(nested_a).encode("utf-8")
+            )
+        )
+
+        # End-to-end _rewrite_screened_envelope preserves proj-a retry rows when
+        # concurrently replaced by a proj-b envelope with identical dataset/table/location.
+        self._fresh()
+        orig = self._envelope("crossproj.json", rows)
+        expected_id = drainer._envelope_identity(orig)
+        expected_raw = orig.read_bytes()
+        spool.write_envelope_atomic(
+            self.dest,
+            {
+                "version": spool.SPOOL_VERSION,
+                "created_at": time.time(),
+                "attempts": 0,
+                "next_attempt_at": 0.0,
+                "destination": {
+                    "project": "proj-b",
+                    "dataset": exporter_tests._DATASET,
+                    "table": exporter_tests._TABLE,
+                    "location": "US",
+                },
+                "rows": rows,
+            },
+            filename=orig.name,
+        )
+        updated = {
+            "version": spool.SPOOL_VERSION,
+            "created_at": time.time(),
+            "attempts": 1,
+            "next_attempt_at": 0.0,
+            "destination": {
+                "project": "proj-a",
+                "dataset": exporter_tests._DATASET,
+                "table": exporter_tests._TABLE,
+                "location": "US",
+            },
+            "rows": rows,
+        }
+        rewrote = drainer._rewrite_screened_envelope(
+            self.dest,
+            orig,
+            updated,
+            expected_identity=expected_id,
+            expected_raw=expected_raw,
+        )
+        self.assertFalse(rewrote)
+        pending = spool.list_pending_files(self.dest)
+        self.assertEqual(len(pending), 2, [p.name for p in pending])
+        projects = sorted(
+            spool.read_envelope(p)["destination"]["project"] for p in pending
+        )
+        self.assertEqual(projects, ["proj-a", "proj-b"])
+
 
 if __name__ == "__main__":
     unittest.main()

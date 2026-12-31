@@ -1943,14 +1943,24 @@ def _recover_drainer_claims(
 def _envelope_dest_key(env: Mapping[str, Any]) -> tuple[Any, ...]:
     dest = env.get("destination")
     if isinstance(dest, Mapping):
+        project = (
+            dest.get("project")
+            if dest.get("project") is not None
+            else dest.get("gcp_project")
+        )
         return (
-            dest.get("gcp_project"),
+            project,
             dest.get("dataset"),
             dest.get("table"),
             dest.get("location"),
         )
+    project = (
+        env.get("project")
+        if env.get("project") is not None
+        else env.get("gcp_project")
+    )
     return (
-        env.get("gcp_project"),
+        project,
         env.get("dataset"),
         env.get("table"),
         env.get("location"),
@@ -2052,10 +2062,16 @@ def _rewrite_screened_envelope(
             )
         except _spool.SpoolSecurityError:
             # env_path became a symlink / non-regular / foreign file: leave it
-            # untouched and preserve unshed retry rows under a fresh filename.
+            # untouched and promote retry rows to a recoverable .retry_claim-*
+            # before restoring so a crash or OSError cannot lose them.
             assert staged is not None
-            _restore_claimed_envelope(staged, None)
+            own_claim = dest_dir / _bounded_claim_name(
+                _RETRY_CLAIM_PREFIX, f"retry-{secrets.token_hex(8)}.json"
+            )
+            os.replace(str(staged), str(own_claim))
             staged = None
+            _spool._fsync_dir(dest_dir)
+            _restore_claimed_envelope(own_claim, None)
             return False
         if claim is None:
             return False
@@ -2138,29 +2154,50 @@ def _rewrite_screened_envelope(
             _restore_claimed_envelope(claim, None)
             return False
 
-        # Concurrent replacement happened before claim: restore theirs first.
-        _restore_claimed_envelope(claim, env_path)
+        # Concurrent replacement happened before claim: shed already-covered
+        # rows in memory first, then promote unshed retry rows into a
+        # recoverable .retry_claim-* before trimming and restoring their file
+        # so neither a crash nor a subsequent OSError (including ENOSPC during
+        # trim) can lose retry rows.
         to_publish = _shed_already_published_rows(updated, claimed_raw)
         if to_publish is None:
+            _restore_claimed_envelope(claim, env_path)
             return False
+        assert staged is not None
+        own_claim = dest_dir / _bounded_claim_name(
+            _RETRY_CLAIM_PREFIX, f"retry-{secrets.token_hex(8)}.json"
+        )
+        try:
+            os.replace(str(staged), str(own_claim))
+            staged = None
+            _spool._fsync_dir(dest_dir)
+        except BaseException:
+            _try_restore_claimed_envelope(claim, env_path)
+            raise
         new_content = json.dumps(
             to_publish, separators=(",", ":"), ensure_ascii=False
         ).encode("utf-8")
         if new_content != content:
             trimmed_name = f".retry_stage-{stem}-{secrets.token_hex(4)}.tmp"
-            trimmed_staged = _spool._write_bytes_atomic(dest_dir, trimmed_name, new_content)
             try:
-                assert staged is not None
-                os.replace(str(trimmed_staged), str(staged))
+                trimmed_staged = _spool._write_bytes_atomic(
+                    dest_dir, trimmed_name, new_content
+                )
+            except BaseException:
+                _try_restore_claimed_envelope(claim, env_path)
+                raise
+            try:
+                os.replace(str(trimmed_staged), str(own_claim))
+                _spool._fsync_dir(dest_dir)
             except BaseException:
                 try:
                     os.unlink(str(trimmed_staged))
                 except OSError:
                     pass
+                _try_restore_claimed_envelope(claim, env_path)
                 raise
-        assert staged is not None
-        _restore_claimed_envelope(staged, None)
-        staged = None
+        _restore_claimed_envelope(claim, env_path)
+        _restore_claimed_envelope(own_claim, None)
         return False
     finally:
         if staged is not None:
