@@ -2738,6 +2738,7 @@ class _Run:
         self.delegated: dict[str, Path] = {}
         self.delegated_row_ids: set[str] = set()
         self.delegated_row_texts: set[tuple[tuple[str, str, str], str, bytes]] = set()
+        self.delegated_row_keys: set[tuple[tuple[str, str, str], str]] = set()
         self.gone: set[str] = set()
         # The record of ended batches, oldest first, and what it is searched by.
         self.ended: list[dict[str, Any]] = []
@@ -4787,14 +4788,13 @@ class _Run:
         identical file already existed at ``split_path``.
         """
         _spool.ensure_secure_dir(self.dest, root_boundary=self.dest)
-        on_purpose = "replayed_from" in envelope or "quarantined_at" in envelope
         split_env = _with_filename_origin(
             envelope, path.name, overflow_rows, strip_pending_dead_letters=True
         )
         payload = _envelope_bytes(split_env)
         digest = hashlib.sha256(payload).hexdigest()
         outbox_prefix = _outbox_batch_prefix(path.name)
-        is_replay = on_purpose or (outbox_prefix is None and path.name.startswith(_REPLAY_PREFIX))
+        is_replay = outbox_prefix is None and path.name.startswith(_REPLAY_PREFIX)
         base, next_seq, chunk_anchor, is_compact_outbox = _split_stem_and_seq(path.name)
         seq_tag = f"{next_seq:04d}" if next_seq < 10000 else f"z{next_seq:08d}"
         base_stem = (
@@ -4804,11 +4804,7 @@ class _Run:
             candidates = []
             replay_base: str | None = None
             raw_stem = path.name[:-5] if path.name.endswith(".json") else path.name
-            if (
-                outbox_prefix is None
-                and path.name.startswith(_REPLAY_PREFIX)
-                and _REPLAY_COMPACT_SPLIT_RE.match(raw_stem) is None
-            ):
+            if _REPLAY_COMPACT_SPLIT_RE.match(raw_stem) is None:
                 clipped = base.encode("utf-8", "surrogatepass")[:160].decode("utf-8", "ignore")
                 if clipped.startswith(_REPLAY_PREFIX):
                     replay_base = clipped
@@ -5949,7 +5945,9 @@ class _Run:
     ) -> None:
         self.delegated[path.name] = path
         self.delegated_row_ids.update(row_id for row_id in row_ids if row_id)
-        self.delegated_row_texts.update(row_texts)
+        for item in row_texts:
+            self.delegated_row_texts.add(item)
+            self.delegated_row_keys.add((item[0], item[1]))
 
     def _live_delegated_texts(
         self,
@@ -6043,6 +6041,66 @@ class _Run:
             if name not in self.gone:
                 refreshed.update(self._live_delegated_texts_from_path(path))
         self.delegated_row_texts = refreshed
+        self.delegated_row_keys = {(dt, rid) for dt, rid, _ in refreshed}
+
+    def _matches_delegated_texts(
+        self,
+        path: Path,
+        envelope: Mapping[str, Any],
+        destination: Sequence[Any],
+        rows: Sequence[Any],
+        lines: Sequence[bytes | None],
+        ids: Sequence[str],
+        target_texts: Collection[tuple[tuple[str, str, str], str, bytes]],
+        *,
+        target_keys: Collection[tuple[tuple[str, str, str], str]] | None = None,
+    ) -> bool:
+        """Whether any row in ``rows`` matches ``target_texts`` directly or after projection."""
+        if not target_texts:
+            return False
+        dest_table = (str(destination[0]), str(destination[1]), str(destination[2]))
+        keys = (
+            target_keys
+            if target_keys is not None
+            else {(dt, rid) for dt, rid, _ in target_texts}
+        )
+        listed: _ListedRows | None = None
+        on_purpose = False
+        origin_at: float | None = None
+        pending_prefix: str | None = None
+        for row, line, row_id in zip(rows, lines, ids):
+            if not row_id or (dest_table, row_id) not in keys:
+                continue
+            if (dest_table, row_id, _row_text(row, line)) in target_texts:
+                return True
+            if not self.ended:
+                continue
+            if listed is None:
+                listed = self._listed_rows()
+                on_purpose = "replayed_from" in envelope or "quarantined_at" in envelope
+                origin_at = (
+                    self._envelope_origin(envelope, filename=path.name)[0]
+                    if on_purpose
+                    else None
+                )
+                pending_prefix = _outbox_batch_prefix(path.name)
+            disp = self._loaded_disposition(
+                row_id,
+                line,
+                pending_prefix,
+                listed,
+                row=row,
+                on_purpose=on_purpose,
+                envelope=envelope,
+                origin_at=origin_at,
+                filename=path.name,
+            )
+            if disp == "project_metadata_only":
+                eff_row = self._project_metadata_only_row(row)
+                eff_line = ndjson_line(eff_row)
+                if (dest_table, row_id, _row_text(eff_row, eff_line)) in target_texts:
+                    return True
+        return False
 
     def _shed_delegated_duplicates(
         self,
@@ -6054,6 +6112,15 @@ class _Run:
     ) -> tuple[tuple[Path, ...], frozenset[str]]:
         """Deduplicate exact rows across delegated files and strip them from remaining pending files."""
         released: set[tuple[tuple[str, str, str], str, bytes]] = set()
+        released_keys: set[tuple[tuple[str, str, str], str]] = set()
+
+        def _record_released(
+            items: Iterable[tuple[tuple[str, str, str], str, bytes]],
+        ) -> None:
+            for item in items:
+                released.add(item)
+                released_keys.add((item[0], item[1]))
+
         kept_delegate: list[Path] = []
         seen_delegate: set[str] = set()
         updated_waits = set(waits)
@@ -6104,9 +6171,8 @@ class _Run:
                 expected_digest is not None
                 and hashlib.sha256(raw).hexdigest() == expected_digest
             )
-            if released and any(
-                row_id and (dest_table, row_id, _row_text(row, line)) in released
-                for row, line, row_id in zip(rows, lines, ids)
+            if released and self._matches_delegated_texts(
+                path, envelope, destination, rows, lines, ids, released, target_keys=released_keys
             ):
                 kept = self._screen(
                     path, raw, envelope, destination, sealing=False, delegated_texts=released
@@ -6120,8 +6186,10 @@ class _Run:
                 if actual_path.name != name or not digest_matched:
                     self.delegated_digests.pop(name, None)
                 if digest_matched:
-                    final_raw = _envelope_bytes(
-                        _with_filename_origin(envelope, path.name, kept_rows)
+                    final_raw = (
+                        _envelope_bytes(_with_filename_origin(envelope, path.name, kept_rows))
+                        if (kept_rows != rows or _needs_filename_origin(envelope, path.name))
+                        else raw
                     )
                     self.delegated_digests[actual_path.name] = hashlib.sha256(
                         final_raw
@@ -6129,7 +6197,7 @@ class _Run:
                 if kept_rows and (
                     digest_matched or (expected_digest is None and not manifest_held)
                 ):
-                    released.update(
+                    _record_released(
                         (dest_table, row_id, _row_text(row, line))
                         for row, line, row_id in zip(kept_rows, kept_lines, kept_ids)
                         if row_id
@@ -6143,13 +6211,13 @@ class _Run:
             if digest_matched or (
                 expected_digest is None and not self.ended and not manifest_held
             ):
-                released.update(
+                _record_released(
                     (dest_table, row_id, _row_text(row, line))
                     for row, line, row_id in zip(rows, lines, ids)
                     if row_id
                 )
             elif expected_digest is None and not manifest_held:
-                released.update(
+                _record_released(
                     self._live_delegated_texts(
                         path, envelope, destination, rows=rows, lines=lines, ids=ids
                     )
@@ -6187,10 +6255,8 @@ class _Run:
                 continue
             lines = _lines(rows)
             ids = _row_ids(destination, rows, lines)
-            dest_table = (str(destination[0]), str(destination[1]), str(destination[2]))
-            if not any(
-                row_id and (dest_table, row_id, _row_text(row, line)) in released
-                for row, line, row_id in zip(rows, lines, ids)
+            if not self._matches_delegated_texts(
+                path, envelope, destination, rows, lines, ids, released, target_keys=released_keys
             ):
                 continue
             kept = self._screen(
@@ -6315,11 +6381,15 @@ class _Run:
             if self.delegated_row_texts:
                 cand_lines = _lines(rows)
                 cand_ids = _row_ids(destination, rows, cand_lines)
-                dest_table = (str(destination[0]), str(destination[1]), str(destination[2]))
-                if any(
-                    row_id
-                    and (dest_table, row_id, _row_text(row, line)) in self.delegated_row_texts
-                    for row, line, row_id in zip(rows, cand_lines, cand_ids)
+                if self._matches_delegated_texts(
+                    path,
+                    envelope,
+                    destination,
+                    rows,
+                    cand_lines,
+                    cand_ids,
+                    self.delegated_row_texts,
+                    target_keys=self.delegated_row_keys,
                 ):
                     kept = self._screen(
                         path,

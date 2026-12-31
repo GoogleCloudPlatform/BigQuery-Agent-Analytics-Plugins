@@ -18977,13 +18977,19 @@ class ChangedContentTest(_ExporterTestBase):
                     ("status", 429, _error(429, "rate limit", "rateLimitExceeded"))
                 )
                 self._run(force=True)
+                src_stem = src_name[:-5]
                 split_files = [
                     p
                     for p in self.dest.iterdir()
-                    if p.name.startswith("replay-s-") and p.name.endswith(".json")
+                    if p.name != src_name
+                    and p.name.startswith(f"{src_stem}.s-0001-")
+                    and p.name.endswith(".json")
                 ]
                 self.assertEqual(len(split_files), 1, self._pending_names())
                 split_path = split_files[0]
+                self.assertGreater(split_path.name, src_name)
+                self.assertIsNone(batch_exporter._SPOOL_DL_NS_RE.match(split_path.name))
+                self.assertIsNone(batch_exporter._copy_base_name(split_path.name))
                 split_env = json.loads(split_path.read_bytes())
                 self.assertIn(src_name, split_env.get("replayed_origins") or [])
 
@@ -21597,6 +21603,7 @@ class ChangedContentTest(_ExporterTestBase):
             batch_exporter._Run._screen,
             batch_exporter._Run._delegate,
             batch_exporter._Run._live_delegated_texts,
+            batch_exporter._Run._matches_delegated_texts,
             batch_exporter._Run._shed_delegated_duplicates,
         )
         ns = set(vars(batch_exporter)) | set(dir(builtins))
@@ -23522,6 +23529,316 @@ class ChangedContentTest(_ExporterTestBase):
             self._until_quiet(force=True)
             upload_order = [[self._text(r) for r in u["rows"]] for u in self._uploads()]
             self.assertEqual(upload_order, [["v1"], ["v2"], ["v3"]])
+
+        with self.subTest(case="hand_restored_quarantined_non_replay_preserves_order_and_prefix"):
+            bid = "20261231T101300Z-restored"
+            b0 = f"{bid}-b000-{'0' * 16}.json"
+            b1 = f"{bid}-b001-{'1' * 16}.json"
+            self._fresh()
+            self._envelope(b0, [v1, v2], quarantined_at=900.0)
+            self._envelope(b1, [v3], quarantined_at=900.0)
+            self.server.running_gets = 100
+            self._run(force=True, deadline_in=40)
+            splits = [n for n in self._pending_names() if n not in (b0, b1)]
+            self.assertEqual(len(splits), 1, self._pending_names())
+            self.assertGreater(splits[0], b0)
+            self.assertLess(splits[0], b1)
+            self.assertEqual(batch_exporter._outbox_batch_prefix(splits[0]), bid)
+            split_env = json.loads((self.dest / splits[0]).read_bytes())
+            self.assertEqual(split_env.get("quarantined_at"), 900.0)
+            self.server.running_gets = 0
+            self.server.reply_done = True
+            self._until_quiet(force=True)
+            upload_order = [[self._text(r) for r in u["rows"]] for u in self._uploads()]
+            self.assertEqual(upload_order, [["v1"], ["v2"], ["v3"]])
+
+            t_ns = int(900.0 * 1_000_000_000)
+            dl0 = f"dl-{t_ns:020d}-0-{'0' * 8}.json"
+            dl1 = f"dl-{t_ns:020d}-1-{'1' * 8}.json"
+            self._fresh()
+            self._envelope(dl0, [v1, v2], quarantined_at=900.0)
+            self._envelope(dl1, [v3], quarantined_at=900.0)
+            self.server.running_gets = 100
+            self._run(force=True, deadline_in=40)
+            dl_splits = [n for n in self._pending_names() if n not in (dl0, dl1)]
+            self.assertEqual(len(dl_splits), 1, self._pending_names())
+            self.assertTrue(dl_splits[0].startswith(f"{dl0[:-5]}.s-0001-"))
+            self.assertLess(dl_splits[0], dl1)
+            dl_split_env = json.loads((self.dest / dl_splits[0]).read_bytes())
+            self.assertIn(dl0, dl_split_env.get("replayed_origins") or [])
+            self.server.running_gets = 0
+            self.server.reply_done = True
+            self._until_quiet(force=True)
+            upload_order = [[self._text(r) for r in u["rows"]] for u in self._uploads()]
+            self.assertEqual(upload_order, [["v1"], ["v2"], ["v3"]])
+
+            self._fresh()
+            self._envelope("00_dl.json", [v1, v2], quarantined_at=900.0, replayed_from="dl-orig.json")
+            self._envelope("01_dl.json", [v3], quarantined_at=900.0)
+            self.server.running_gets = 100
+            self._run(force=True, deadline_in=40)
+            custom_splits = [
+                n for n in self._pending_names() if n not in ("00_dl.json", "01_dl.json")
+            ]
+            self.assertEqual(len(custom_splits), 1, self._pending_names())
+            self.assertTrue(custom_splits[0].startswith("00_dl.s-0001-"))
+            self.assertLess(custom_splits[0], "01_dl.json")
+            runner = batch_exporter._Run(
+                [],
+                self.dest,
+                self.cfg,
+                self.client,
+                enabled=True,
+                extract_destination=_extract,
+                deadline=self.clock.monotonic() + 60.0,
+                max_retry_age_s=60.0,
+                stats={},
+                force=True,
+                ignore_backoff=True,
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+                sleep=self.clock.sleep,
+                new_seal_id=batch_exporter._new_seal_id,
+            )
+            self.assertIn(
+                custom_splits[0], [name for name, _ in runner._replays().get("dl-orig.json", ())]
+            )
+            self.server.running_gets = 0
+            self.server.reply_done = True
+            self._until_quiet(force=True)
+            upload_order = [[self._text(r) for r in u["rows"]] for u in self._uploads()]
+            self.assertEqual(upload_order, [["v1"], ["v2"], ["v3"]])
+
+    def test_projected_metadata_only_correction_deduplicates_delegated_and_pending_siblings(
+        self,
+    ) -> None:
+        """Projected structural corrections shed exact duplicates across insertAll and load jobs."""
+        bid_meta = "20261231T110000Z-meta01"
+        bid_a = "20261231T110100Z-full01"
+        bid_b = "20261231T110200Z-full02"
+        bid_c = "20261231T110300Z-full03"
+        meta_ok = _row(
+            "ev-proj-dedup",
+            content=None,
+            status="OK",
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+        # Two distinct full-mode variants (same content/error byte lengths, different secrets)
+        # that project to the identical metadata_only ERROR row.
+        full_err_1 = _row(
+            "ev-proj-dedup",
+            content=json.dumps({"text": "SECRET_ALPHA_BODY"}),
+            status="ERROR",
+            error_message="alpha secret detail",
+            attributes=json.dumps(
+                {"model": "test-model", "privacy_mode": "full", "secret_k": "ALPHA_VAL"}
+            ),
+        )
+        full_err_2 = _row(
+            "ev-proj-dedup",
+            content=json.dumps({"text": "SECRET_BETAS_BODY"}),
+            status="ERROR",
+            error_message="betas secret detail",
+            attributes=json.dumps(
+                {"model": "test-model", "privacy_mode": "full", "secret_k": "BETAS_VAL"}
+            ),
+        )
+        full_latency_change = _row(
+            "ev-proj-dedup",
+            content=json.dumps({"text": "SECRET_GAMMA_BODY"}),
+            status="OK",
+            latency_ms=json.dumps({"total_ms": 999}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        ev_other = _row(
+            "ev-proj-other",
+            content=None,
+            status="OK",
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+        ev_keep = _row(
+            "ev-proj-keep",
+            content=None,
+            status="OK",
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+
+        with self.subTest(case="cross_transport_loop2_sheds_unprojected_pending_siblings"):
+            self._fresh()
+            self.server.reply_done = True
+            self._envelope(f"{bid_meta}-b000-{'0' * 16}.json", [meta_ok])
+            self.assertEqual(self._run(force=True), _DONE)
+
+            # 00_filler targets another table so p2/p3 stay deferred during _collect and are
+            # scanned by _shed_delegated_duplicates's pending-file loop.
+            f0 = self._envelope("00_filler.json", [ev_other])
+            env0 = json.loads(f0.read_bytes())
+            env0["destination"] = dict(env0["destination"], table="other_table")
+            f0.write_bytes(json.dumps(env0).encode("utf-8"))
+
+            d1_name = f"{bid_a}-b000-{'1' * 16}.json"
+            p2_name = f"{bid_b}-b000-{'2' * 16}.json"
+            p3_name = f"{bid_c}-b000-{'3' * 16}.json"
+            d1 = self._envelope(d1_name, [full_err_1], attempts=1)
+            p2 = self._envelope(p2_name, [full_err_2])
+            p3 = self._envelope(p3_name, [full_err_1, ev_keep])
+
+            self.server.reply_done = False
+            self.server.running_gets = 100
+            res = self._run(force=True, deadline_in=40)
+            self.assertEqual([p.name for p in res.delegate], [d1_name])
+            self.assertEqual(res.held, frozenset({"00_filler.json"}))
+            self.assertFalse(p2.exists(), self._pending_names())
+            self.assertTrue(p3.exists())
+            self.assertEqual(
+                [r["event_id"] for r in json.loads(p3.read_bytes())["rows"]],
+                ["ev-proj-keep"],
+            )
+            d1_env = json.loads(d1.read_bytes())
+            self.assertEqual(len(d1_env["rows"]), 1)
+            self.assertEqual(json.loads(d1_env["rows"][0]["content"]), {"text_bytes": 17})
+            self.assertEqual(
+                json.loads(d1_env["rows"][0]["attributes"])["privacy_mode"], "metadata_only"
+            )
+            self.assertNotIn("SECRET_ALPHA_BODY", d1.read_text(encoding="utf-8"))
+            self.assertIn(d1_name, res.delegated_digests)
+            raw_d1 = d1.read_bytes()
+            screened = batch_exporter.screen_envelope_for_streaming(
+                d1,
+                self.dest,
+                self.cfg,
+                extract_destination=_extract,
+                stats={},
+                raw=raw_d1,
+                expected_digest=res.delegated_digests[d1_name],
+            )
+            self.assertEqual(screened.action, "send")
+            self.assertIsNotNone(screened.envelope)
+            assert screened.envelope is not None
+            self.assertEqual(len(screened.envelope["rows"]), 1)
+            self.assertEqual(screened.envelope["rows"][0]["status"], "ERROR")
+            # Simulate insertAll delivering d1 and removing it, then finish Load Job drain:
+            # no duplicate ERROR row is loaded by Load Job.
+            d1.unlink()
+            self.server.running_gets = 0
+            self.server.reply_done = True
+            self._until_quiet(force=True)
+            with self.server.lock:
+                loaded_ids = [(r["event_id"], r["status"]) for r in self.server.table]
+            self.assertEqual(
+                loaded_ids,
+                [("ev-proj-dedup", "OK"), ("ev-proj-other", "OK"), ("ev-proj-keep", "OK")],
+            )
+
+        with self.subTest(case="multi_delegated_inspect_sheds_distinct_full_variants"):
+            self._fresh()
+            self.server.reply_done = True
+            self._envelope(f"{bid_meta}-b000-{'0' * 16}.json", [meta_ok])
+            self.assertEqual(self._run(force=True), _DONE)
+
+            d1_name = f"{bid_a}-b000-{'1' * 16}.json"
+            d2_name = f"{bid_b}-b000-{'2' * 16}.json"
+            d3_name = f"{bid_c}-b000-{'3' * 16}.json"
+            d1 = self._envelope(d1_name, [full_err_1], attempts=1)
+            d2 = self._envelope(d2_name, [full_err_2, ev_other], attempts=1)
+            d3 = self._envelope(d3_name, [full_err_2], attempts=1)
+
+            res = self._run(force=True)
+            self.assertEqual([p.name for p in res.delegate], [d1_name, d2_name])
+            self.assertFalse(d3.exists(), self._pending_names())
+            d1_rows = json.loads(d1.read_bytes())["rows"]
+            d2_rows = json.loads(d2.read_bytes())["rows"]
+            self.assertEqual([(r["event_id"], r["status"]) for r in d1_rows], [("ev-proj-dedup", "ERROR")])
+            self.assertEqual(json.loads(d1_rows[0]["content"]), {"text_bytes": 17})
+            self.assertNotIn("SECRET_ALPHA_BODY", d1.read_text(encoding="utf-8"))
+            self.assertEqual([(r["event_id"], r["status"]) for r in d2_rows], [("ev-proj-other", "OK")])
+            self.assertIn(d1_name, res.delegated_digests)
+            self.assertIn(d2_name, res.delegated_digests)
+
+        with self.subTest(case="shed_delegated_loop1_handles_unprojected_and_overwritten_delegate"):
+            self._fresh()
+            self.server.reply_done = True
+            self._envelope(f"{bid_meta}-b000-{'0' * 16}.json", [meta_ok])
+            self.assertEqual(self._run(force=True), _DONE)
+
+            p1 = self._envelope(f"{bid_a}-b000-{'1' * 16}.json", [full_err_1], attempts=1)
+            p2 = self._envelope(f"{bid_b}-b000-{'2' * 16}.json", [full_err_2], attempts=1)
+            runner = batch_exporter._Run(
+                [p1, p2],
+                self.dest,
+                self.cfg,
+                self.client,
+                enabled=True,
+                extract_destination=_extract,
+                deadline=self.clock.monotonic() + 60.0,
+                max_retry_age_s=60.0,
+                stats={},
+                force=True,
+                ignore_backoff=True,
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+                sleep=self.clock.sleep,
+                new_seal_id=batch_exporter._new_seal_id,
+            )
+            rec = runner._read_state(
+                batch_exporter.COMPLETED_FILENAME,
+                "completed",
+                batch_exporter.COMPLETED_VERSION,
+                batch_exporter._completed_problem,
+            )
+            runner._index(rec["batches"])
+            kept_del, waits = runner._shed_delegated_duplicates(
+                [p1, p2], frozenset(), frozenset(), everything=True
+            )
+            self.assertEqual([p.name for p in kept_del], [p1.name])
+            self.assertEqual(waits, frozenset())
+            self.assertFalse(p2.exists())
+
+            # Concurrent overwrite on p3 after _may_send (digest mismatch): Loop 1 sheds the
+            # matching projected row, keeps ev_keep, and does NOT forge a delegated_digests entry.
+            p1_proj = runner._project_metadata_only_row(full_err_1)
+            p1_over = self._envelope(f"{bid_a}-b000-{'4' * 16}.json", [p1_proj], attempts=1)
+            p3_over = self._envelope(
+                f"{bid_c}-b000-{'5' * 16}.json", [full_err_2, ev_keep], attempts=1
+            )
+            runner.delegated_digests[p1_over.name] = hashlib.sha256(
+                p1_over.read_bytes()
+            ).hexdigest()
+            runner.delegated_digests[p3_over.name] = "0" * 64  # stale digest from before overwrite
+            kept_over, _waits2 = runner._shed_delegated_duplicates(
+                [p1_over, p3_over], frozenset(), frozenset(), everything=True
+            )
+            self.assertEqual([p.name for p in kept_over], [p1_over.name, p3_over.name])
+            self.assertEqual(
+                [r["event_id"] for r in json.loads(p3_over.read_bytes())["rows"]],
+                ["ev-proj-keep"],
+            )
+            self.assertNotIn(p3_over.name, runner.delegated_digests)
+
+        with self.subTest(case="distinct_structural_corrections_not_false_positive_shed"):
+            self._fresh()
+            self.server.reply_done = True
+            self._envelope(f"{bid_meta}-b000-{'0' * 16}.json", [meta_ok])
+            self.assertEqual(self._run(force=True), _DONE)
+
+            d1_name = f"{bid_a}-b000-{'1' * 16}.json"
+            d2_name = f"{bid_b}-b000-{'2' * 16}.json"
+            d1 = self._envelope(d1_name, [full_err_1], attempts=1)
+            d2 = self._envelope(d2_name, [full_latency_change], attempts=1)
+
+            res1 = self._run(force=True)
+            # d1 is delegated; d2 has a distinct projected metadata_only row so it is NOT shed
+            # (deferred behind d1 for the same event_id, then delegated intact once d1 is sent).
+            self.assertEqual([p.name for p in res1.delegate], [d1_name])
+            self.assertTrue(d2.exists())
+            d1.unlink()
+            res2 = self._run(force=True)
+            self.assertEqual([p.name for p in res2.delegate], [d2_name])
+            d2_rows = json.loads(d2.read_bytes())["rows"]
+            self.assertEqual(len(d2_rows), 1)
+            self.assertEqual(json.loads(d2_rows[0]["latency_ms"]), {"total_ms": 999})
+            self.assertEqual(json.loads(d2_rows[0]["content"]), {"text_bytes": 17})
+            self.assertNotIn("SECRET_GAMMA_BODY", d2.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
