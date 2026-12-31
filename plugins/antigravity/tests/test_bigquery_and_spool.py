@@ -3574,6 +3574,218 @@ class RedactDiagnosticTests(unittest.TestCase):
             fallback = bigquery_rest.redact_diagnostic("err token=abcd1234567890 x")
         self.assertEqual(fallback, "err token=[REDACTED] x")
 
+    def test_diagnostic_without_sanitize_reads_each_part_of_a_quoted_secret(self) -> None:
+        """A shell joins strings and words that touch into one value, so all of them are
+        masked. The key of the next entry is no part of it, and neither is the end of a
+        contraction."""
+        red = "[REDACTED]"
+        for text, want in (
+            ("""password='S3cr3tVal1'"S3cr3tVal2" x""", f"password={red} x"),
+            ("""password: 'S3cr3tVal1'"S3cr3tVal2" x""", f"password={red} x"),
+            ("password='S3cr3tVal1'S3cr3tVal2== x", f"password={red} x"),
+            ("""password='!'"S3cr3tVal1" x""", f"password={red} x"),
+            ("password='!'S3cr3tVal1 x", f"password={red} x"),
+            ("""password=''"S3cr3tVal1" x""", f"password={red} x"),
+            ("""password='S3cr3tVal1'""'S3cr3tVal2' err="cut""", f'password={red} err="cut'),
+            # The value of the last key may start after the last quote.
+            ("""password='S3cr3tVal1'"S3cr3tVal2; token=" x""", f"password={red}"),
+            ("""password='S3cr3tVal1'"token"="S3cr3tVal2" x""", f"password={red} x"),
+            (
+                """password='S3cr3tVal1'"c"d&--api-key "S3cr3tVal2" x=1""",
+                f"password={red}&--api-key {red} x=1",
+            ),
+            ("""password="S3cr3tVal1"'ll stay""", f"password={red}'ll stay"),
+            # The word before the last quote is the value of `token`, not a key.
+            ("""--token '''token: S3cr3tVal1='3""", f"--token {red}"),
+            ("password='v1w token: S3cr3tVal1='3 x", f"password={red} x"),
+            (
+                "password='v1 token= api_key='S3cr3tVal1 y' x",
+                f"password={red} api_key={red} x",
+            ),
+            (
+                r"password='S3cr3tVal1 token:\n host='db1' x",
+                rf"password={red}\n host='db1' x",
+            ),
+            # The second string would end in front of a key in quotes.
+            (
+                """password='S3cr3tVal1'"a "host": "db1" x""",
+                f"""password={red}"a "host": "db1" x""",
+            ),
+        ):
+            self._assert_masked_alone(text, want)
+
+    def test_diagnostic_without_sanitize_finds_the_quote_that_opens_a_secret(self) -> None:
+        """A quote after a secret key may close a string that ends in this key, or open
+        the value. The value that it may open is masked, and JSON stays valid."""
+        red = "[REDACTED]"
+        for text, want in (
+            ("""token=" & api_key="v' password="+S3cr3tVal1" x""", f"token={red} x"),
+            (
+                'token=" ' + '& api_key="v' * 9 + ' password="S3cr3tVal1" x',
+                f"token={red} password={red} x",
+            ),
+            ('token=" & credentials=":740261:" x', f"token={red} x"),
+            (
+                """grep "token=" f; curl -d '{"a": 1}' a.com; mysql --password=".S3cr3tVal1" x""",
+                f"""grep "token=" f; curl -d '{{"a": 1}}' a.com; mysql --password={red} x""",
+            ),
+            ('password=" & token="password=""" x', f"password={red} x"),
+            ('password=" & token="password=" "" x', f'password={red} "" x'),
+            ('password=" & token="password="\'S3cr3tVal1\' x', f"password={red} x"),
+            # Only the quote of a string that is open around the value ends it.
+            (r'''\"token='S3cr3tVal1 \"''', rf'''\"token={red}\"'''),
+            (r"""echo \"token='S3cr3tVal1\",' x""", rf"""echo \"token={red} x"""),
+            (r"""echo \"token='S3cr3tVal1\"' x""", rf"""echo \"token={red} x"""),
+            (r"""echo \"token='\"}S3cr3tVal1' x""", rf"""echo \"token={red} x"""),
+            ("""token='S3cr3tVal1","' x""", f"token={red} x"),
+            # So does the one of JSON in JSON, but not one in the value.
+            (
+                r"""{"w": "[\"token='S3cr3tVal1\", \"it's x\"]", "k": 1}""",
+                rf"""{{"w": "[\"token={red}\", \"it's x\"]", "k": 1}}""",
+            ),
+            (
+                r"""{"w": "[\"token='S3cr3tVal1 S3cr3tVal2\", \"it's x\"]", "k": 1}""",
+                rf"""{{"w": "[\"token={red}\", \"it's x\"]", "k": 1}}""",
+            ),
+            (
+                r"""{"c": "5\" token='S3cr3tVal1\", \"S3cr3tVal2' x", "k": 1}""",
+                rf"""{{"c": "5\" token={red} x", "k": 1}}""",
+            ),
+            (
+                r"""{"c": "5\" token='{\"a\": \"S3cr3tVal1\", \"b\": \"S3cr3tVal2\"}' x", "k": 1}""",
+                rf"""{{"c": "5\" token={red} x", "k": 1}}""",
+            ),
+            # An apostrophe in the string of the next secret does not end the value.
+            ("""token=' & password="it's S3cr3tVal1" x""", f"token={red} x"),
+            ("""token=" & password='5" S3cr3tVal1' x""", f"token={red} x"),
+            (r'''"token=\'"S3cr3tVal1" x''', f'"token={red}'),
+            (r'''"password=\'"S3cr3tVal1", "b"''', f'"password={red}'),
+            (r"""\"token='\"\","\":S3cr3tVal1' x""", rf"""\"token={red} x"""),
+            ("""password='token="S3cr3tVal1' a"b""", f"""password={red} a"b"""),
+            # So does the end of the text, after any backslashes.
+            ("token=\\\\\\", "token=\\\\\\"),
+            ("--token ' S3cr3tVal1\\\n --host b", f"--token {red}\\ --host b"),
+            # Bare credentials may be the name of something else.
+            ("credentials=x_token= S3cr3tVal1 x", f"credentials=x_token={red} x"),
+            ("credentials=--api-key S3cr3tVal1 x", f"credentials=--api-key {red} x"),
+            ('{"msg": "token=db.password=", "k": 1}', f'{{"msg": "token={red}", "k": 1}}'),
+            ('{"msg": "token=db.password="}', f'{{"msg": "token={red}"}}'),
+        ):
+            self._assert_masked_alone(text, want)
+        # Each of these quotes comes after a key, and the next one opens a value too.
+        text = "grep 'password=' f; mysql --password ' v --token ' +S3cr3tVal1' x"
+        start, end = text.index("' f"), text.index(" v --token")
+        self.assertEqual(
+            bigquery_rest._diag_end_after_key_text(text, start, end, 0, {}), len(text) - 2
+        )
+        self._assert_masked_alone(text, f"grep 'password={red} x")
+
+    def test_standalone_diagnostic_list_flags_bundles_and_joined_quotes(self) -> None:
+        """Standalone fallback redaction handles consecutive list flags, wrapped and
+        swapped credentials bundles, JSON documents, joined quotes, and 48 KB '' runs."""
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            for raw, want in (
+                (
+                    "['--password', '--token', 'S3cr3tTok1', '--host', 'db1']",
+                    "['--password', '--token', '[REDACTED]', '--host', 'db1']",
+                ),
+                (
+                    "['app', '--credentials', 'S3cr3tTok1', '--host', 'db1']",
+                    "['app', '--credentials', '[REDACTED]', '--host', 'db1']",
+                ),
+                (
+                    "['app', '--passphrase', 'S3cr3tTok1', '--host', 'db1']",
+                    "['app', '--passphrase', '[REDACTED]', '--host', 'db1']",
+                ),
+                (
+                    "['mysql', '--password', 'hunter2_secret'",
+                    "['mysql', '--password', '[REDACTED]'",
+                ),
+                (
+                    "add_argument('--password', '-p')",
+                    "add_argument('--password', '-p')",
+                ),
+                (
+                    '--password="v1Sec"tail|grep keep_ok',
+                    "--password=[REDACTED]|grep keep_ok",
+                ),
+                (
+                    '--password="v1Sec"tail>out.txt',
+                    "--password=[REDACTED]>out.txt",
+                ),
+            ):
+                out = bigquery_rest.redact_diagnostic(raw, 0)
+                self.assertEqual(out, want)
+                self.assertEqual(bigquery_rest.redact_diagnostic(out, 0), out)
+
+            for mapping_val in ('""S3cr3t1', '"{}"S3cr3t1', '"  "S3cr3t1'):
+                enc = json.dumps({"c": f"tr -d '\"' f\napi_key: {mapping_val} host=db1", "k": 1})
+                out_map = bigquery_rest.redact_diagnostic(enc, 0)
+                self.assertNotIn("S3cr3t1", out_map)
+                self.assertIn("host=db1", json.loads(out_map)["c"])
+
+            for bundle in (
+                "credentials: 'password=\"don't print BLUEBIRD\"\notp=\"1234",
+                "credentials: 'password=\"don't print BLUEBIRD\"\r\notp=\"1234",
+                "credentials: \"password='5\" print BLUEBIRD' otp='1234",
+                "credentials: 'password=\"don't print BLUEBIRD",
+            ):
+                body = json.dumps(
+                    {"error": {"code": 403, "message": bundle, "status": "PERMISSION_DENIED"}}
+                )
+                err = bigquery_rest.format_api_error(403, body)
+                self.assertNotIn("BLUEBIRD", err)
+                self.assertNotIn("1234", err)
+
+            doc = json.dumps(
+                {
+                    "stderr": "credentials: 'password=\"don't print BLUEBIRD\" otp=\"1234",
+                    "note": "it's fine",
+                    "cmd": "API_KEY='.S3cr3tTail' ./run",
+                    "rc": 1,
+                }
+            )
+            parsed_doc = json.loads(bigquery_rest.redact_diagnostic(doc, 0))
+            self.assertNotIn("BLUEBIRD", parsed_doc["stderr"])
+            self.assertNotIn("1234", parsed_doc["stderr"])
+            self.assertEqual(parsed_doc["note"], "it's fine")
+            self.assertNotIn("S3cr3tTail", parsed_doc["cmd"])
+            self.assertIn("./run", parsed_doc["cmd"])
+            self.assertEqual(parsed_doc["rc"], 1)
+
+            joined_doc = json.dumps(
+                {"command": """mysql --password="it's"'"S3cr3tTail' -h db""", "rc": 1}
+            )
+            parsed_joined = json.loads(bigquery_rest.redact_diagnostic(joined_doc, 0))
+            self.assertEqual(parsed_joined["command"], "mysql --password=[REDACTED] -h db")
+
+            shlex_cmd = (
+                'grep \'token=\' app.log; echo "done"; PASSWORD='
+                + shlex.quote("Zq7Kx9'S3cr3tTail")
+                + " ./run.sh"
+            )
+            out_shlex = bigquery_rest.redact_diagnostic(shlex_cmd, 0)
+            self.assertNotIn("Zq7Kx9", out_shlex)
+            self.assertNotIn("S3cr3tTail", out_shlex)
+            self.assertIn("./run.sh", out_shlex)
+
+            sq_json = json.dumps({"c": 'password="S3cr3t1"' + "''" * 24000})
+            t0 = time.process_time()
+            out_sq = bigquery_rest.redact_diagnostic(sq_json, 0)
+            spent = time.process_time() - t0
+            self.assertNotIn("S3cr3t1", out_sq)
+            self.assertLess(spent, 0.5)
+
+    def _assert_masked_alone(self, text: str, want: str) -> None:
+        """Checks that `text` is redacted to `want` when sanitize.py cannot be loaded,
+        but for quotes around a marker, and that a second pass changes nothing."""
+        with self.subTest(case=text), mock.patch.object(
+            bigquery_rest, "_import_sibling", return_value=None
+        ):
+            once = bigquery_rest.redact_diagnostic(text, 0)
+            self.assertEqual(re.sub(r"""(["'])(\[REDACTED\])\1""", r"\2", once), want)
+            self.assertEqual(bigquery_rest.redact_diagnostic(once, 0), once)
+
     def test_redact_diagnostic_fails_closed_when_only_diag_sanitizer_fails(
         self,
     ) -> None:
@@ -6400,6 +6612,84 @@ class RedactDiagnosticTests(unittest.TestCase):
         self._assert_diag_cases(
             [(raw, san, san if fb is None else fb) for raw, san, fb in cases],
             ("my_secret_999",),
+        )
+
+    def test_redact_diagnostic_issue265_r2_parity_and_list_flags(self) -> None:
+        """Standalone fallback and sanitize parity for clipped bundles, list flags, and empty quotes."""
+        bundles = (
+            """credentials: 'password="don't print BLUEBIRD" otp="1234""",
+            """credentials: 'password="don't print BLUEBIRD" otp="1234"'""",
+            "credentials:\n'password=\"don't print BLUEBIRD\" otp=\"1234",
+            "credentials: 'password=\"don't print BLUEBIRD\"\notp=\"1234",
+        )
+        for raw in bundles:
+            san_err = bigquery_rest.format_api_error(403, raw)
+            self.assertNotIn("BLUEBIRD", san_err)
+            self.assertNotIn("1234", san_err)
+            with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+                fb_err = bigquery_rest.format_api_error(403, raw)
+                self.assertNotIn("BLUEBIRD", fb_err)
+                self.assertNotIn("1234", fb_err)
+                fb_diag = bigquery_rest.redact_diagnostic(raw, 0)
+                self.assertNotIn("BLUEBIRD", fb_diag)
+                self.assertNotIn("1234", fb_diag)
+                self.assertEqual(bigquery_rest.redact_diagnostic(fb_diag, 0), fb_diag)
+
+        cases = [
+            (
+                """tr -d ':"' f; password='val1_secret", "val2_secret", "z_tail' host=db1""",
+                """tr -d ':"' f; password=[REDACTED] host=db1""",
+                """tr -d ':"' f; password='[REDACTED]' host=db1""",
+            ),
+            (
+                """tr -d ':"' f; password='val1_secret", "val2_secret' host=db1""",
+                """tr -d ':"' f; password=[REDACTED] host=db1""",
+                """tr -d ':"' f; password='[REDACTED]' host=db1""",
+            ),
+            (
+                """grep "token=" f; password=''"val1_secret" host=db1""",
+                """grep "token=[REDACTED]; password=[REDACTED] host=db1""",
+                """grep "token=" f; password=[REDACTED] host=db1""",
+            ),
+            (
+                """grep "token=" f; password=""val1_secret host=db1""",
+                """grep "token=[REDACTED]; password=[REDACTED] host=db1""",
+                """grep "token=" f; password=[REDACTED] host=db1""",
+            ),
+            (
+                """password=' & --password=''"val1_secret" host=db1""",
+                """password=[REDACTED] host=db1""",
+                None,
+            ),
+            (
+                '{"cmd": "token=\\" & api_key=\\"v1\' password=\\"\\"\'val1_secret\' host=db1", "k": 1}',
+                '{"cmd": "token=[REDACTED] host=db1", "k": 1}',
+                None,
+            ),
+            (
+                """IFS='=' password=''val1_secret host=db1""",
+                """IFS='=' password=[REDACTED] host=db1""",
+                None,
+            ),
+            (
+                "Command '['mysql', '--password', 'val1_secret', '--host', 'db1']' returned 1.",
+                "Command '['mysql', '--password', '[REDACTED]', '--host', 'db1']' returned 1.",
+                None,
+            ),
+            (
+                """--password="val1_secret"tail&&echo keep_ok""",
+                """--password=[REDACTED]&&echo keep_ok""",
+                None,
+            ),
+            (
+                '''Command '['mysql', '--password="val1_secret"', '']' returned 1.''',
+                '''Command '['mysql', '--password=[REDACTED]', '']' returned 1.''',
+                '''Command '['mysql', '--password="[REDACTED]"', '']' returned 1.''',
+            ),
+        ]
+        self._assert_diag_cases(
+            [(raw, san, san if fb is None else fb) for raw, san, fb in cases],
+            ("val1_secret",),
         )
 
 
