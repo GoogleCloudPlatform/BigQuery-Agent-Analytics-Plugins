@@ -1143,14 +1143,20 @@ class _HookCall:
         return self.end_key or self.start_key or ()
 
 
+def _tool_compat_key(name: str) -> str:
+    if not name or name == "unknown":
+        return ""
+    if name in ("view_file", "read_file"):
+        return "read_file"
+    return name
+
+
 def _tools_compatible(a: str, b: str) -> bool:
-    if not a or a == "unknown" or not b or b == "unknown":
+    ka = _tool_compat_key(a)
+    kb = _tool_compat_key(b)
+    if not ka or not kb:
         return True
-    if a == b:
-        return True
-    if {a, b} == {"view_file", "read_file"}:
-        return True
-    return False
+    return ka == kb
 
 
 def _turn_start_min_sec(call: _HookCall) -> float:
@@ -1251,15 +1257,16 @@ def _call_matches_tx_step(
 
 
 def _is_concurrent_sibling(earlier: _HookCall, later: _HookCall) -> bool:
-    """True when two same-invocation calls at the same step overlap in flight."""
+    """True when two same-invocation calls at the same step overlap in flight
+    or represent distinct parallel-batch siblings."""
     if not (earlier.inv and later.inv and earlier.inv == later.inv):
         return False
     if earlier.end_key is None:
         return True
     earlier_end = float(earlier.end_key[0])
-    if later.start_key is not None:
-        return float(later.start_key[0]) <= earlier_end + 1e-9
-    if later.end_key is not None and float(later.end_key[0]) <= earlier_end + 1e-9:
+    if later.start_key is not None and float(later.start_key[0]) <= earlier_end + 1e-9:
+        return True
+    if later.start_key is None and later.end_key is not None and float(later.end_key[0]) <= earlier_end + 1e-9:
         return True
     if (
         earlier.tool_call_id
@@ -1297,25 +1304,71 @@ class _StepCallIndex:
             for c in calls
         ]
         next_ats: list[float | None] = [None] * n
-        for i in range(n):
-            c_i = calls[i]
-            stop_j = next_diff_inv[i]
-            if not c_i.inv:
-                next_ats[i] = calls[i + 1].max_at if i + 1 < n else None
+        run_start = 0
+        while run_start < n:
+            c_head = calls[run_start]
+            if not c_head.inv:
+                next_ats[run_start] = calls[run_start + 1].max_at if run_start + 1 < n else None
+                run_start += 1
                 continue
-            if c_i.end_key is None:
-                next_ats[i] = calls[stop_j].max_at if stop_j < n else None
-                continue
-            e_end = float(c_i.end_key[0])
-            j_start = bisect.bisect_right(first_ts, e_end + 1e-9, i + 1, stop_j)
-            found_at: float | None = None
-            for j in range(j_start, stop_j):
-                if not _is_concurrent_sibling(c_i, calls[j]):
-                    found_at = calls[j].max_at
-                    break
-            if found_at is None and stop_j < n:
-                found_at = calls[stop_j].max_at
-            next_ats[i] = found_at
+            stop_j = next_diff_inv[run_start]
+            run_by_tk_cid: dict[tuple[str, str], list[int]] = {}
+            run_by_tk: dict[str, list[int]] = {}
+            run_by_cid: dict[str, list[int]] = {}
+            run_all: list[int] = []
+            for j in range(run_start, stop_j):
+                cj = calls[j]
+                tk_j = _tool_compat_key(cj.tool_name)
+                cid_j = cj.tool_call_id
+                run_by_tk_cid.setdefault((tk_j, cid_j), []).append(j)
+                run_by_tk.setdefault(tk_j, []).append(j)
+                run_by_cid.setdefault(cid_j, []).append(j)
+                run_all.append(j)
+            for i in range(run_start, stop_j):
+                c_i = calls[i]
+                if c_i.end_key is None:
+                    next_ats[i] = calls[stop_j].max_at if stop_j < n else None
+                    continue
+                e_end = float(c_i.end_key[0])
+                j_start = bisect.bisect_right(first_ts, e_end + 1e-9, i + 1, stop_j)
+                tk_i = _tool_compat_key(c_i.tool_name)
+                cid_i = c_i.tool_call_id
+                cand_lists: list[list[int]] = []
+                if not tk_i and not cid_i:
+                    cand_lists.append(run_all)
+                elif tk_i and not cid_i:
+                    for tk_q in (tk_i, ""):
+                        lst_q = run_by_tk.get(tk_q)
+                        if lst_q:
+                            cand_lists.append(lst_q)
+                elif not tk_i and cid_i:
+                    for cid_q in (cid_i, ""):
+                        lst_q = run_by_cid.get(cid_q)
+                        if lst_q:
+                            cand_lists.append(lst_q)
+                else:
+                    for pair_q in ((tk_i, cid_i), (tk_i, ""), ("", cid_i), ("", "")):
+                        lst_q = run_by_tk_cid.get(pair_q)
+                        if lst_q:
+                            cand_lists.append(lst_q)
+                best_j: int | None = None
+                for lst_q in cand_lists:
+                    pos_q = bisect.bisect_left(lst_q, j_start)
+                    while pos_q < len(lst_q):
+                        cand_j = lst_q[pos_q]
+                        if best_j is not None and cand_j >= best_j:
+                            break
+                        if not _is_concurrent_sibling(c_i, calls[cand_j]):
+                            best_j = cand_j
+                            break
+                        pos_q += 1
+                if best_j is not None:
+                    next_ats[i] = calls[best_j].max_at
+                elif stop_j < n:
+                    next_ats[i] = calls[stop_j].max_at
+                else:
+                    next_ats[i] = None
+            run_start = stop_j
         self.next_ats = next_ats
 
         turn_req = [_turn_start_min_sec(c) for c in calls]
@@ -1744,15 +1797,80 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     active_order: dict[int, int] = {}
     active_popped: set[int] = set()
     active_seq = 0
-    unpassed_by_step_inv: dict[int, dict[str, list[_HookCall]]] = {}
+    unpassed_by_step_inv: dict[int, dict[str, dict[tuple[str, str], list[_HookCall]]]] = {}
+    unpassed_tks_by_step_inv: dict[tuple[int, str], dict[str, set[str]]] = {}
+    unpassed_cids_by_step_inv: dict[tuple[int, str], dict[str, set[str]]] = {}
     step_last_other_inv: dict[int, list[tuple[str, float]]] = {}
-    step_last_closed_inv: dict[tuple[int, str], float] = {}
+    # Closed-call max trackers per (step, inv) keyed by compatibility buckets;
+    # each entry stores (latest_end_at, running_max_at, prev_end_at, prev_max_at).
+    closed_by_tk_cid: dict[tuple[int, str, str, str], tuple[float, float, float, float]] = {}
+    closed_by_tk: dict[tuple[int, str, str], tuple[float, float, float, float]] = {}
+    closed_by_cid: dict[tuple[int, str, str], tuple[float, float, float, float]] = {}
+    closed_any: dict[tuple[int, str], tuple[float, float, float, float]] = {}
     hook_llms_by_inv: dict[str, list[tuple[int, tuple[Any, ...], int]]] = {}
     placed: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     tx_steps: list[tuple[tuple[Any, ...], int, str, bool, bool, dict[str, Any], _HookCall | None]] = []
     provisional_calls: list[_HookCall] = []
     failure_overrides: list[tuple[tuple[Any, ...], str, str, str, dict[str, Any]]] = []
     last_hook_at = 0.0
+
+    def _note_unpassed(step_num: int, call_inv: str, call: _HookCall) -> None:
+        tk = _tool_compat_key(call.tool_name)
+        cid = call.tool_call_id
+        by_inv = unpassed_by_step_inv.setdefault(step_num, {})
+        buckets = by_inv.setdefault(call_inv, {})
+        buckets.setdefault((tk, cid), []).append(call)
+        si_key = (step_num, call_inv)
+        unpassed_tks_by_step_inv.setdefault(si_key, {}).setdefault(tk, set()).add(cid)
+        unpassed_cids_by_step_inv.setdefault(si_key, {}).setdefault(cid, set()).add(tk)
+
+    def _update_closed_bucket(
+        store: dict[Any, tuple[float, float, float, float]],
+        b_key: Any,
+        end_at: float,
+        max_at: float,
+    ) -> None:
+        prev = store.get(b_key)
+        if prev is None:
+            store[b_key] = (end_at, max_at, 0.0, 0.0)
+            return
+        cur_end, cur_max, prev_end, prev_max = prev
+        if end_at > cur_end + 1e-9:
+            new_max = max_at if max_at >= cur_max else cur_max
+            store[b_key] = (end_at, new_max, cur_end, cur_max)
+        elif abs(end_at - cur_end) <= 1e-9:
+            new_max = max_at if max_at >= cur_max else cur_max
+            store[b_key] = (cur_end, new_max, prev_end, prev_max)
+        else:
+            new_cur_max = max_at if max_at >= cur_max else cur_max
+            new_prev_max = max_at if max_at >= prev_max else prev_max
+            new_prev_end = end_at if end_at > prev_end else prev_end
+            store[b_key] = (cur_end, new_cur_max, new_prev_end, new_prev_max)
+
+    def _note_closed_inv(step_num: int, call_inv: str, call: _HookCall) -> None:
+        if not call_inv or call.end_key is None:
+            return
+        end_at = float(call.end_key[0])
+        max_at = call.max_at
+        tk = _tool_compat_key(call.tool_name)
+        cid = call.tool_call_id
+        _update_closed_bucket(closed_by_tk_cid, (step_num, call_inv, tk, cid), end_at, max_at)
+        _update_closed_bucket(closed_by_tk, (step_num, call_inv, tk), end_at, max_at)
+        _update_closed_bucket(closed_by_cid, (step_num, call_inv, cid), end_at, max_at)
+        _update_closed_bucket(closed_any, (step_num, call_inv), end_at, max_at)
+
+    def _read_closed_bucket(
+        entry: tuple[float, float, float, float] | None,
+        cur_at: float,
+    ) -> float:
+        if entry is None:
+            return 0.0
+        cur_end, cur_max, prev_end, prev_max = entry
+        if cur_end > 0.0 and cur_end + 1e-9 < cur_at:
+            return cur_max
+        if prev_end > 0.0 and prev_end + 1e-9 < cur_at:
+            return prev_max
+        return 0.0
 
     def _note_step_inv_max(step_num: int, call_inv: str, max_at: float) -> None:
         rec = step_last_other_inv.setdefault(step_num, [])
@@ -1772,29 +1890,86 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         *,
         has_start: bool,
         cur_at: float,
+        cur_tool: str = "",
+        cur_cid: str = "",
     ) -> None:
         by_inv = unpassed_by_step_inv.get(step_num)
         if not by_inv:
             return
+        cur_tk = _tool_compat_key(cur_tool)
         for other_inv in list(by_inv.keys()):
             if cur_inv and other_inv == cur_inv:
                 if has_start:
-                    kept: list[_HookCall] = []
-                    for old_c in by_inv[other_inv]:
-                        if (
-                            old_c.end_key is not None
-                            and float(old_c.end_key[0]) + 1e-9 < cur_at
-                        ):
-                            old_c.passed = True
-                        else:
-                            kept.append(old_c)
-                    if kept:
-                        by_inv[other_inv] = kept
+                    buckets = by_inv[other_inv]
+                    si_key = (step_num, other_inv)
+                    tk_idx = unpassed_tks_by_step_inv.get(si_key, {})
+                    cid_idx = unpassed_cids_by_step_inv.get(si_key, {})
+                    cand_keys: list[tuple[str, str]] = []
+                    if not cur_tk and not cur_cid:
+                        cand_keys = list(buckets.keys())
+                    elif cur_tk and not cur_cid:
+                        for tk_q in (cur_tk, ""):
+                            for cid_q in list(tk_idx.get(tk_q, ())):
+                                cand_keys.append((tk_q, cid_q))
+                    elif not cur_tk and cur_cid:
+                        for cid_q in (cur_cid, ""):
+                            for tk_q in list(cid_idx.get(cid_q, ())):
+                                cand_keys.append((tk_q, cid_q))
                     else:
+                        for pair_q in ((cur_tk, cur_cid), (cur_tk, ""), ("", cur_cid), ("", "")):
+                            if pair_q in buckets:
+                                cand_keys.append(pair_q)
+                    for b_key in cand_keys:
+                        lst_b = buckets.get(b_key)
+                        if not lst_b:
+                            continue
+                        kept: list[_HookCall] = []
+                        for old_c in lst_b:
+                            is_parallel_sib = (
+                                bool(
+                                    cur_cid
+                                    and old_c.tool_call_id
+                                    and cur_cid != old_c.tool_call_id
+                                )
+                                or bool(
+                                    cur_tk
+                                    and _tool_compat_key(old_c.tool_name)
+                                    and cur_tk != _tool_compat_key(old_c.tool_name)
+                                )
+                            )
+                            if (
+                                not is_parallel_sib
+                                and old_c.end_key is not None
+                                and float(old_c.end_key[0]) + 1e-9 < cur_at
+                            ):
+                                old_c.passed = True
+                            else:
+                                kept.append(old_c)
+                        if kept:
+                            buckets[b_key] = kept
+                        else:
+                            del buckets[b_key]
+                            tk_b, cid_b = b_key
+                            if tk_b in tk_idx:
+                                tk_idx[tk_b].discard(cid_b)
+                                if not tk_idx[tk_b]:
+                                    del tk_idx[tk_b]
+                            if cid_b in cid_idx:
+                                cid_idx[cid_b].discard(tk_b)
+                                if not cid_idx[cid_b]:
+                                    del cid_idx[cid_b]
+                    if not buckets:
                         del by_inv[other_inv]
+                        unpassed_tks_by_step_inv.pop(si_key, None)
+                        unpassed_cids_by_step_inv.pop(si_key, None)
                 continue
-            for old_c in by_inv.pop(other_inv):
-                old_c.passed = True
+            popped_buckets = by_inv.pop(other_inv)
+            si_other = (step_num, other_inv)
+            unpassed_tks_by_step_inv.pop(si_other, None)
+            unpassed_cids_by_step_inv.pop(si_other, None)
+            for lst_b in popped_buckets.values():
+                for old_c in lst_b:
+                    old_c.passed = True
 
     def _earlier_non_concurrent_end(
         step_num: int,
@@ -1812,32 +1987,38 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     other_end = r_at
         same_end = 0.0
         if cur_inv:
-            if has_start:
-                closed_at = step_last_closed_inv.get((step_num, cur_inv), 0.0)
-                if closed_at > 0.0 and closed_at + 1e-9 < cur_at:
-                    same_end = closed_at
+            cur_tk = _tool_compat_key(cur_tool)
+            if not cur_tk and not cur_cid:
+                same_end = _read_closed_bucket(
+                    closed_any.get((step_num, cur_inv)), cur_at
+                )
+            elif cur_tk and not cur_cid:
+                for tk_q in (cur_tk, ""):
+                    v = _read_closed_bucket(
+                        closed_by_tk.get((step_num, cur_inv, tk_q)), cur_at
+                    )
+                    if v > same_end:
+                        same_end = v
+            elif not cur_tk and cur_cid:
+                for cid_q in (cur_cid, ""):
+                    v = _read_closed_bucket(
+                        closed_by_cid.get((step_num, cur_inv, cid_q)), cur_at
+                    )
+                    if v > same_end:
+                        same_end = v
             else:
-                step_calls_e = calls_by_step.get(step_num, ())
-                for prev_c in reversed(step_calls_e):
-                    if prev_c.inv != cur_inv:
-                        break
-                    if prev_c.end_key is None:
-                        continue
-                    prev_end = float(prev_c.end_key[0])
-                    if prev_end + 1e-9 >= cur_at:
-                        continue
-                    if cur_cid and prev_c.tool_call_id and cur_cid != prev_c.tool_call_id:
-                        continue
-                    if (
-                        cur_tool
-                        and cur_tool != "unknown"
-                        and prev_c.tool_name
-                        and prev_c.tool_name != "unknown"
-                        and not _tools_compatible(prev_c.tool_name, cur_tool)
-                    ):
-                        continue
-                    same_end = prev_c.max_at
-                    break
+                for tk_q, cid_q in (
+                    (cur_tk, cur_cid),
+                    (cur_tk, ""),
+                    ("", cur_cid),
+                    ("", ""),
+                ):
+                    v = _read_closed_bucket(
+                        closed_by_tk_cid.get((step_num, cur_inv, tk_q, cid_q)),
+                        cur_at,
+                    )
+                    if v > same_end:
+                        same_end = v
         return other_end if other_end >= same_end else same_end
 
     def _push_active(step_num: int, call: _HookCall, is_started: bool) -> None:
@@ -2014,10 +2195,16 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     cur.tool_name = tool_name
                 if tool_call_id and not cur.tool_call_id:
                     cur.tool_call_id = tool_call_id
+                _note_closed_inv(step, cur.inv or inv, cur)
                 _note_step_inv_max(step, cur.inv or inv, cur.max_at)
             else:
                 _mark_non_concurrent_passed(
-                    step, inv, has_start=True, cur_at=float(key[0])
+                    step,
+                    inv,
+                    has_start=True,
+                    cur_at=float(key[0]),
+                    cur_tool=tool_name,
+                    cur_cid=tool_call_id,
                 )
                 step_calls = calls_by_step.setdefault(step, [])
                 earlier_end = _earlier_non_concurrent_end(
@@ -2047,7 +2234,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 )
                 step_calls.append(new_c)
                 _push_active(step, new_c, True)
-                unpassed_by_step_inv.setdefault(step, {}).setdefault(inv, []).append(new_c)
+                _note_unpassed(step, inv, new_c)
                 _note_step_inv_max(step, inv, new_c.max_at)
             last_hook_at = max(last_hook_at, float(key[0]))
             placed.append((key, row))
@@ -2084,14 +2271,16 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     cur.inv = inv
                 provisional_calls.append(cur)
                 eff_inv_c = cur.inv or inv
-                if eff_inv_c:
-                    prev_cl = step_last_closed_inv.get((step, eff_inv_c), 0.0)
-                    if float(key[0]) > prev_cl:
-                        step_last_closed_inv[(step, eff_inv_c)] = float(key[0])
+                _note_closed_inv(step, eff_inv_c, cur)
                 _note_step_inv_max(step, eff_inv_c, cur.max_at)
             else:
                 _mark_non_concurrent_passed(
-                    step, inv, has_start=False, cur_at=float(key[0])
+                    step,
+                    inv,
+                    has_start=False,
+                    cur_at=float(key[0]),
+                    cur_tool=tool_name,
+                    cur_cid=tool_call_id,
                 )
                 step_calls = calls_by_step.setdefault(step, [])
                 earlier_end = _earlier_non_concurrent_end(
@@ -2125,11 +2314,8 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 step_calls.append(new_c)
                 provisional_calls.append(new_c)
                 _push_active(step, new_c, False)
-                unpassed_by_step_inv.setdefault(step, {}).setdefault(inv, []).append(new_c)
-                if inv:
-                    prev_cl = step_last_closed_inv.get((step, inv), 0.0)
-                    if float(key[0]) > prev_cl:
-                        step_last_closed_inv[(step, inv)] = float(key[0])
+                _note_unpassed(step, inv, new_c)
+                _note_closed_inv(step, inv, new_c)
                 _note_step_inv_max(step, inv, new_c.max_at)
             last_hook_at = max(last_hook_at, float(key[0]))
             continue

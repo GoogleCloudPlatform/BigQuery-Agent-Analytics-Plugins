@@ -977,7 +977,7 @@ def step_matches_tool_meta(
       and meta_id not in other_declared_ids
   )
   unique_turn_id = bool(
-      same_turn
+      proven_same_turn
       and not unnumbered_bleed
       and (id_proven or slot_id_unique)
   )

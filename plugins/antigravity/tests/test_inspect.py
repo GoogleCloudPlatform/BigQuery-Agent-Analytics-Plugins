@@ -6452,6 +6452,90 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
         comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
         self.assertEqual(len(comps), n)
 
+    def test_sequential_same_turn_parallel_siblings_with_starts_reconcile_in_timeline(
+        self,
+    ) -> None:
+        """Sequential started parallel siblings sharing a coarse step timestamp reconcile cleanly."""
+        import trace_inspector as ti
+
+        def _mk(
+            ts: float,
+            et: str,
+            inv: str,
+            span: str,
+            step: int | None,
+            tool: str,
+            cid: str,
+            *,
+            prov: bool = False,
+        ) -> tuple[tuple[object, ...], dict[str, object]]:
+            attrs: dict[str, object] = {}
+            if step is not None:
+                attrs["step_index"] = step
+            if tool:
+                attrs["tool_name"] = tool
+            if cid:
+                attrs["tool_call_id"] = cid
+            if prov:
+                attrs["transcript_pending"] = True
+            return (
+                (ts, "f", int(ts * 1000)),
+                {
+                    "event_type": et,
+                    "invocation_id": inv,
+                    "span_id": span,
+                    "status": "OK",
+                    "attributes": json.dumps(attrs),
+                    "content": json.dumps({"tool": tool, "tool_call_id": cid}),
+                },
+            )
+
+        cases = (
+            ("distinct_ids_diff_tools", "run_command", "c1", "view_file", "c2"),
+            ("distinct_ids_same_tool", "run_command", "c1", "run_command", "c2"),
+            ("idless_incompatible_tools", "run_command", "", "view_file", ""),
+        )
+        for label, t1, id1, t2, id2 in cases:
+            with self.subTest(case=label):
+                items = [
+                    _mk(9.0, "INVOCATION_STARTING", "inv-1", "i1", None, "", ""),
+                    _mk(10.1, "TOOL_STARTING", "inv-1", "sp-1", 5, t1, id1),
+                    _mk(11.2, "TOOL_COMPLETED", "inv-1", "sp-1", 5, t1, id1, prov=True),
+                    _mk(11.3, "TOOL_STARTING", "inv-1", "sp-2", 5, t2, id2),
+                    _mk(11.4, "TOOL_COMPLETED", "inv-1", "sp-2", 5, t2, id2, prov=True),
+                    _mk(10.0, "TOOL_COMPLETED", "inv-1", "tx-1", 5, t1, ""),
+                    _mk(10.0, "TOOL_COMPLETED", "inv-1", "tx-2", 5, t2, ""),
+                ]
+                out = ti._timeline(items)
+                comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+                self.assertEqual(len(comps), 2)
+                self.assertTrue(
+                    all(
+                        not json.loads(str(r["attributes"])).get("transcript_pending")
+                        for r in comps
+                    )
+                )
+
+        # Negative control: same-tool ID-less sequential retry still keeps earlier_end_at.
+        retry_items = [
+            _mk(9.0, "INVOCATION_STARTING", "inv-1", "i1", None, "", ""),
+            _mk(10.1, "TOOL_STARTING", "inv-1", "sp-1", 5, "run_command", ""),
+            _mk(11.2, "TOOL_COMPLETED", "inv-1", "sp-1", 5, "run_command", "", prov=True),
+            _mk(11.3, "TOOL_STARTING", "inv-1", "sp-2", 5, "run_command", ""),
+            _mk(11.4, "TOOL_COMPLETED", "inv-1", "sp-2", 5, "run_command", "", prov=True),
+            _mk(10.0, "TOOL_COMPLETED", "inv-1", "tx-1", 5, "run_command", ""),
+        ]
+        retry_out = ti._timeline(retry_items)
+        retry_comps = [r for r in retry_out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(retry_comps), 2)
+        retry_prov = [
+            r
+            for r in retry_comps
+            if json.loads(str(r["attributes"])).get("transcript_pending")
+        ]
+        self.assertEqual(len(retry_prov), 1)
+        self.assertEqual(retry_prov[0]["span_id"], "sp-2")
+
 
 if __name__ == "__main__":
     unittest.main()
