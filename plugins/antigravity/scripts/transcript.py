@@ -673,7 +673,7 @@ def _planner_slot_with_step_key(
       if (
           isinstance(s_idx, int)
           and not isinstance(s_idx, bool)
-          and best_p < s_idx < step_idx
+          and best_p < s_idx <= step_idx
       ):
         pos += 1
   has_hint = bool(
@@ -727,6 +727,39 @@ def _planner_slot_for_step(
   return best_calls, pos
 
 
+def tool_step_signature(
+    step: Mapping[str, Any], *, privacy_mode: str | None = "full"
+) -> str:
+  """Returns a bounded, privacy-aware signature for a transcript tool step.
+
+  Under ``metadata_only``, only structural metadata and UTF-8 byte counts are
+  hashed (prefix ``m:``) so no content or error text digest persists on disk.
+  Under ``full`` (default), content and error text are also hashed (prefix
+  ``f:``) to distinguish reused step indices with identical metadata.
+  """
+  stype = str(step.get("type") or "").strip().upper()
+  sstatus = str(step.get("status") or "").strip().upper()
+  exp_name, exp_cid = _step_tool_identity(step)
+  exit_code = _structured_exit_code(step)
+  err_code = str(step.get("error_code") or "")
+  created_at = str(step.get("created_at") or "")
+  raw_content = str(step.get("content") or "")
+  raw_err = str(step.get("error") or "")
+  content_bytes = len(raw_content.encode("utf-8", errors="replace"))
+  err_bytes = len(raw_err.encode("utf-8", errors="replace"))
+  ec_str = "" if exit_code is None else str(exit_code)
+  meta_part = (
+      f"{stype}\0{sstatus}\0{exp_name.lower()}\0{exp_cid}\0"
+      f"{ec_str}\0{err_code}\0{created_at}\0{content_bytes}\0{err_bytes}"
+  )
+  if privacy_mode == "metadata_only":
+    digest = hashlib.sha256(meta_part.encode("utf-8")).hexdigest()[:16]
+    return f"m:{digest}"
+  full_part = f"{meta_part}\0{raw_content}\0{raw_err}"
+  digest = hashlib.sha256(full_part.encode("utf-8", errors="replace")).hexdigest()[:16]
+  return f"f:{digest}"
+
+
 def step_matches_tool_meta(
     step: Mapping[str, Any],
     meta: Mapping[str, Any] | None,
@@ -736,7 +769,11 @@ def step_matches_tool_meta(
     emitted_tool_steps: Collection[int] | None = None,
 ) -> tuple[bool, str]:
   """Returns `(matched, matched_planner_slot_name)` if `meta` belongs to `step`."""
-  if not isinstance(meta, Mapping) or meta.get("stale") is True:
+  if (
+      not isinstance(meta, Mapping)
+      or meta.get("stale") is True
+      or meta.get("reconciled") is True
+  ):
     return False, ""
   raw_idx = step.get("step_index")
   has_idx = isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 0
@@ -1091,7 +1128,9 @@ def steps_to_rows(
     planner_tool_calls: dict[str, list[dict[str, str]]] | None = None,
     emitted_tool_steps: set[int] | None = None,
     emitted_tool_spans: list[str] | None = None,
+    reconciled_tool_spans: list[str] | None = None,
     unhooked_tool_steps: dict[str, str] | None = None,
+    emitted_tool_sigs: dict[str, str] | None = None,
     planner_call_indices: list[int | None] | None = None,
     planner_call_inferred: list[bool] | None = None,
     emitted_planner_meta: list[dict[str, int | None]] | None = None,
@@ -1181,6 +1220,36 @@ def steps_to_rows(
   eff_emitted_tools: set[int] = (
       emitted_tool_steps if emitted_tool_steps is not None else set()
   )
+  eff_emitted_sigs: dict[str, str] = (
+      emitted_tool_sigs if emitted_tool_sigs is not None else {}
+  )
+  eff_sig_pm = (
+      "metadata_only"
+      if getattr(cfg, "privacy_mode", None) == "metadata_only"
+      else "full"
+  )
+  batch_consumed_spans: set[str] = set()
+  batch_consumed_meta_keys: set[str] = set()
+
+  def _record_reconciled_tool_span(span_val: str) -> None:
+    if not span_val:
+      return
+    batch_consumed_spans.add(span_val)
+    if (
+        reconciled_tool_spans is not None
+        and span_val not in reconciled_tool_spans
+    ):
+      reconciled_tool_spans.append(span_val)
+      if len(reconciled_tool_spans) > 4096:
+        del reconciled_tool_spans[:-4096]
+
+  def _record_emitted_tool_sig(step_i: int, sig: str) -> None:
+    s_key = str(step_i)
+    eff_emitted_sigs.pop(s_key, None)
+    eff_emitted_sigs[s_key] = sig
+    while len(eff_emitted_sigs) > 256:
+      oldest_k = next(iter(eff_emitted_sigs))
+      eff_emitted_sigs.pop(oldest_k, None)
 
   def _record_emitted_tool_span(span_val: str) -> None:
     if (
@@ -1272,29 +1341,22 @@ def steps_to_rows(
       )
     return cur_trace_id, cur_inv_id, cur_parent_span
 
-  batch_emitted_tool_sigs: dict[
-      int, tuple[str, str, str, str, str, int | None, str]
-  ] = {}
-
   def _convert_step(step: Mapping[str, Any]) -> dict[str, Any] | None:
     step_idx = step.get("step_index")
     has_int_idx = isinstance(step_idx, int) and not isinstance(step_idx, bool)
     if has_int_idx and emitted_steps is not None and step_idx in emitted_steps:
-      allow_same_batch_reuse = False
-      if step_is_tool_step(step) and step_idx in batch_emitted_tool_sigs:
-        s_exp_name, s_exp_cid = _step_tool_identity(step)
-        cur_sig = (
-            str(step.get("type") or "").upper(),
-            s_exp_name.lower(),
-            s_exp_cid,
-            str(step.get("content") or ""),
-            str(step.get("error") or ""),
-            _structured_exit_code(step),
-            str(step.get("created_at") or ""),
-        )
-        if cur_sig != batch_emitted_tool_sigs[step_idx]:
-          allow_same_batch_reuse = True
-      if not allow_same_batch_reuse:
+      allow_tool_reuse = False
+      if step_is_tool_step(step):
+        prev_sig = eff_emitted_sigs.get(str(step_idx))
+        if prev_sig is not None:
+          cmp_pm = (
+              "metadata_only"
+              if (eff_sig_pm == "metadata_only" or prev_sig.startswith("m:"))
+              else "full"
+          )
+          if tool_step_signature(step, privacy_mode=cmp_pm) != prev_sig:
+            allow_tool_reuse = True
+      if not allow_tool_reuse:
         return None
 
     stype = str(step.get("type") or "").upper()
@@ -1596,6 +1658,27 @@ def steps_to_rows(
           if has_int_idx and step_idx >= 0 and isinstance(step_tool_meta, Mapping)
           else None
       )
+      meta_span_id = (
+          str(meta_raw.get("span_id") or "")
+          if isinstance(meta_raw, Mapping)
+          else ""
+      )
+      meta_consumed = isinstance(meta_raw, Mapping) and (
+          meta_raw.get("reconciled") is True
+          or (
+              bool(meta_span_id)
+              and (
+                  meta_span_id in batch_consumed_spans
+                  or (
+                      reconciled_tool_spans is not None
+                      and meta_span_id in reconciled_tool_spans
+                  )
+              )
+          )
+          or (has_int_idx and str(step_idx) in batch_consumed_meta_keys)
+      )
+      if meta_consumed:
+        meta_raw = None
       meta_ok, matched_slot_name = (
           step_matches_tool_meta(
               step,
@@ -1753,6 +1836,9 @@ def steps_to_rows(
           row_tool_call_id = str(meta["tool_call_id"])
         if meta.get("span_id"):
           _do(_record_emitted_tool_span, str(meta["span_id"]))
+          _do(_record_reconciled_tool_span, str(meta["span_id"]))
+        if has_int_idx and step_idx >= 0:
+          _do(batch_consumed_meta_keys.add, str(step_idx))
       if (
           not row_tool_call_id
           and best_calls is not None
@@ -1815,22 +1901,12 @@ def steps_to_rows(
       )
       if has_int_idx and emitted_steps is not None:
         _do(emitted_steps.add, step_idx)
-      if has_int_idx:
-        s_exp_name, s_exp_cid = _step_tool_identity(step)
-        _do(
-            batch_emitted_tool_sigs.__setitem__,
-            step_idx,
-            (
-                stype,
-                s_exp_name.lower(),
-                s_exp_cid,
-                raw_result,
-                str(step.get("error") or ""),
-                _structured_exit_code(step),
-                str(created_at or ""),
-            ),
-        )
       if has_int_idx and step_idx >= 0:
+        _do(
+            _record_emitted_tool_sig,
+            step_idx,
+            tool_step_signature(step, privacy_mode=eff_sig_pm),
+        )
         _do(eff_emitted_tools.add, step_idx)
         if str(step_idx) in eff_planner_calls:
           _do(eff_planner_calls.pop, str(step_idx), None)

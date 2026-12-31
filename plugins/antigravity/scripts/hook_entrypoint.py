@@ -7143,6 +7143,8 @@ def handle_hook(
       emitted_steps.clear()
       emitted_tool_steps.clear()
       emitted_tool_spans.clear()
+      reconciled_tool_spans.clear()
+      emitted_tool_sigs.clear()
       unhooked_tool_steps.clear()
       emitted_planner_steps.clear()
       step_tool_meta.clear()
@@ -7818,7 +7820,7 @@ def handle_hook(
           max_step = max(max_step, s_idx + 1)
       return remaining_steps, max_step
     step_tool_meta: dict[str, Any] = state_mod._sanitize_step_tool_meta(
-        st.get("step_tool_meta")
+        st.get("step_tool_meta"), privacy_mode=cfg.privacy_mode
     )
     st["step_tool_meta"] = step_tool_meta
     planner_tool_calls: dict[str, list[dict[str, str]]] = (
@@ -7831,8 +7833,16 @@ def handle_hook(
     emitted_tool_spans: list[str] = state_mod._sanitize_emitted_tool_spans(
         st.get("emitted_tool_spans")
     )
+    reconciled_tool_spans: list[str] = state_mod._sanitize_emitted_tool_spans(
+        st.get("reconciled_tool_spans")
+    )
     unhooked_tool_steps: dict[str, str] = (
         state_mod._sanitize_unhooked_tool_steps(st.get("unhooked_tool_steps"))
+    )
+    emitted_tool_sigs: dict[str, str] = (
+        state_mod._sanitize_emitted_tool_sigs(
+            st.get("emitted_tool_sigs"), privacy_mode=cfg.privacy_mode
+        )
     )
     completed_spans: dict[str, Any] = st.setdefault("completed_tool_spans", {})
     pending_planner_tool_names: list[str] = [
@@ -8055,7 +8065,9 @@ def handle_hook(
       kwargs.setdefault("planner_tool_calls", planner_tool_calls)
       kwargs.setdefault("emitted_tool_steps", emitted_tool_steps)
       kwargs.setdefault("emitted_tool_spans", emitted_tool_spans)
+      kwargs.setdefault("reconciled_tool_spans", reconciled_tool_spans)
       kwargs.setdefault("unhooked_tool_steps", unhooked_tool_steps)
+      kwargs.setdefault("emitted_tool_sigs", emitted_tool_sigs)
       rows = transcript_mod.steps_to_rows(*args, step_overrides=overrides, **kwargs)
       done = (kwargs.get("budget_stopped_out") or {}).get("processed_steps", len(args[0]))
       relabeled_ids.update(
@@ -8146,6 +8158,8 @@ def handle_hook(
           set(emitted_tool_steps),
           list(emitted_tool_spans),
           dict(unhooked_tool_steps),
+          dict(emitted_tool_sigs),
+          list(reconciled_tool_spans),
       )
       saved_plan = {k: copy.deepcopy(st[k]) for k in _ROW_PLAN_KEYS if k in st}
       budget_out: dict[str, int] = {}
@@ -8179,6 +8193,9 @@ def handle_hook(
         emitted_tool_spans[:] = saved[10]
         unhooked_tool_steps.clear()
         unhooked_tool_steps.update(saved[11])
+        emitted_tool_sigs.clear()
+        emitted_tool_sigs.update(saved[12])
+        reconciled_tool_spans[:] = saved[13]
         for k in _ROW_PLAN_KEYS:
           st.pop(k, None)
         st.update(saved_plan)
@@ -8672,7 +8689,9 @@ def handle_hook(
           emitted_steps,
           emitted_tool_steps,
           emitted_tool_spans,
+          reconciled_tool_spans,
           unhooked_tool_steps,
+          emitted_tool_sigs,
           emitted_planner_steps,
           pending_hook_user_hashes,
           pending_planner_tool_names,
@@ -8889,6 +8908,8 @@ def handle_hook(
         emitted_steps.clear()
         emitted_tool_steps.clear()
         emitted_tool_spans.clear()
+        reconciled_tool_spans.clear()
+        emitted_tool_sigs.clear()
         unhooked_tool_steps.clear()
         emitted_planner_steps.clear()
         step_tool_meta.clear()
@@ -9866,6 +9887,8 @@ def handle_hook(
           emitted_steps.clear()
           emitted_tool_steps.clear()
           emitted_tool_spans.clear()
+          reconciled_tool_spans.clear()
+          emitted_tool_sigs.clear()
           unhooked_tool_steps.clear()
           emitted_planner_steps.clear()
           step_tool_meta.clear()
@@ -10121,6 +10144,8 @@ def handle_hook(
           emitted_steps.clear()
           emitted_tool_steps.clear()
           emitted_tool_spans.clear()
+          reconciled_tool_spans.clear()
+          emitted_tool_sigs.clear()
           unhooked_tool_steps.clear()
           emitted_planner_steps.clear()
           emitted_planner_step_calls.clear()
@@ -10631,6 +10656,8 @@ def handle_hook(
         emitted_steps.clear()
         emitted_tool_steps.clear()
         emitted_tool_spans.clear()
+        reconciled_tool_spans.clear()
+        emitted_tool_sigs.clear()
         unhooked_tool_steps.clear()
         emitted_planner_steps.clear()
         step_tool_meta.clear()
@@ -10673,6 +10700,7 @@ def handle_hook(
         same_call = False
 
       meta_entry: dict[str, Any] | None = None
+      displaced_open_meta: dict[str, Any] | None = None
       if has_step_idx:
         if same_call and isinstance(prev_meta, dict):
           meta_entry = prev_meta
@@ -10685,6 +10713,22 @@ def handle_hook(
           elif meta_entry.get("tool_call_id"):
             tool_call_id = str(meta_entry["tool_call_id"])
         else:
+          if (
+              isinstance(prev_meta, dict)
+              and prev_meta.get("reconciled") is not True
+              and str(prev_meta.get("span_id") or "")
+              not in reconciled_tool_spans
+          ):
+            p_cid = str(prev_meta.get("tool_call_id") or "")
+            p_span = str(prev_meta.get("span_id") or "")
+            if (p_cid and p_cid in open_spans) or (
+                p_span
+                and any(
+                    isinstance(ov, Mapping) and ov.get("span_id") == p_span
+                    for ov in open_spans.values()
+                )
+            ):
+              displaced_open_meta = dict(prev_meta)
           after_ms = 0
           prev_span = (
               str(prev_meta.get("span_id") or "")
@@ -10993,6 +11037,19 @@ def handle_hook(
               emitted_tool_spans.append(tool_span)
               if len(emitted_tool_spans) > state_mod._MAX_EMITTED_TOOL_STEPS:
                 del emitted_tool_spans[: -state_mod._MAX_EMITTED_TOOL_STEPS]
+            if tool_span and tool_span not in reconciled_tool_spans:
+              reconciled_tool_spans.append(tool_span)
+              if len(reconciled_tool_spans) > state_mod._MAX_EMITTED_TOOL_STEPS:
+                del reconciled_tool_spans[: -state_mod._MAX_EMITTED_TOOL_STEPS]
+            s_key = str(step_idx)
+            emitted_tool_sigs.pop(s_key, None)
+            emitted_tool_sigs[s_key] = transcript_mod.tool_step_signature(
+                cand_step, privacy_mode=cfg.privacy_mode
+            )
+            while len(emitted_tool_sigs) > state_mod._MAX_STEP_TOOL_META:
+              emitted_tool_sigs.pop(next(iter(emitted_tool_sigs)), None)
+            if displaced_open_meta is not None:
+              step_tool_meta[s_key] = displaced_open_meta
             if bool(st.get("turn_awaiting_user_input", False)) and step_idx >= 0:
               awaiting_emitted_steps.add(step_idx)
             cursor = cand_pos + 1
@@ -14455,6 +14512,8 @@ def handle_hook(
             emitted_steps.clear()
             emitted_tool_steps.clear()
             emitted_tool_spans.clear()
+            reconciled_tool_spans.clear()
+            emitted_tool_sigs.clear()
             unhooked_tool_steps.clear()
             emitted_planner_steps.clear()
             step_tool_meta.clear()
@@ -14611,6 +14670,8 @@ def handle_hook(
             emitted_steps.clear()
             emitted_tool_steps.clear()
             emitted_tool_spans.clear()
+            reconciled_tool_spans.clear()
+            emitted_tool_sigs.clear()
             unhooked_tool_steps.clear()
             emitted_planner_steps.clear()
             step_tool_meta.clear()
@@ -15363,6 +15424,8 @@ def handle_hook(
           emitted_steps.clear()
           emitted_tool_steps.clear()
           emitted_tool_spans.clear()
+          reconciled_tool_spans.clear()
+          emitted_tool_sigs.clear()
           unhooked_tool_steps.clear()
           emitted_planner_steps.clear()
           step_tool_meta.clear()
@@ -15903,8 +15966,14 @@ def handle_hook(
     st["emitted_tool_spans"] = state_mod._sanitize_emitted_tool_spans(
         emitted_tool_spans
     )
+    st["reconciled_tool_spans"] = state_mod._sanitize_emitted_tool_spans(
+        reconciled_tool_spans
+    )
     st["unhooked_tool_steps"] = state_mod._sanitize_unhooked_tool_steps(
         unhooked_tool_steps
+    )
+    st["emitted_tool_sigs"] = state_mod._sanitize_emitted_tool_sigs(
+        emitted_tool_sigs, privacy_mode=cfg.privacy_mode
     )
     st["emitted_planner_steps"] = sorted(emitted_planner_steps)[-64:]
     st["awaiting_emitted_steps"] = sorted(awaiting_emitted_steps)[-64:]
@@ -15913,7 +15982,9 @@ def handle_hook(
     st["transcript_emitted_user_hashes"] = transcript_emitted_user_hashes[-32:]
     st["prior_tx_user_hashes"] = prior_tx_user_hashes[-32:]
     st["prior_tx_exec_fps"] = prior_tx_exec_fps[-32:]
-    st["step_tool_meta"] = step_tool_meta
+    st["step_tool_meta"] = state_mod._sanitize_step_tool_meta(
+        step_tool_meta, privacy_mode=cfg.privacy_mode
+    )
     st["planner_tool_calls"] = state_mod._sanitize_planner_tool_calls(
         planner_tool_calls
     )

@@ -1964,7 +1964,9 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "emitted_steps": [],
       "emitted_tool_steps": [],
       "emitted_tool_spans": [],
+      "reconciled_tool_spans": [],
       "unhooked_tool_steps": {},
+      "emitted_tool_sigs": {},
       "emitted_planner_steps": [],
       "awaiting_emitted_steps": [],
       "pending_hook_user_hashes": [],
@@ -2730,7 +2732,7 @@ def _sanitize_step_tool_meta(
         and privacy_mode != "metadata_only"
     ):
       entry["hook_error"] = sanitize_mod.redact_text(raw_hook_err)[:256]
-    for bkey in ("stale", "unnumbered_bleed"):
+    for bkey in ("stale", "unnumbered_bleed", "reconciled"):
       if v.get(bkey) is True:
         entry[bkey] = True
     for tkey in ("turn_ms", "after_ms", "ended_ms", "stale_ms"):
@@ -2822,6 +2824,34 @@ def _sanitize_unhooked_tool_steps(raw: Any) -> dict[str, str]:
       str(step_i): parsed_items[step_i]
       for step_i in sorted(parsed_items)[-_MAX_STEP_TOOL_META:]
   }
+
+
+_EMITTED_TOOL_SIG_RE = re.compile(r"^[fm]:[0-9a-f]{16}$")
+
+
+def _sanitize_emitted_tool_sigs(
+    raw: Any, *, privacy_mode: str | None = None
+) -> dict[str, str]:
+  if not isinstance(raw, Mapping):
+    return {}
+  cleaned: dict[str, str] = {}
+  for k, v in raw.items():
+    if not (isinstance(k, str) and k.isascii() and k.isdigit() and len(k) <= 19):
+      continue
+    step_i = int(k)
+    if not (0 <= step_i <= _MAX_INT64):
+      continue
+    if not (isinstance(v, str) and _EMITTED_TOOL_SIG_RE.match(v)):
+      continue
+    if privacy_mode == "metadata_only" and not v.startswith("m:"):
+      continue
+    s_key = str(step_i)
+    cleaned.pop(s_key, None)
+    cleaned[s_key] = v
+  if len(cleaned) > _MAX_STEP_TOOL_META:
+    keep = list(cleaned.keys())[-_MAX_STEP_TOOL_META:]
+    cleaned = {k: cleaned[k] for k in keep}
+  return cleaned
 
 
 def _sanitize_pending_hook_turns(raw: Any) -> list[dict[str, Any]]:
@@ -3620,7 +3650,7 @@ def _read_replay_file(
   else:
     merged["completed_tool_spans"] = {}
   merged["step_tool_meta"] = _sanitize_step_tool_meta(
-      parsed.get("step_tool_meta"), privacy_mode=privacy_mode
+      parsed.get("step_tool_meta"), privacy_mode=effective_replay_pm
   )
   merged["pending_planner_tool_names"] = _sanitize_planner_tool_names(
       parsed.get("pending_planner_tool_names")
@@ -3634,8 +3664,14 @@ def _read_replay_file(
   merged["emitted_tool_spans"] = _sanitize_emitted_tool_spans(
       parsed.get("emitted_tool_spans")
   )
+  merged["reconciled_tool_spans"] = _sanitize_emitted_tool_spans(
+      parsed.get("reconciled_tool_spans")
+  )
   merged["unhooked_tool_steps"] = _sanitize_unhooked_tool_steps(
       parsed.get("unhooked_tool_steps")
+  )
+  merged["emitted_tool_sigs"] = _sanitize_emitted_tool_sigs(
+      parsed.get("emitted_tool_sigs"), privacy_mode=effective_replay_pm
   )
   return merged
 
@@ -3755,9 +3791,6 @@ def _read_state_file(
   merged["completed_tool_spans"] = _sanitize_completed_tool_spans(
       merged.get("completed_tool_spans")
   )
-  merged["step_tool_meta"] = _sanitize_step_tool_meta(
-      merged.get("step_tool_meta"), privacy_mode=privacy_mode
-  )
   if not isinstance(merged.get("pending_planner_tool_names"), list):
     merged["pending_planner_tool_names"] = []
   merged["planner_tool_calls"] = _sanitize_planner_tool_calls(
@@ -3770,6 +3803,9 @@ def _read_state_file(
   )
   merged["emitted_tool_spans"] = _sanitize_emitted_tool_spans(
       merged.get("emitted_tool_spans")
+  )
+  merged["reconciled_tool_spans"] = _sanitize_emitted_tool_spans(
+      merged.get("reconciled_tool_spans")
   )
   merged["unhooked_tool_steps"] = _sanitize_unhooked_tool_steps(
       merged.get("unhooked_tool_steps")
@@ -3817,6 +3853,12 @@ def _read_state_file(
           or merged.get("privacy_mode") == "metadata_only"
       )
       else (privacy_mode or merged.get("privacy_mode") or None)
+  )
+  merged["step_tool_meta"] = _sanitize_step_tool_meta(
+      merged.get("step_tool_meta"), privacy_mode=eff_pm_load
+  )
+  merged["emitted_tool_sigs"] = _sanitize_emitted_tool_sigs(
+      merged.get("emitted_tool_sigs"), privacy_mode=eff_pm_load
   )
   merged["emitted_planner_step_records"] = _sanitize_planner_step_records(
       merged.get("emitted_planner_step_records"),
@@ -4056,6 +4098,16 @@ def _drop_text_for_privacy_mode(
     if isinstance(step_recs_drop, dict):
       state["emitted_planner_step_records"] = _sanitize_planner_step_records(
           step_recs_drop, privacy_mode="metadata_only"
+      )
+    tool_meta_drop = state.get("step_tool_meta")
+    if isinstance(tool_meta_drop, dict):
+      state["step_tool_meta"] = _sanitize_step_tool_meta(
+          tool_meta_drop, privacy_mode="metadata_only"
+      )
+    tool_sigs_drop = state.get("emitted_tool_sigs")
+    if isinstance(tool_sigs_drop, dict):
+      state["emitted_tool_sigs"] = _sanitize_emitted_tool_sigs(
+          tool_sigs_drop, privacy_mode="metadata_only"
       )
     _drop_reply_signatures(state)
     _drop_reply_text(state)
@@ -4339,7 +4391,7 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
 
   if "step_tool_meta" in state:
     state["step_tool_meta"] = _sanitize_step_tool_meta(
-        state.get("step_tool_meta")
+        state.get("step_tool_meta"), privacy_mode=save_pm_records
     )
   if "planner_tool_calls" in state:
     state["planner_tool_calls"] = _sanitize_planner_tool_calls(
@@ -4353,9 +4405,17 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
     state["emitted_tool_spans"] = _sanitize_emitted_tool_spans(
         state.get("emitted_tool_spans")
     )
+  if "reconciled_tool_spans" in state:
+    state["reconciled_tool_spans"] = _sanitize_emitted_tool_spans(
+        state.get("reconciled_tool_spans")
+    )
   if "unhooked_tool_steps" in state:
     state["unhooked_tool_steps"] = _sanitize_unhooked_tool_steps(
         state.get("unhooked_tool_steps")
+    )
+  if "emitted_tool_sigs" in state:
+    state["emitted_tool_sigs"] = _sanitize_emitted_tool_sigs(
+        state.get("emitted_tool_sigs"), privacy_mode=save_pm_records
     )
 
   planner_tools = state.get("pending_planner_tool_names")
@@ -8206,7 +8266,7 @@ def _build_replay_checkpoint(
       ).items()
   }
   tool_meta = _sanitize_step_tool_meta(
-      raw_state.get("step_tool_meta"), privacy_mode=privacy_mode
+      raw_state.get("step_tool_meta"), privacy_mode=effective_privacy_mode
   )
   planner_tool_names = _sanitize_planner_tool_names(
       raw_state.get("pending_planner_tool_names")
@@ -8220,8 +8280,14 @@ def _build_replay_checkpoint(
   emitted_tool_spans = _sanitize_emitted_tool_spans(
       raw_state.get("emitted_tool_spans")
   )
+  reconciled_tool_spans = _sanitize_emitted_tool_spans(
+      raw_state.get("reconciled_tool_spans")
+  )
   unhooked_tool_steps = _sanitize_unhooked_tool_steps(
       raw_state.get("unhooked_tool_steps")
+  )
+  emitted_tool_sigs = _sanitize_emitted_tool_sigs(
+      raw_state.get("emitted_tool_sigs"), privacy_mode=effective_privacy_mode
   )
   turn_had_post_inv = bool(raw_state.get("turn_had_post_inv") is True)
   turn_had_tx_planner = bool(raw_state.get("turn_had_tx_planner") is True)
@@ -8331,7 +8397,9 @@ def _build_replay_checkpoint(
       and not planner_tool_calls
       and not emitted_tool_steps
       and not emitted_tool_spans
+      and not reconciled_tool_spans
       and not unhooked_tool_steps
+      and not emitted_tool_sigs
       and not child_roots
       and not held_steps
       and not held_keys
@@ -8401,8 +8469,12 @@ def _build_replay_checkpoint(
     ckpt["emitted_tool_steps"] = emitted_tool_steps
   if emitted_tool_spans:
     ckpt["emitted_tool_spans"] = emitted_tool_spans
+  if reconciled_tool_spans:
+    ckpt["reconciled_tool_spans"] = reconciled_tool_spans
   if unhooked_tool_steps:
     ckpt["unhooked_tool_steps"] = unhooked_tool_steps
+  if emitted_tool_sigs:
+    ckpt["emitted_tool_sigs"] = emitted_tool_sigs
   if replay_reply_text:
     ckpt["last_assistant_text"] = replay_reply_text
   ckpt_pm = (

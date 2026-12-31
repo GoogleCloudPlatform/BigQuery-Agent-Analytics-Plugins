@@ -67646,6 +67646,786 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
     )
     self.assertNotIn("1", planner_b)
 
+  def test_reused_step_index_post_tool_use_tail_unhooked_and_hooked(
+      self,
+  ) -> None:
+    """When PostToolUse matches an earlier candidate at a reused step_index,
+    later candidates in the same tail (both unhooked and overlapping hooked)
+    emit cleanly without dropping steps or stranding provisional rows."""
+    # (a) Unhooked Call 2 in the same PostToolUse tail after Call 1 matches.
+    env_a, tfile_a, _ = self._make_env("r5_post_tail_unhooked")
+    captured_a: list[dict[str, object]] = []
+    common_a = {
+        "conversationId": "conv-post-tail-unhooked",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_a),
+    }
+    clock_a = [20_000]
+    with mock.patch.object(
+        hook_entrypoint, "_now_ms", side_effect=lambda: clock_a[0]
+    ):
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {**common_a, "invocationNum": 0, "lastUserInput": "Run tools"},
+          env=env_a,
+          enqueue_fn=lambda _c, r: captured_a.extend(r),
+      )
+      clock_a[0] = 20_100
+      hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {**common_a, "stepIdx": 5, "toolCall": {"name": "read_file", "id": "cid-1"}},
+          env=env_a,
+          enqueue_fn=lambda _c, r: captured_a.extend(r),
+      )
+      self._append(
+          tfile_a,
+          {
+              "step_index": 5,
+              "type": "VIEW_FILE",
+              "status": "DONE",
+              "content": "hello.py",
+              "created_at": "1970-01-01T00:00:20Z",
+          },
+          {
+              "step_index": 5,
+              "type": "RUN_COMMAND",
+              "status": "DONE",
+              "content": "echo ok\nCommand exited with code 0.",
+              "created_at": "1970-01-01T00:00:21Z",
+          },
+      )
+      clock_a[0] = 21_500
+      hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              **common_a,
+              "stepIdx": 5,
+              "toolCall": {"name": "read_file", "id": "cid-1"},
+              "result": "hello.py",
+          },
+          env=env_a,
+          enqueue_fn=lambda _c, r: captured_a.extend(r),
+      )
+    tc_a = [r for r in captured_a if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tc_a), 2)
+    names_a = sorted(json.loads(str(r["attributes"]))["tool_name"] for r in tc_a)
+    self.assertEqual(names_a, ["read_file", "run_command"])
+
+    # (b) Overlapping hooked Call 2 at the same reused step_index in the same
+    # PostToolUse tail reconciles to Call 2's span with zero provisional rows.
+    env_b, tfile_b, _ = self._make_env("r5_post_tail_hooked")
+    captured_b: list[dict[str, object]] = []
+    common_b = {
+        "conversationId": "conv-post-tail-hooked",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_b),
+    }
+    clock_b = [20_000]
+    with mock.patch.object(
+        hook_entrypoint, "_now_ms", side_effect=lambda: clock_b[0]
+    ):
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {**common_b, "invocationNum": 0, "lastUserInput": "Run two tools"},
+          env=env_b,
+          enqueue_fn=lambda _c, r: captured_b.extend(r),
+      )
+      clock_b[0] = 20_100
+      hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {**common_b, "stepIdx": 5, "toolCall": {"name": "read_file", "id": "cid-1"}},
+          env=env_b,
+          enqueue_fn=lambda _c, r: captured_b.extend(r),
+      )
+      clock_b[0] = 20_200
+      hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {**common_b, "stepIdx": 5, "toolCall": {"name": "run_command", "id": "cid-2"}},
+          env=env_b,
+          enqueue_fn=lambda _c, r: captured_b.extend(r),
+      )
+      self._append(
+          tfile_b,
+          {
+              "step_index": 5,
+              "type": "VIEW_FILE",
+              "status": "DONE",
+              "content": "hello.py",
+              "created_at": "1970-01-01T00:00:20Z",
+          },
+          {
+              "step_index": 5,
+              "type": "RUN_COMMAND",
+              "status": "DONE",
+              "content": "echo ok\nCommand exited with code 0.",
+              "created_at": "1970-01-01T00:00:21Z",
+          },
+      )
+      clock_b[0] = 21_500
+      hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              **common_b,
+              "stepIdx": 5,
+              "toolCall": {"name": "read_file", "id": "cid-1"},
+              "result": "hello.py",
+          },
+          env=env_b,
+          enqueue_fn=lambda _c, r: captured_b.extend(r),
+      )
+      clock_b[0] = 21_600
+      hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              **common_b,
+              "stepIdx": 5,
+              "toolCall": {"name": "run_command", "id": "cid-2"},
+              "result": "ok",
+          },
+          env=env_b,
+          enqueue_fn=lambda _c, r: captured_b.extend(r),
+      )
+      clock_b[0] = 22_000
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              **common_b,
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+          },
+          env=env_b,
+          enqueue_fn=lambda _c, r: captured_b.extend(r),
+      )
+    tc_b = [r for r in captured_b if r["event_type"] == "TOOL_COMPLETED"]
+    pend_b = [
+        r for r in tc_b if json.loads(str(r["attributes"])).get("transcript_pending")
+    ]
+    self.assertEqual(pend_b, [])
+    self.assertEqual(len(tc_b), 2)
+    cids_b = sorted(
+        str(json.loads(str(r["attributes"])).get("tool_call_id") or "")
+        for r in tc_b
+    )
+    self.assertEqual(cids_b, ["cid-1", "cid-2"])
+    self.assertEqual(len({r["span_id"] for r in tc_b}), 2)
+
+  def test_reused_step_index_cross_slice_incremental_parity_and_dedup(
+      self,
+  ) -> None:
+    """Cross-slice incremental unhooked reuse matches single-batch parity,
+    deduplicates identical re-reads, and stores only m:-prefixed signatures
+    under metadata_only privacy mode."""
+    for pm in ("full", "metadata_only"):
+      with self.subTest(privacy_mode=pm):
+        env, tfile, state_dir = self._make_env(f"r5_cross_slice_{pm}")
+        env["BQAA_PRIVACY_MODE"] = pm
+        captured: list[dict[str, object]] = []
+        common = {
+            "conversationId": f"conv-cross-slice-{pm}",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+        }
+        clock = [20_000]
+        with mock.patch.object(
+            hook_entrypoint, "_now_ms", side_effect=lambda: clock[0]
+        ):
+          hook_entrypoint.handle_hook(
+              "PreInvocation",
+              {**common, "invocationNum": 0, "lastUserInput": "Run"},
+              env=env,
+              enqueue_fn=lambda _c, r: captured.extend(r),
+          )
+          step_1 = {
+              "step_index": 5,
+              "type": "VIEW_FILE",
+              "status": "DONE",
+              "content": "a.py",
+              "created_at": "1970-01-01T00:00:20Z",
+          }
+          self._append(tfile, step_1)
+          clock[0] = 20_500
+          hook_entrypoint.handle_hook(
+              "Stop",
+              {
+                  **common,
+                  "executionNum": 1,
+                  "terminationReason": "COMPLETED",
+                  "fullyIdle": True,
+              },
+              env=env,
+              enqueue_fn=lambda _c, r: captured.extend(r),
+          )
+          st_mid = json.loads(
+              next(state_dir.glob("conv-*.json")).read_text(encoding="utf-8")
+          )
+          sig_1 = st_mid.get("emitted_tool_sigs", {}).get("5", "")
+          self.assertTrue(
+              sig_1.startswith("m:" if pm == "metadata_only" else "f:"),
+              f"Unexpected sig prefix for {pm}: {sig_1!r}",
+          )
+          # Identical step re-read in steps_to_rows is still deduplicated.
+          cfg = config.ResolvedConfig(
+              enabled=True,
+              agy_project="r5-dedup",
+              gcp_project="gcp-demo",
+              dataset="agent_analytics",
+              user_id="devuser",
+              privacy_mode=pm,
+          )
+          dup_rows = transcript.steps_to_rows(
+              [step_1],
+              cfg,
+              common["conversationId"],
+              emitted_steps={5},
+              emitted_tool_sigs={"5": sig_1},
+          )
+          self.assertEqual(dup_rows, [])
+
+          self._append(
+              tfile,
+              {
+                  "step_index": 5,
+                  "type": "RUN_COMMAND",
+                  "status": "DONE",
+                  "content": "echo ok\nCommand exited with code 0.",
+                  "created_at": "1970-01-01T00:00:21Z",
+              },
+          )
+          clock[0] = 21_500
+          hook_entrypoint.handle_hook(
+              "Stop",
+              {
+                  **common,
+                  "executionNum": 1,
+                  "terminationReason": "COMPLETED",
+                  "fullyIdle": True,
+              },
+              env=env,
+              enqueue_fn=lambda _c, r: captured.extend(r),
+          )
+        tc = [r for r in captured if r["event_type"] == "TOOL_COMPLETED"]
+        names = [json.loads(str(r["attributes"]))["tool_name"] for r in tc]
+        self.assertEqual(names, ["view_file", "run_command"])
+
+  def test_consumed_step_tool_meta_does_not_bleed_onto_reused_unhooked_steps(
+      self,
+  ) -> None:
+    """Once step_tool_meta has reconciled its authoritative transcript step,
+    subsequent unhooked steps reusing the same step_index (same-batch,
+    cross-hook, or GENERIC after an exhausted planner) never inherit Call 1's
+    span_id, tool_call_id, tool_name, failed flag, or hook_error."""
+    # (a) Same-batch lagging Call 1 + healthy unhooked Call 2 at same step_index.
+    env_a, tfile_a, _ = self._make_env("r5_bleed_same_batch")
+    pre_a: list[dict[str, object]] = []
+    stop_a: list[dict[str, object]] = []
+    common_a = {
+        "conversationId": "conv-bleed-same-batch",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_a),
+    }
+    clock_a = [20_000]
+    with mock.patch.object(
+        hook_entrypoint, "_now_ms", side_effect=lambda: clock_a[0]
+    ):
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {**common_a, "invocationNum": 0, "lastUserInput": "Run"},
+          env=env_a,
+          enqueue_fn=lambda _c, r: pre_a.extend(r),
+      )
+      clock_a[0] = 20_100
+      hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {**common_a, "stepIdx": 5, "toolCall": {"name": "run_command", "id": "cid-1"}},
+          env=env_a,
+          enqueue_fn=lambda _c, r: pre_a.extend(r),
+      )
+      clock_a[0] = 20_500
+      hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              **common_a,
+              "stepIdx": 5,
+              "toolCall": {"name": "run_command", "id": "cid-1"},
+              "error": "Command timed out",
+              "result": "",
+          },
+          env=env_a,
+          enqueue_fn=lambda _c, r: pre_a.extend(r),
+      )
+      prov_span = [
+          r["span_id"] for r in pre_a if r["event_type"] == "TOOL_COMPLETED"
+      ][0]
+      self._append(
+          tfile_a,
+          {
+              "step_index": 5,
+              "type": "RUN_COMMAND",
+              "status": "DONE",
+              "content": "sleep 60",
+              "created_at": "1970-01-01T00:00:20Z",
+          },
+          {
+              "step_index": 5,
+              "type": "RUN_COMMAND",
+              "status": "DONE",
+              "content": "echo ok",
+              "created_at": "1970-01-01T00:00:20Z",
+          },
+      )
+      clock_a[0] = 21_500
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              **common_a,
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+          },
+          env=env_a,
+          enqueue_fn=lambda _c, r: stop_a.extend(r),
+      )
+    tc_a = [r for r in stop_a if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tc_a), 2)
+    self.assertEqual(tc_a[0]["status"], "ERROR")
+    self.assertEqual(tc_a[0]["span_id"], prov_span)
+    self.assertEqual(tc_a[1]["status"], "OK")
+    self.assertIsNone(tc_a[1].get("error_message"))
+    self.assertNotEqual(tc_a[1]["span_id"], prov_span)
+    self.assertNotEqual(
+        json.loads(str(tc_a[1]["attributes"])).get("tool_call_id"), "cid-1"
+    )
+
+    # (b) Cross-hook Call 1 matched at PostToolUse + healthy unhooked Call 2 at Stop.
+    env_b, tfile_b, _ = self._make_env("r5_bleed_cross_hook")
+    pre_b: list[dict[str, object]] = []
+    stop_b: list[dict[str, object]] = []
+    common_b = {
+        "conversationId": "conv-bleed-cross-hook",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_b),
+    }
+    clock_b = [20_000]
+    with mock.patch.object(
+        hook_entrypoint, "_now_ms", side_effect=lambda: clock_b[0]
+    ):
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {**common_b, "invocationNum": 0, "lastUserInput": "Run"},
+          env=env_b,
+          enqueue_fn=lambda _c, r: pre_b.extend(r),
+      )
+      clock_b[0] = 20_100
+      hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {**common_b, "stepIdx": 5, "toolCall": {"name": "run_command", "id": "cid-1"}},
+          env=env_b,
+          enqueue_fn=lambda _c, r: pre_b.extend(r),
+      )
+      self._append(
+          tfile_b,
+          {
+              "step_index": 5,
+              "type": "RUN_COMMAND",
+              "status": "DONE",
+              "content": "sleep 60",
+              "created_at": "1970-01-01T00:00:20Z",
+          },
+      )
+      clock_b[0] = 20_500
+      hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              **common_b,
+              "stepIdx": 5,
+              "toolCall": {"name": "run_command", "id": "cid-1"},
+              "error": "Command timed out",
+              "result": "",
+          },
+          env=env_b,
+          enqueue_fn=lambda _c, r: pre_b.extend(r),
+      )
+      c1_span_b = [
+          r["span_id"] for r in pre_b if r["event_type"] == "TOOL_COMPLETED"
+      ][0]
+      self._append(
+          tfile_b,
+          {
+              "step_index": 5,
+              "type": "RUN_COMMAND",
+              "status": "DONE",
+              "content": "echo ok",
+              "created_at": "1970-01-01T00:00:20Z",
+          },
+      )
+      clock_b[0] = 21_500
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              **common_b,
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+          },
+          env=env_b,
+          enqueue_fn=lambda _c, r: stop_b.extend(r),
+      )
+    tc_b = [r for r in stop_b if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tc_b), 1)
+    self.assertEqual(tc_b[0]["status"], "OK")
+    self.assertIsNone(tc_b[0].get("error_message"))
+    self.assertNotEqual(tc_b[0]["span_id"], c1_span_b)
+    self.assertNotEqual(
+        json.loads(str(tc_b[0]["attributes"])).get("tool_call_id"), "cid-1"
+    )
+
+    # (c) Exhausted planner + timed-out run_command followed by healthy unhooked
+    # GENERIC step reusing the same step_index before its planner line arrives.
+    env_c, tfile_c, _ = self._make_env("r5_bleed_generic")
+    pre_c: list[dict[str, object]] = []
+    stop_c: list[dict[str, object]] = []
+    common_c = {
+        "conversationId": "conv-bleed-generic",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_c),
+    }
+    clock_c = [20_000]
+    with mock.patch.object(
+        hook_entrypoint, "_now_ms", side_effect=lambda: clock_c[0]
+    ):
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {**common_c, "invocationNum": 0, "lastUserInput": "Run"},
+          env=env_c,
+          enqueue_fn=lambda _c, r: pre_c.extend(r),
+      )
+      self._append(
+          tfile_c,
+          {
+              "step_index": 4,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "tool_calls": [{"name": "run_command", "id": "cid-1"}],
+              "created_at": "1970-01-01T00:00:20Z",
+          },
+      )
+      clock_c[0] = 20_100
+      hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {**common_c, "stepIdx": 5, "toolCall": {"name": "run_command", "id": "cid-1"}},
+          env=env_c,
+          enqueue_fn=lambda _c, r: pre_c.extend(r),
+      )
+      self._append(
+          tfile_c,
+          {
+              "step_index": 5,
+              "type": "RUN_COMMAND",
+              "status": "DONE",
+              "content": "sleep 60",
+              "created_at": "1970-01-01T00:00:20Z",
+          },
+      )
+      clock_c[0] = 20_500
+      hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              **common_c,
+              "stepIdx": 5,
+              "toolCall": {"name": "run_command", "id": "cid-1"},
+              "error": "Command timed out",
+              "result": "",
+          },
+          env=env_c,
+          enqueue_fn=lambda _c, r: pre_c.extend(r),
+      )
+      c1_span_c = [
+          r["span_id"] for r in pre_c if r["event_type"] == "TOOL_COMPLETED"
+      ][0]
+      self._append(
+          tfile_c,
+          {
+              "step_index": 5,
+              "type": "GENERIC",
+              "status": "DONE",
+              "content": "healthy generic result",
+              "created_at": "1970-01-01T00:00:20Z",
+          },
+      )
+      clock_c[0] = 21_500
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              **common_c,
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+          },
+          env=env_c,
+          enqueue_fn=lambda _c, r: stop_c.extend(r),
+      )
+    tc_c = [r for r in stop_c if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tc_c), 1)
+    attrs_c = json.loads(str(tc_c[0]["attributes"]))
+    self.assertEqual(tc_c[0]["status"], "OK")
+    self.assertIsNone(tc_c[0].get("error_message"))
+    self.assertEqual(attrs_c["tool_name"], "generic")
+    self.assertNotEqual(tc_c[0]["span_id"], c1_span_c)
+    self.assertNotEqual(attrs_c.get("tool_call_id"), "cid-1")
+
+    # (d) Reconciled command meta must not bleed via the stale_cmd fallback
+    # onto a subsequent unhooked GENERIC step that carries an exit code.
+    cfg_d = config.ResolvedConfig(
+        enabled=True,
+        agy_project="r5-stale-cmd-no-bleed",
+        gcp_project="gcp-demo",
+        dataset="agent_analytics",
+        user_id="devuser",
+    )
+    rows_d = transcript.steps_to_rows(
+        [
+            {
+                "step_index": 5,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "1970-01-01T00:00:20Z",
+                "exit_code": 0,
+                "content": "Command exited with code 0.",
+            }
+        ],
+        cfg_d,
+        "conv-stale-cmd-no-bleed",
+        invocation_id="conv-stale-cmd-no-bleed:inv-1",
+        trace_id="t1",
+        parent_span_id="1234567812345678",
+        step_tool_meta={
+            "5": {
+                "tool_name": "run_command",
+                "tool_call_id": "cid-1",
+                "span_id": "1111111111111111",
+                "trace_id": "t1",
+                "ended_ms": 20_500,
+                "failed": True,
+                "reconciled": True,
+            }
+        },
+    )
+    tc_d = [r for r in rows_d if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tc_d), 1)
+    attrs_d = json.loads(str(tc_d[0]["attributes"]))
+    self.assertEqual(attrs_d["tool_name"], "generic")
+    self.assertEqual(tc_d[0]["status"], "OK")
+    self.assertNotEqual(tc_d[0]["span_id"], "1111111111111111")
+
+  def test_step_tool_meta_hook_error_and_tool_sigs_scrubbed_on_all_privacy_downgrades(
+      self,
+  ) -> None:
+    """step_tool_meta[*]['hook_error'] and full-mode emitted_tool_sigs ('f:')
+    are scrubbed across every metadata_only downgrade, write-back, and stale
+    replay checkpoint path."""
+    # (1) commit_locked_state downgrade full -> metadata_only
+    sdir1 = self.root / "r5_priv_commit"
+    sdir1.mkdir(parents=True, exist_ok=True)
+    cid1 = "conv-priv-commit"
+    with state.locked_conversation_state(sdir1, cid1, privacy_mode="full") as st:
+      st["step_tool_meta"] = {
+          "5": {
+              "tool_name": "run_command",
+              "failed": True,
+              "hook_error": "SECRET_ERR_COMMIT",
+          }
+      }
+      st["emitted_tool_sigs"] = {
+          "5": "f:0123456789abcdef",
+          "6": "m:fedcba9876543210",
+      }
+      state.commit_locked_state(sdir1, cid1, st, privacy_mode="full")
+    with state.locked_conversation_state(sdir1, cid1, privacy_mode="full") as st:
+      state.commit_locked_state(sdir1, cid1, st, privacy_mode="metadata_only")
+    saved1 = json.loads(next(sdir1.glob("conv-*.json")).read_text(encoding="utf-8"))
+    self.assertNotIn("hook_error", saved1["step_tool_meta"]["5"])
+    self.assertNotIn("5", saved1.get("emitted_tool_sigs", {}))
+    self.assertEqual(
+        saved1.get("emitted_tool_sigs", {}).get("6"), "m:fedcba9876543210"
+    )
+    # Direct in-memory scrub helper drops hook_error and f: signatures.
+    in_mem = {
+        "step_tool_meta": {
+            "5": {
+                "tool_name": "run_command",
+                "failed": True,
+                "hook_error": "SECRET_ERR_IN_MEM",
+            }
+        },
+        "emitted_tool_sigs": {
+            "5": "f:0123456789abcdef",
+            "6": "m:fedcba9876543210",
+        },
+    }
+    state._drop_text_for_privacy_mode(in_mem, "metadata_only")
+    self.assertNotIn("hook_error", in_mem["step_tool_meta"]["5"])
+    self.assertEqual(in_mem["emitted_tool_sigs"], {"6": "m:fedcba9876543210"})
+
+    # (2) Child workspace .agents/bqaa.json downgrade full -> metadata_only
+    env2, tfile2, sdir2 = self._make_env("r5_priv_child_cfg")
+    env2.pop("BQAA_PRIVACY_MODE", None)
+    ws_full = self.root / "ws_r5_full"
+    (ws_full / ".agents").mkdir(parents=True, exist_ok=True)
+    (ws_full / ".agents" / "bqaa.json").write_text(
+        json.dumps({"privacy_mode": "full"}), encoding="utf-8"
+    )
+    ws_meta = self.root / "ws_r5_meta"
+    (ws_meta / ".agents").mkdir(parents=True, exist_ok=True)
+    (ws_meta / ".agents" / "bqaa.json").write_text(
+        json.dumps({"privacy_mode": "metadata_only"}), encoding="utf-8"
+    )
+    hook_entrypoint.handle_hook(
+        "PostToolUse",
+        {
+            "conversationId": "conv-priv-child",
+            "workspacePaths": [str(ws_full)],
+            "transcriptPath": str(tfile2),
+            "stepIdx": 5,
+            "toolCall": {"name": "run_command", "id": "cid-1"},
+            "error": "SECRET_ERR_CHILD",
+            "result": "",
+        },
+        env=env2,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    sp2 = next(sdir2.glob("conv-*.json"))
+    self.assertIn("SECRET_ERR_CHILD", sp2.read_text(encoding="utf-8"))
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": "conv-priv-child",
+            "workspacePaths": [str(ws_meta)],
+            "transcriptPath": str(tfile2),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env2,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    self.assertNotIn("SECRET_ERR_CHILD", sp2.read_text(encoding="utf-8"))
+
+    # (3) BQAA_PRIVACY_MODE env flip full -> metadata_only
+    env3, tfile3, sdir3 = self._make_env("r5_priv_env_flip")
+    env3["BQAA_PRIVACY_MODE"] = "full"
+    hook_entrypoint.handle_hook(
+        "PostToolUse",
+        {
+            "conversationId": "conv-priv-env",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile3),
+            "stepIdx": 5,
+            "toolCall": {"name": "run_command", "id": "cid-1"},
+            "error": "SECRET_ERR_ENV",
+            "result": "",
+        },
+        env=env3,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    sp3 = next(sdir3.glob("conv-*.json"))
+    self.assertIn("SECRET_ERR_ENV", sp3.read_text(encoding="utf-8"))
+    env3_meta = dict(env3, BQAA_PRIVACY_MODE="metadata_only")
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": "conv-priv-env",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile3),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env3_meta,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    self.assertNotIn("SECRET_ERR_ENV", sp3.read_text(encoding="utf-8"))
+
+    # (4) locked_conversation_state(..., privacy_mode=None, write_back=True) on
+    # a stored metadata_only state file scrubs hook_error in memory and on disk.
+    sdir4 = self.root / "r5_priv_none_wb"
+    sdir4.mkdir(parents=True, exist_ok=True)
+    cid4 = "conv-priv-none-wb"
+    with state.locked_conversation_state(sdir4, cid4, privacy_mode="full") as st:
+      state.commit_locked_state(sdir4, cid4, st, privacy_mode="metadata_only")
+    sp4 = next(sdir4.glob("conv-*.json"))
+    doc4 = json.loads(sp4.read_text(encoding="utf-8"))
+    doc4["privacy_mode"] = "metadata_only"
+    doc4["step_tool_meta"] = {
+        "5": {
+            "tool_name": "run_command",
+            "failed": True,
+            "hook_error": "SECRET_ERR_NONE_WB",
+        }
+    }
+    doc4["emitted_tool_sigs"] = {"5": "f:0123456789abcdef"}
+    sp4.write_text(json.dumps(doc4), encoding="utf-8")
+    loaded_full_on_meta = state._read_state_file(
+        sp4, cid4, privacy_mode="full"
+    )
+    self.assertNotIn(
+        "hook_error", loaded_full_on_meta["step_tool_meta"].get("5", {})
+    )
+    self.assertEqual(loaded_full_on_meta.get("emitted_tool_sigs"), {})
+    with state.locked_conversation_state(
+        sdir4, cid4, privacy_mode=None, write_back=True
+    ) as st:
+      self.assertNotIn("hook_error", st["step_tool_meta"].get("5", {}))
+      self.assertEqual(st.get("emitted_tool_sigs"), {})
+    self.assertNotIn("SECRET_ERR_NONE_WB", sp4.read_text(encoding="utf-8"))
+
+    # (5) cleanup_stale_states(..., privacy_mode="full") sweeping metadata_only
+    # state into replay-*.json AND _read_replay_file(..., privacy_mode="full").
+    sdir5 = self.root / "r5_priv_replay"
+    sdir5.mkdir(parents=True, exist_ok=True)
+    cid5 = "conv-priv-replay"
+    with state.locked_conversation_state(sdir5, cid5, privacy_mode="full") as st:
+      st["transcript_offset"] = 128
+      st["transcript_path"] = "/tmp/tx.jsonl"
+      st["turn_active"] = True
+      state.commit_locked_state(sdir5, cid5, st, privacy_mode="metadata_only")
+    sp5 = next(sdir5.glob("conv-*.json"))
+    doc5 = json.loads(sp5.read_text(encoding="utf-8"))
+    doc5["privacy_mode"] = "metadata_only"
+    doc5["step_tool_meta"] = {
+        "5": {
+            "tool_name": "run_command",
+            "failed": True,
+            "hook_error": "SECRET_ERR_REPLAY",
+        }
+    }
+    doc5["emitted_tool_sigs"] = {"5": "f:0123456789abcdef"}
+    sp5.write_text(json.dumps(doc5), encoding="utf-8")
+    old_ts = time.time() - 3600
+    for fpath in sdir5.glob("conv-*"):
+      os.utime(fpath, (old_ts, old_ts))
+    state.cleanup_stale_states(sdir5, ttl_s=60, privacy_mode="full")
+    replay_files = list(sdir5.glob("replay-*.json"))
+    self.assertTrue(replay_files)
+    replay_raw = replay_files[0].read_text(encoding="utf-8")
+    self.assertNotIn("SECRET_ERR_REPLAY", replay_raw)
+    self.assertNotIn("0123456789abcdef", replay_raw)
+    rp_doc = json.loads(replay_raw)
+    rp_doc["step_tool_meta"] = {
+        "5": {
+            "tool_name": "run_command",
+            "failed": True,
+            "hook_error": "SECRET_ERR_REPLAY_READ",
+        }
+    }
+    rp_doc["emitted_tool_sigs"] = {"5": "f:abcdef0123456789"}
+    replay_files[0].write_text(json.dumps(rp_doc), encoding="utf-8")
+    loaded_replay = state._read_replay_file(
+        replay_files[0], cid5, privacy_mode="full"
+    )
+    self.assertNotIn("hook_error", loaded_replay["step_tool_meta"].get("5", {}))
+    self.assertEqual(loaded_replay.get("emitted_tool_sigs"), {})
+
 
 if __name__ == "__main__":
   unittest.main()
