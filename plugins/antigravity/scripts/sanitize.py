@@ -18727,9 +18727,12 @@ def _unquoted_dq_open_at(
       pend_sq_end = -1
       no_sq_until = -1
       continue
-    if ch in "rn":
-      continue
     run = cur - 1 - start
+    if ch in "rn":
+      if run and (run & -run) < unit:
+        dq_open_at = -1
+        pend_sq_end = -1
+      continue
     if ch == '"':
       q_level = _quote_open_bs_level(run)
       if q_level < level:
@@ -18753,9 +18756,12 @@ def _unquoted_dq_open_at(
         if c2 in "\r\n":
           no_sq_until = s2
           break
-        if c2 in "rn":
-          continue
         r2 = sq_cur - 1 - s2
+        if c2 in "rn":
+          if r2 and (r2 & -r2) < unit:
+            no_sq_until = s2
+            break
+          continue
         if c2 == '"' and _quote_open_bs_level(r2) < level:
           no_sq_until = s2
           break
@@ -18852,7 +18858,7 @@ def _no_open_sq_before(
       continue
     run = cur - 1 - start
     if ch in "rn":
-      if opened and (_quote_open_bs_level(run) + 1) <= opened:
+      if run and (run & -run) < inner_unit:
         dq_open = False
         sq_open = False
       continue
@@ -22478,25 +22484,38 @@ def _fits_list_quote(quote: str, run: int, first: str, first_run: int) -> bool:
 
 
 def _list_string_end(
-    text: str, quote_at: int, opened: int, stop: int
+    text: str,
+    quote_at: int,
+    opened: int,
+    stop: int,
+    end_cache: dict[tuple[str, int, int, int], tuple[int, int, int, bool]] | None = None,
 ) -> tuple[int, bool]:
   """Returns where the string of a list ends that the quote at ``quote_at`` opens, and
   whether a quote closes it (see _string_end). One before a word is an apostrophe.
   ``opened`` tells which strings of JSON are open around the list (see
   _open_dq_levels). This is bigquery_rest._diag_list_string_end."""
+  quote = text[quote_at]
   run = _leading_backslashes(text, quote_at)
   unit = 1 << opened.bit_length()
   end = quote_at + 1
-  if run and text[quote_at] == "'":
+  if run and quote == "'":
     return _escaped_quote_end(text, end, run, unit, opened, stop)
-  if text[quote_at] == '"':
+  if quote == '"':
     unit = run + 1
     opened &= run
+  cache_key = (quote, unit, opened, stop)
+  if end_cache is not None:
+    cached = end_cache.get(cache_key)
+    if cached is not None and cached[0] <= quote_at < cached[1]:
+      return cached[2], cached[3]
   closed = True
   while closed:
     end, closed = _string_end(text, end, unit, opened, False, stop)
     if closed and _AFTER_STRING_RE.match(text, end, stop) is not None:
       break
+  if end_cache is not None:
+    limit = end - 1 if closed else end
+    end_cache[cache_key] = (quote_at, limit, end, closed)
   return end, closed
 
 
@@ -22513,6 +22532,7 @@ def _collect_list_flag_spans(
   spans: list[tuple[int, int, str, int, int]] = []
   cursor = [0, 0, 0, 0, 0]
   memo: dict[Any, Any] = {}
+  end_cache: dict[tuple[str, int, int, int], tuple[int, int, int, bool]] = {}
   pos = 0
   while (m := _LIST_FLAG_RE.search(text, pos)) is not None:
     # The next item may be a flag too.
@@ -22533,15 +22553,23 @@ def _collect_list_flag_spans(
           text, m.start(4), level, memo
       ):
         around &= ~(level + 1)
+    first_chunk = True
     while True:
       start = quote_at + 1
       run = _leading_backslashes(text, quote_at)
-      end, closed = _list_string_end(text, quote_at, around, stop)
-      value = text[start : end - 1 - run if closed else end]
-      if value.startswith("--") or _SHORT_FLAG_RE.fullmatch(value):
+      end, closed = _list_string_end(text, quote_at, around, stop, end_cache)
+      val_end = end - 1 - run if closed else end
+      if first_chunk and (
+          text.startswith("--", start, val_end)
+          or (
+              val_end - start == 2
+              and _SHORT_FLAG_RE.match(text, start, val_end) is not None
+          )
+      ):
         break
-      if value and not _is_already_redacted_val(value):
-        spans.append((start, start + len(value), REDACTED, 1, 1))
+      first_chunk = False
+      if val_end > start and not _is_already_redacted_val(text[start:val_end]):
+        spans.append((start, val_end, REDACTED, 1, 1))
       pos = end
       start = _LINE_GAP_RE.match(text, end, stop).end()
       quote_at = _backslash_run_end(text, start, stop)
