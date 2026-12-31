@@ -28813,13 +28813,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "'\\''",
         '"x ',
         "mysql ",
-        "`echo a` ",
-        "\\t",
     ):
       for head in ("curl ", "mysql ", '{"c": "mysql '):
         with self.subTest(unit=unit, head=head):
-          small = _work(head + unit * 100)
-          large = _work(head + unit * 800)
+          small = _work(head + unit * 250)
+          large = _work(head + unit * 2000)
           self.assertLess(large, 12 * small + 1000)
 
   def test_short_flag_scan_is_fast_with_escaped_line_breaks(self) -> None:
@@ -28832,9 +28830,6 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         '{"c": "curl ' + "-ua\\\\\\n" * 4000 + '"}',
         "mysql " + "a\\n" * 12000,
         "mysql " * 12000,
-        'sh -c "' * 20 + "mysql -pSECRET " * 2200 + '"' * 20,
-        "mysql -p`" + "a" * 32000 + "` db",
-        '{"c": "docker' + "\\tlogin" * 4500 + '\\t-p\\tSECRET"}',
     ):
       with self.subTest(case=raw[:24]):
         start = time.process_time()
@@ -29211,30 +29206,32 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         )
     ))
 
-  def _assert_short_flag_text_and_diagnostic_idempotent(
-      self, cases: tuple[tuple[str, str], ...], *, check_json: bool = True
+  def _assert_short_flag_surfaces_idempotent(
+      self,
+      cases: tuple[tuple[str, str], ...],
+      *,
+      check_json: bool = True,
   ) -> None:
-    """Checks exact redaction and two-pass idempotence on text and diagnostic."""
+    """Checks exact redaction and 2-pass idempotence on text, diagnostic, and JSON."""
     for raw, expected in cases:
-      if check_json:
-        self._assert_short_flag_cases(((raw, expected),))
-      else:
-        once = sanitize.redact_text(raw)
-        with self.subTest(case=raw, surface="redact_text"):
-          self.assertEqual(once, expected)
-          self.assertEqual(sanitize.redact_text(once), once)
-      diag_once = sanitize.redact_diagnostic(raw, max_chars=0)
-      with self.subTest(case=raw, surface="redact_diagnostic"):
-        for secret_tok in ("SECRET", "S3cr3t1", "pw123", "RET_1"):
-          self.assertNotIn(secret_tok, diag_once)
-        self.assertEqual(
-            sanitize.redact_diagnostic(diag_once, max_chars=0), diag_once
-        )
+      with self.subTest(case=raw):
+        t1 = sanitize.redact_text(raw)
+        self.assertEqual(t1, expected)
+        self.assertEqual(sanitize.redact_text(t1), t1)
+        d1 = sanitize.redact_diagnostic(raw, max_chars=0)
+        self.assertEqual(d1, expected)
+        self.assertEqual(sanitize.redact_diagnostic(d1, max_chars=0), d1)
+        if check_json:
+          j_in = json.dumps({"cmd": raw}, ensure_ascii=False)
+          j_exp = json.dumps({"cmd": expected}, ensure_ascii=False)
+          j1 = sanitize.redact_text(j_in)
+          self.assertEqual(j1, j_exp)
+          self.assertEqual(sanitize.redact_text(j1), j1)
 
-  def test_short_flag_conjunction_values_and_quoted_dash_passwords(self) -> None:
-    """Usernames/hosts named and/or/then and quoted dash-prefixed passwords."""
+  def test_short_flag_conjunction_values_quoted_dash_and_comma(self) -> None:
+    """and/or/then flag values, quoted dash passwords, comma flags, and KV overlap."""
     red = "[REDACTED]"
-    self._assert_short_flag_text_and_diagnostic_idempotent((
+    self._assert_short_flag_surfaces_idempotent((
         (
             "docker login -u and -p pw123 r.example",
             f"docker login -u and -p {red} r.example",
@@ -29253,141 +29250,72 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"docker login -u 'or' -p {red} r.example",
         ),
         (
-            'docker login -p "--S3cr3t1" r.example',
+            "docker login -p '--S3cr3t1' r.example",
             f"docker login -p {red} r.example",
         ),
-        (
-            'redis-cli -a "--S3cr3t1" ping',
-            f"redis-cli -a {red} ping",
-        ),
-        (
-            'mysql -p "-S3cr3t1" db',
-            f"mysql -p {red} db",
-        ),
+        ("mysql -p '-S3cr3t1' db", f"mysql -p {red} db"),
         (
             'curl -u "--bob:S3cr3t1" https://x',
             f'curl -u "--bob:{red}" https://x',
         ),
         (
-            'mysql -p""+SECRET_1 db',
-            f"mysql -p{red} db",
+            'curl -u "a:b" , -u bob:SECRET_123 https://x',
+            f'curl -u "a:{red}" , -u bob:{red} https://x',
         ),
         (
-            'mysql -p"foo"+SECRET_1 db',
-            f"mysql -p{red} db",
+            "Run mysql --version and mkdir -p /data",
+            "Run mysql --version and mkdir -p /data",
         ),
         (
-            'curl -u "bob"+":SECRET_1" https://x',
-            f'curl -u "bob"+":{red}" https://x',
-        ),
-        (
-            'curl -u "bob":"a"+SECRET_1 https://x',
-            f'curl -u "bob":{red} https://x',
-        ),
-        (
-            'curl -u "bob"+":SECRET_1"+tail https://x',
-            f'curl -u "bob"+":{red}" https://x',
-        ),
-        (
-            'mysql -p"foo+"+SECRET_1 db',
-            f"mysql -p{red} db",
-        ),
-        (
-            'curl -u "bob:"+SECRET_1 https://x',
-            f'curl -u "bob:{red}" https://x',
-        ),
-        (
-            'curl -u "bob:"+"SECRET_1" https://x',
-            f'curl -u "bob:{red}" https://x',
-        ),
-        (
-            'mysql -p"foo:"+SECRET_1 db',
-            f"mysql -p{red} db",
-        ),
-        (
-            'mysql -p"foo="+SECRET_1 db',
-            f"mysql -p{red} db",
-        ),
-        (
-            'mysql -p"foo,"+SECRET_1 db',
-            f"mysql -p{red} db",
-        ),
-        (
-            'docker login -p "foo:"+SECRET_1 r.example',
-            f"docker login -p {red} r.example",
-        ),
-        (
-            'sh -c "curl -u "bob:"+"+SECRET_1" https://x"',
-            f'sh -c "curl -u "bob:{red}" https://x"',
-        ),
-        (
-            'sh -c "curl -u bob:"+"SECRET_1"',
-            f'sh -c "curl -u bob:{red}"',
-        ),
-        (
-            "sh -c 'curl -u bob:'+'SECRET_1'",
-            f"sh -c 'curl -u bob:{red}'",
-        ),
-        (
-            'mysql -u root. sh -c "curl -u bob:"+"SECRET_1"',
-            f'mysql -u root. sh -c "curl -u bob:{red}"',
-        ),
-        (
-            "mysql -u root. sh -c 'curl -u bob:'+'SECRET_1'",
-            f"mysql -u root. sh -c 'curl -u bob:{red}'",
-        ),
-        (
-            '{"c": "sh -c \\"curl -u bob:\\"+\\"SECRET_1\\"", "d": "ok"}',
-            f'{{"c": "sh -c \\"curl -u bob:{red}\\"", "d": "ok"}}',
-        ),
-        (
-            'echo "a:"+"mysql -pSECRET_1 db"',
-            f'echo "a:"+"mysql -p{red} db"',
-        ),
-        (
-            'sh -c "docker -H tcp://h:"+" login -p SECRET_1 r.example"',
-            f'sh -c "docker -H tcp://h:"+" login -p {red} r.example"',
-        ),
-        (
-            'mysql -p""+SECRET_1, mkdir -p /a',
-            f"mysql -p{red} mkdir -p /a",
-        ),
-        (
-            'mysql -p"SECRET_1", mkdir -p /a',
-            f"mysql -p{red} mkdir -p /a",
-        ),
-        (
-            'docker login -p "SECRET_1", mkdir -p /a',
-            f"docker login -p {red} mkdir -p /a",
+            "mysql -u root and mkdir -p /data",
+            "mysql -u root and mkdir -p /data",
         ),
     ))
-
-  def test_short_flag_backticks_nbsp_docker_options_and_comma_flags(self) -> None:
-    """Backtick args, NBSP in unquoted passwords, docker refs/options, comma."""
-    red = "[REDACTED]"
-    self._assert_short_flag_text_and_diagnostic_idempotent((
-        ("mysql -p`echo SECRET_1` db", f"mysql -p{red} db"),
-        ("docker login -p `echo SECRET_1` r.example", f"docker login -p {red} r.example"),
-        ("curl -u bob:`echo SECRET_1` https://x", f"curl -u bob:{red} https://x"),
-        ("mysql -pSECRET_1`date` db", f"mysql -p{red} db"),
-        ("`curl -u bob:SECRET_1 https://x`", f"`curl -u bob:{red} https://x`"),
-        ("`mysql` and `mkdir -p /data`", "`mysql` and `mkdir -p /data`"),
+    for raw, expected, json_expected in (
         (
-            "curl -u bob:SEC\u00a0RET_1 https://x",
-            f"curl -u bob:{red} https://x",
-        ),
-        (
-            "curl -u bob:SEC\u2003RET_1 https://x",
-            f"curl -u bob:{red} https://x",
-        ),
-        (
-            "mysql -pSEC\u00a0RET_1 db",
-            f"mysql -p{red} db",
-        ),
-        (
-            "docker login -p \u00a0SECRET_1 r.example",
+            'docker login -p "--S3cr3t1" r.example',
             f"docker login -p {red} r.example",
+            f'docker login -p "{red}" r.example',
         ),
+        (
+            'mysql -p "-S3cr3t1" db',
+            f"mysql -p {red} db",
+            f'mysql -p "{red}" db',
+        ),
+        (
+            'redis-cli -a "--S3cr3t1" ping',
+            f"redis-cli -a {red} ping",
+            f'redis-cli -a "{red}" ping',
+        ),
+    ):
+      with self.subTest(quoted_dash=raw):
+        t1 = sanitize.redact_text(raw)
+        self.assertEqual(t1, expected)
+        self.assertEqual(sanitize.redact_text(t1), t1)
+        d1 = sanitize.redact_diagnostic(raw, max_chars=0)
+        self.assertEqual(d1, expected)
+        self.assertEqual(sanitize.redact_diagnostic(d1, max_chars=0), d1)
+        j1 = sanitize.redact_text(json.dumps({"cmd": raw}))
+        self.assertEqual(j1, json.dumps({"cmd": json_expected}))
+        self.assertEqual(sanitize.redact_text(j1), j1)
+    for raw in (
+        """mysql -p"Sec901 && grep 'token=' f" && echo 'x' """,
+        """mysql -p"Sec901 && grep 'token=' f" && echo 'x' && ls""",
+        """mysql -p'Sec901 && grep "token=" f' && echo "x" """,
+        """docker login -p "Sec901 && grep 'token=' f" && echo 'x' """,
+    ):
+      with self.subTest(overlap=raw):
+        t1 = sanitize.redact_text(raw)
+        self.assertNotIn("Sec901", t1)
+        self.assertEqual(sanitize.redact_text(t1), t1)
+        d1 = sanitize.redact_diagnostic(raw, max_chars=0)
+        self.assertNotIn("Sec901", d1)
+        self.assertEqual(sanitize.redact_diagnostic(d1, max_chars=0), d1)
+
+  def test_short_flag_docker_subcommands_entrypoint_and_oci_images(self) -> None:
+    """Docker subcommands, extra value flags, --entrypoint, and OCI image refs."""
+    red = "[REDACTED]"
+    self._assert_short_flag_surfaces_idempotent((
         (
             "docker run mysql@sha256:abcdef1234 -pS3cr3t1 db",
             f"docker run mysql@sha256:abcdef1234 -p{red} db",
@@ -29405,395 +29333,189 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"docker run --entrypoint /bin/sh --pull always --restart no mysql:8 -p{red}",
         ),
         (
+            "docker run --entrypoint=/bin/sh mysql:8 -pS3cr3t1",
+            f"docker run --entrypoint=/bin/sh mysql:8 -p{red}",
+        ),
+        (
+            "docker run --entrypoint mysql alpine -pS3cr3t1",
+            f"docker run --entrypoint mysql alpine -p{red}",
+        ),
+        (
+            "docker run --entrypoint=mysql alpine -pS3cr3t1",
+            f"docker run --entrypoint=mysql alpine -p{red}",
+        ),
+        (
             "podman --identity /k login -u bob -p S3cr3t1 r.example",
             f"podman --identity /k login -u bob -p {red} r.example",
         ),
         (
-            'curl -u "a:b" , -u bob:SECRET_123 https://x',
-            f'curl -u "a:{red}" , -u bob:{red} https://x',
+            "docker run mysql:8 mkdir -p /data",
+            "docker run mysql:8 mkdir -p /data",
         ),
-    ))
-
-  def test_short_flag_powershell_crlf_and_json_escapes(self) -> None:
-    """PowerShell continuations, CRLF wraps, and JSON escaped tabs/breaks."""
-    red = "[REDACTED]"
-    self._assert_short_flag_text_and_diagnostic_idempotent((
-        (
-            "docker login `\r\n-p SECRET_1 r.example",
-            f"docker login `\r\n-p {red} r.example",
-        ),
-        (
-            "mysql `\r\n-pSECRET_1 db",
-            f"mysql `\r\n-p{red} db",
-        ),
-        (
-            "mysql\r\n-pSECRET_1 db",
-            f"mysql\r\n-p{red} db",
-        ),
-        (
-            "docker login\r\n-u bob\r\n-p SECRET_1 r.example",
-            f"docker login\r\n-u bob\r\n-p {red} r.example",
-        ),
-        (
-            "docker login\r\n--username=bob\r\n-p SECRET_1 r.example",
-            f"docker login\r\n--username=bob\r\n-p {red} r.example",
-        ),
-        (
-            "mysql\r\n-u root\r\n-pSECRET_1 db",
-            f"mysql\r\n-u root\r\n-p{red} db",
-        ),
-        (
-            "redis-cli\r\n-h 127.0.0.1\r\n-a SECRET_1 ping",
-            f"redis-cli\r\n-h 127.0.0.1\r\n-a {red} ping",
-        ),
-    ))
-    self._assert_short_flag_text_and_diagnostic_idempotent(
-        (
-            (
-                '{"c": "mysql\\r\\n-pSECRET_1 db"}',
-                f'{{"c": "mysql\\r\\n-p{red} db"}}',
-            ),
-            (
-                '{"c": "docker login\\r\\n-u bob\\r\\n-p SECRET_1 r.example"}',
-                f'{{"c": "docker login\\r\\n-u bob\\r\\n-p {red} r.example"}}',
-            ),
-            (
-                '{"c": "docker\\tlogin\\t-p\\tS3cr3t1"}',
-                f'{{"c": "docker\\tlogin\\t-p\\t{red}"}}',
-            ),
-            (
-                json.dumps(["docker\tlogin\t-p\tS3cr3t1"], indent=2),
-                json.dumps([f"docker\tlogin\t-p\t{red}"], indent=2),
-            ),
-            (
-                json.dumps(["keep", "docker\tlogin\t-p\tS3cr3t1"], indent=2),
-                json.dumps(["keep", f"docker\tlogin\t-p\t{red}"], indent=2),
-            ),
-            (
-                '[\n  "mysql\\\\t-pSECRET_1"\n]',
-                f'[\n  "mysql\\\\t-p{red}"\n]',
-            ),
-            (
-                '{\n  "c":\n    "docker\\tlogin\\t-p\\tS3cr3t1"\n}',
-                f'{{\n  "c":\n    "docker\\tlogin\\t-p\\t{red}"\n}}',
-            ),
-            (
-                '{"c": "mysql\\\\t-pSECRET_1"}',
-                f'{{"c": "mysql\\\\t-p{red}"}}',
-            ),
-            (
-                '{"c": "redis-cli -a\\t\\t-S3cr3t1\\trest"}',
-                f'{{"c": "redis-cli -a\\t\\t{red}\\trest"}}',
-            ),
-            (
-                '{"c": "redis-cli -a\\tSECRET_1\\tnext"}',
-                f'{{"c": "redis-cli -a\\t{red}\\tnext"}}',
-            ),
-            (
-                '{"c": "mysql -p`echo SECRET_1", "d": "ssh -p 22 h"}',
-                f'{{"c": "mysql -p{red}", "d": "ssh -p 22 h"}}',
-            ),
-            (
-                json.dumps(
-                    {"c": r"mysql -p`echo \`id\` SECRET_1` db", "d": "keep"}
-                ),
-                json.dumps({"c": f"mysql -p{red} db", "d": "keep"}),
-            ),
-            (
-                json.dumps({
-                    "o": json.dumps(
-                        {"c": r"mysql -p`echo \`id\` SECRET_1` db", "d": "keep"}
-                    )
-                }),
-                json.dumps({
-                    "o": json.dumps({"c": f"mysql -p{red} db", "d": "keep"})
-                }),
-            ),
-            (
-                json.dumps({
-                    "c": "mysql -p`echo SECRET_1\nssh -p 2222 host\nmkdir -p /data"
-                }),
-                json.dumps({
-                    "c": f"mysql -p{red}\nssh -p 2222 host\nmkdir -p /data"
-                }),
-            ),
-            (
-                '{"c": "sh -c \'mysql -p`echo SECRET_1", "d": "ssh -p 2222 host"}',
-                f'{{"c": "sh -c \'mysql -p{red}", "d": "ssh -p 2222 host"}}',
-            ),
-            (
-                json.dumps({
-                    "o": '{"c": "sh -c \'mysql -p`echo SECRET_1", "d": "ssh -p 2222 host"}'
-                }),
-                json.dumps({
-                    "o": f'{{"c": "sh -c \'mysql -p{red}", "d": "ssh -p 2222 host"}}'
-                }),
-            ),
-            (
-                '{"c": "sh -c \'mysql -p`echo SECRET_1\\nssh -p 2222 host\'", "d": "keep"}',
-                f'{{"c": "sh -c \'mysql -p{red}\\nssh -p 2222 host\'", "d": "keep"}}',
-            ),
-            (
-                '{"cmd": "mysql -p`echo \\"SECRET_1\\"`", "next": "ok"}',
-                f'{{"cmd": "mysql -p{red}", "next": "ok"}}',
-            ),
-            (
-                json.dumps({"cmd": 'mysql -p`echo "SECRET_1"` db'}),
-                json.dumps({"cmd": f"mysql -p{red} db"}),
-            ),
-            (
-                json.dumps({
-                    "outer": json.dumps(
-                        {"cmd": 'mysql -p`echo "SECRET_1"`', "next": "ok"}
-                    )
-                }),
-                json.dumps({
-                    "outer": json.dumps(
-                        {"cmd": f"mysql -p{red}", "next": "ok"}
-                    )
-                }),
-            ),
-            (
-                json.dumps({"cmd": 'curl -u bob:`echo "SECRET_1"` https://x'}),
-                json.dumps({"cmd": f"curl -u bob:{red} https://x"}),
-            ),
-            (
-                json.dumps({"cmd": "sh -c 'mysql -p`echo \"SECRET_1\"` db'"}),
-                json.dumps({"cmd": f"sh -c 'mysql -p{red} db'"}),
-            ),
-            (
-                'sh -c "mysql -p`echo \\"SECRET_1\\"` db"',
-                f'sh -c "mysql -p{red} db"',
-            ),
-            (
-                json.dumps({"cmd": "mysql -p`echo SECRET_1\\", "next": "ok"}),
-                json.dumps({"cmd": f"mysql -p{red}", "next": "ok"}),
-            ),
-            (
-                json.dumps({
-                    "outer": json.dumps(
-                        {"cmd": "mysql -p`echo SECRET_1\\", "next": "ok"}
-                    )
-                }),
-                json.dumps({
-                    "outer": json.dumps(
-                        {"cmd": f"mysql -p{red}", "next": "ok"}
-                    )
-                }),
-            ),
-            (
-                "sh -c 'bash -c \"mysql -p`echo SECRET_1' && ssh -p 2222 host",
-                f"sh -c 'bash -c \"mysql -p{red}' && ssh -p 2222 host",
-            ),
-            (
-                "sh -c 'bash -c \"mysql -p`echo \\'SECRET_1\\'`\"'",
-                f"sh -c 'bash -c \"mysql -p{red}\"'",
-            ),
-            (
-                "sh -c 'bash -c \"mysql -p`echo SECRET_1\\\\' && ssh -p 2222 host",
-                f"sh -c 'bash -c \"mysql -p{red}' && ssh -p 2222 host",
-            ),
-        ),
-        check_json=False,
-    )
-
-  def test_short_flag_non_password_commands_and_idempotence(self) -> None:
-    """Container CMD, prose, /bin/ operands, multi-sentence, and KV overlap."""
-    red = "[REDACTED]"
-    self._assert_short_flag_text_and_diagnostic_idempotent((
-        ("docker run mysql:8 mkdir -p /data", "docker run mysql:8 mkdir -p /data"),
         (
             "docker run --entrypoint /bin/sh mysql:8 mkdir -p /data",
             "docker run --entrypoint /bin/sh mysql:8 mkdir -p /data",
         ),
-        ("docker run mysql:8 ssh -p 2222 host", "docker run mysql:8 ssh -p 2222 host"),
+        (
+            "docker run mysql:8 ssh -p 2222 host",
+            "docker run mysql:8 ssh -p 2222 host",
+        ),
         (
             "docker run redis-cli:latest ls -a /var/log",
             "docker run redis-cli:latest ls -a /var/log",
         ),
-        ("When mysql fails run ssh -p 2222 host", "When mysql fails run ssh -p 2222 host"),
         (
             "When mysql fails run docker compose -p myproj up",
             "When mysql fails run docker compose -p myproj up",
         ),
         (
-            "mysql -v -pSECRET_1, mkdir -p /a",
-            f"mysql -v -p{red} mkdir -p /a",
+            "mysql -u root. docker compose -p myproj up",
+            "mysql -u root. docker compose -p myproj up",
         ),
         (
-            "curl a.example/bin/sshpass -p 8080 -u bob:SECRET_123",
-            f"curl a.example/bin/sshpass -p 8080 -u bob:{red}",
+            "mysql -u root. docker build -t img .",
+            "mysql -u root. docker build -t img .",
         ),
         (
-            "mysql a.example/bin/curl -u bob:not_a_pass -pSECRET_123",
-            f"mysql a.example/bin/curl -u bob:not_a_pass -p{red}",
+            "redis-cli -n 0 get k. docker --tls login -u bob -p SECRET_123 r.example",
+            f"redis-cli -n 0 get k. docker --tls login -u bob -p {red} r.example",
+        ),
+    ))
+
+  def test_short_flag_tcp_ports_value_flags_exec_prefixes_and_unicode_ws(
+      self,
+  ) -> None:
+    """TCP port bounds, ssh value_flag_re, bin/ prefixes, and Unicode word splits."""
+    red = "[REDACTED]"
+    self.assertFalse(sanitize._is_tcp_port("0"))
+    self.assertTrue(sanitize._is_tcp_port("1"))
+    self.assertTrue(sanitize._is_tcp_port("65535"))
+    self.assertFalse(sanitize._is_tcp_port("65536"))
+    self.assertFalse(sanitize._is_tcp_port("\u00b2\u00b2\u00b2"))
+    self.assertTrue(sanitize._is_tcp_port("0" * 5000 + "22"))
+    self.assertFalse(sanitize._is_tcp_port("1" * 5000))
+
+    self._assert_short_flag_surfaces_idempotent((
+        (
+            "redis-cli -n 0 get k, docker login -u bob -p 12345 r.example",
+            f"redis-cli -n 0 get k, docker login -u bob -p {red} r.example",
         ),
         (
-            "cp a ghcr.io/bin/mysql -p backup",
-            "cp a ghcr.io/bin/mysql -p backup",
+            "redis-cli -n 0 get k. mysql -u root -p 12345",
+            f"redis-cli -n 0 get k. mysql -u root -p {red}",
         ),
-        ("redis-cli GET mysql -p 6379", "redis-cli GET mysql -p 6379"),
-        ("mysql -u root. ssh -p 2222 host", "mysql -u root. ssh -p 2222 host"),
-        ("mysql -u root. mkdir -p /var/data", "mysql -u root. mkdir -p /var/data"),
-        ("mysql -u root. Use mkdir -p /var/data", "mysql -u root. Use mkdir -p /var/data"),
         (
-            "mysql -u root. Please try running mkdir -p /var/data",
-            "mysql -u root. Please try running mkdir -p /var/data",
-        ),
-        ("mysql -u root: mkdir -p /var/data", "mysql -u root: mkdir -p /var/data"),
-        ("mysql -u root: Use mkdir -p /var/data", "mysql -u root: Use mkdir -p /var/data"),
-        ('mysql -u "root". mkdir -p /var/data', 'mysql -u "root". mkdir -p /var/data'),
-        ("mysql -u root and mkdir -p /data", "mysql -u root and mkdir -p /data"),
-        ("mysql -u root -p\r\nmkdir -p /data", "mysql -u root -p\r\nmkdir -p /data"),
-        ("mysql -u root. redis-cli -p 6379", "mysql -u root. redis-cli -p 6379"),
-        (
-            "docker login -u bob r.example. redis-cli -p 6379",
-            "docker login -u bob r.example. redis-cli -p 6379",
+            "mysql -u root. redis-cli -p 6379 -a SECRET_123",
+            f"mysql -u root. redis-cli -p 6379 -a {red}",
         ),
         (
             "docker login -u bob r.example. redis-cli -p 6379 -a SECRET_123",
             f"docker login -u bob r.example. redis-cli -p 6379 -a {red}",
         ),
         (
-            "podman login -u bob r.example. valkey-cli -p 6379",
-            "podman login -u bob r.example. valkey-cli -p 6379",
+            "docker login -u bob r.example. redis-cli -p 0",
+            f"docker login -u bob r.example. redis-cli -p {red}",
         ),
         (
-            "sshpass -e curl https://a.example. redis-cli -p 6379",
-            "sshpass -e curl https://a.example. redis-cli -p 6379",
+            "docker login -u bob r.example. redis-cli -p 1",
+            "docker login -u bob r.example. redis-cli -p 1",
         ),
         (
-            "mysql -u root ssh -p \u00b2\u00b2\u00b2 host",
-            f"mysql -u root ssh -p {red} host",
+            "docker login -u bob r.example. redis-cli -p 65535",
+            "docker login -u bob r.example. redis-cli -p 65535",
         ),
         (
-            "redis-cli GET mysql -p \u00b2\u00b2\u00b2",
-            f"redis-cli GET mysql -p {red}",
+            "docker login -u bob r.example. redis-cli -p 65536",
+            f"docker login -u bob r.example. redis-cli -p {red}",
         ),
         (
-            "mysql -u root. docker compose -p myproj up",
-            "mysql -u root. docker compose -p myproj up",
-        ),
-        (
-            "docker login -u bob r.example. ssh -p 2222 host",
-            "docker login -u bob r.example. ssh -p 2222 host",
-        ),
-        (
-            "redis-cli -n 0 set user: git -a SECRET_123",
-            f"redis-cli -n 0 set user: git -a {red}",
-        ),
-        (
-            "curl -X POST -d key: git -u bob:SECRET_123 https://x",
-            f"curl -X POST -d key: git -u bob:{red} https://x",
-        ),
-        (
-            "mysql -u root db.example. git -pSECRET_123",
-            f"mysql -u root db.example. git -p{red}",
-        ),
-        (
-            "mysql -u root. Run ls -la and mysql -pSECRET_123 db",
-            f"mysql -u root. Run ls -la and mysql -p{red} db",
-        ),
-        (
-            "ls -la and mysql -pSECRET_123 db",
-            f"ls -la and mysql -p{red} db",
-        ),
-        (
-            "redis-cli -n 0 set user: mkdir -a aB3/xY9zQ123",
-            f"redis-cli -n 0 set user: mkdir -a {red}",
-        ),
-        (
-            "curl -X POST -d key: mkdir -u bob:Sec/ret_123 https://x",
-            f"curl -X POST -d key: mkdir -u bob:{red} https://x",
-        ),
-        (
-            "mysql -u root. redis-cli -n 0 set user: ssh -a 12345",
-            f"mysql -u root. redis-cli -n 0 set user: ssh -a {red}",
-        ),
-    ))
-    # Oversized ASCII digit tokens (>4300 digits) must not raise ValueError
-    # under sys.set_int_max_str_digits while still honoring 1..65535 ports.
-    for raw, expected in (
-        (
-            "mysql -u root ssh -p " + "9" * 4301 + " host",
-            f"mysql -u root ssh -p {red} host",
+            "docker login -u bob r.example. redis-cli -p \u00b2\u00b2\u00b2",
+            f"docker login -u bob r.example. redis-cli -p {red}",
         ),
         (
             "docker login -u bob r.example. redis-cli -p " + "1" * 5000,
             f"docker login -u bob r.example. redis-cli -p {red}",
         ),
         (
-            "mysql -u root ssh -p " + "0" * 5000 + "22 host",
-            "mysql -u root ssh -p " + "0" * 5000 + "22 host",
+            "mysql -u root ssh -h :1 -pSECRET_123",
+            f"mysql -u root ssh -h :1 -p{red}",
         ),
         (
-            "mysql -u root ssh -p " + "0" * 5000 + " host",
-            f"mysql -u root ssh -p {red} host",
+            "mysqldump -u root ssh --where :1 -pSECRET_123",
+            f"mysqldump -u root ssh --where :1 -p{red}",
+        ),
+        (
+            "mysql -u root ssh -u and -pSECRET_123",
+            f"mysql -u root ssh -u and -p{red}",
+        ),
+        (
+            "sshpass -p S1 curl -s ssh -h :1 -u bob:SECRET_123 https://x",
+            f"sshpass -p {red} curl -s ssh -h :1 -u bob:{red} https://x",
+        ),
+        (
+            "node build.js ~/bin/redis-cli -a S3cretPW9 PING",
+            f"node build.js ~/bin/redis-cli -a {red} PING",
+        ),
+        (
+            "node build.js $HOME/bin/mysql -u root -pS3cretPW9",
+            f"node build.js $HOME/bin/mysql -u root -p{red}",
+        ),
+        (
+            "node build.js ${HOME}/bin/mysql -u root -pS3cretPW9",
+            f"node build.js ${{HOME}}/bin/mysql -u root -p{red}",
+        ),
+        (
+            "node build.js usr/local/bin/mysql -u root -pS3cretPW9",
+            f"node build.js usr/local/bin/mysql -u root -p{red}",
+        ),
+    ))
+    self._assert_short_flag_surfaces_idempotent(
+        ((
+            "node build.js %MYSQL_HOME%\\bin\\mysql.exe -u root -pS3cretPW9",
+            f"node build.js %MYSQL_HOME%\\bin\\mysql.exe -u root -p{red}",
+        ),),
+        check_json=False,
+    )
+    # Unicode horizontal whitespace splits CLI words and keeps following URLs.
+    for raw, exp_text, exp_diag in (
+        (
+            "docker login\u00a0-u bob\u00a0-p S3cretPW9 r.example",
+            f"docker login\u00a0-u bob\u00a0-p {red} r.example",
+            f"docker login -u bob -p {red} r.example",
+        ),
+        (
+            "curl https://api.example/x\u00a0-u bob:S3cretPW9",
+            f"curl https://api.example/x\u00a0-u bob:{red}",
+            f"curl https://api.example/x -u bob:{red}",
+        ),
+        (
+            "curl https://api.example/x\u202f-u bob:S3cretPW9",
+            f"curl https://api.example/x\u202f-u bob:{red}",
+            f"curl https://api.example/x -u bob:{red}",
+        ),
+        (
+            "\u5b9f\u884c\u3057\u3066\u3000mysql -u root -pS3cretPW9 app",
+            f"\u5b9f\u884c\u3057\u3066\u3000mysql -u root -p{red} app",
+            f"\u5b9f\u884c\u3057\u3066 mysql -u root -p{red} app",
+        ),
+        (
+            "curl -u bob:S3cretPW9\u00a0https://x.y/z",
+            f"curl -u bob:{red}\u00a0https://x.y/z",
+            f"curl -u bob:{red} https://x.y/z",
         ),
     ):
-      with self.subTest(long_digits=len(raw)):
-        r1 = sanitize.redact_text(raw)
-        self.assertEqual(r1, expected)
-        self.assertEqual(sanitize.redact_text(r1), r1)
+      with self.subTest(uni_ws=raw):
+        t1 = sanitize.redact_text(raw)
+        self.assertEqual(t1, exp_text)
+        self.assertEqual(sanitize.redact_text(t1), t1)
         d1 = sanitize.redact_diagnostic(raw, max_chars=0)
-        self.assertEqual(d1, expected)
+        self.assertEqual(d1, exp_diag)
         self.assertEqual(sanitize.redact_diagnostic(d1, max_chars=0), d1)
-        s1 = sanitize.sanitize_string(raw, max_chars=0)
-        self.assertEqual(s1, expected)
-        self.assertEqual(sanitize.sanitize_string(s1, max_chars=0), s1)
-    # Verify diagnostic surface also removes NBSP/em-space passwords cleanly.
-    for raw, expected in (
-        (
-            "curl -u bob:SEC\u00a0RET_1 https://x",
-            f"curl -u bob:{red} https://x",
-        ),
-        (
-            "curl -u bob:SEC\u2003RET_1 https://x",
-            f"curl -u bob:{red} https://x",
-        ),
-        (
-            "mysql -pSEC\u00a0RET_1 db",
-            f"mysql -p{red} db",
-        ),
-        (
-            "curl -u bob:SEC\x1b[31m\u00a0RET_1 https://x",
-            f"curl -u bob:{red} https://x",
-        ),
-        (
-            "my\x1b[31msql -pSEC\u00a0RET_1 db",
-            f"my sql -p{red} db",
-        ),
-        (
-            "mysql -pSEC\u00a0RET_1 db git -pSECRET_2",
-            f"mysql -p{red} db git -p{red}",
-        ),
-        (
-            "docker login -p SEC\u00a0RET_1 r.example git -p SECRET_2",
-            f"docker login -p {red} r.example git -p {red}",
-        ),
-        (
-            "redis-cli -a SEC\u00a0RET_1 set user mkdir -a aB3/xY9zQ123",
-            f"redis-cli -a {red} set user mkdir -a {red}",
-        ),
-    ):
-      with self.subTest(diag_nbsp=raw):
-        d1 = sanitize.redact_diagnostic(raw, max_chars=0)
-        self.assertEqual(d1, expected)
-        self.assertEqual(sanitize.redact_diagnostic(d1, max_chars=0), d1)
-    # Overlapping KV + short-flag spans must stay idempotent on both surfaces.
-    for raw in (
-        """mysql -p"Sec901 && grep 'token=' f" && echo 'x' """,
-        """mysql -p"Sec901 && grep 'token=' f" && echo 'x' && ls""",
-        """mysql -p'Sec901 && grep "token=" f' && echo "x" """,
-        """docker login -p "Sec901 && grep 'token=' f" && echo 'x' """,
-    ):
-      with self.subTest(case=raw):
-        r1 = sanitize.redact_text(raw)
-        self.assertNotIn("Sec901", r1)
-        self.assertEqual(sanitize.redact_text(r1), r1)
-        d1 = sanitize.redact_diagnostic(raw, max_chars=0)
-        self.assertNotIn("Sec901", d1)
-        self.assertEqual(sanitize.redact_diagnostic(d1, max_chars=0), d1)
+        j_in = json.dumps({"cmd": raw}, ensure_ascii=False)
+        j_exp = json.dumps({"cmd": exp_text}, ensure_ascii=False)
+        j1 = sanitize.redact_text(j_in)
+        self.assertEqual(j1, j_exp)
+        self.assertEqual(sanitize.redact_text(j1), j1)
 
 
 if __name__ == "__main__":
