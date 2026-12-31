@@ -172,6 +172,12 @@ _LOAD_JOB_CLAIM_SECURITY_PREFIXES = (
     "load_job_io_error: Refusing symlink directory:",
     "load_job_io_error: Refusing world-writable directory:",
     "load_job_io_error: Refusing unsafe directory:",
+    "load_job_io_error: Spool directory ",
+    "load_job_io_error: Directory ",
+    "load_job_io_error: Expected directory at ",
+    "load_job_io_error: Refusing spool directory ",
+    "load_job_io_error: Refusing non-regular file:",
+    "load_job_io_error: File ",
 )
 _LOAD_JOB_BLOCKED_PREFIXES = (
     "load_job_manifest_version:",
@@ -234,6 +240,19 @@ def _with_load_job_settings(base_cfg: Any, source_cfg: Any) -> Any:
     return merged
 
 
+def _transport_settings_key(cfg: Any) -> tuple[Any, ...]:
+    """Comparable key for transport and load-job billing/batching settings."""
+    transport = _parse_transport(getattr(cfg, "transport", None)) or "insert_all"
+    if transport != "load_job":
+        return ("insert_all",)
+    return (
+        "load_job",
+        str(getattr(cfg, "load_job_project", "") or "").strip(),
+        getattr(cfg, "load_job_interval_s", _DEFAULT_LOAD_JOB_INTERVAL_S),
+        getattr(cfg, "load_job_max_bytes", _DEFAULT_LOAD_JOB_MAX_BYTES),
+    )
+
+
 def _flush_marker_id(dest_dir: Path) -> tuple[int, int, int, int, int] | None:
     """Return stat identity for a regular ``.load_flush`` file, else ``None``."""
     try:
@@ -289,6 +308,31 @@ def _status_seq_from_record(rec: Mapping[str, Any] | None) -> int:
 def _read_status_seq(dest_dir: Path) -> int:
     """Return the current ``status_seq`` recorded in ``.drain_status.json``, or ``0``."""
     return _status_seq_from_record(_read_status_snapshot(dest_dir))
+
+
+# The last_error of a `flush --wait` that gave up on .drainer.lock. It says
+# nothing about delivery, so it never replaces a recorded failure or outlives
+# the "locked" record it is written in.
+_LOCK_WAIT_TIMEOUT = "lock_wait_timeout"
+_NON_DELIVERY_PEER_ERRORS: frozenset[str] = frozenset(
+    {"drainer_lock_held", _LOCK_WAIT_TIMEOUT}
+)
+
+
+def _peer_status_mergeable(
+    peer: Mapping[str, Any], *, pre_status: Mapping[str, Any] | None
+) -> bool:
+    """Return True when ``peer`` can contribute delivery dispositions since ``pre_status``.
+
+    A ``"locked"`` record has no delivery counters of its own, but carries the
+    monotonic ``cumulative`` counters inherited from earlier peers; accept it
+    only when cumulative deltas can be computed cleanly.
+    """
+    if peer.get("outcome") != "locked":
+        return True
+    return isinstance(peer.get("cumulative"), Mapping) and (
+        pre_status is not None or _status_seq_from_record(peer) == 1
+    )
 
 
 def _merge_peer_status(
@@ -359,9 +403,13 @@ def _merge_peer_status(
         or peer_had_error
         or peer_outcome in ("rejected", "partial", "error")
     )
-    peer_err = peer.get("last_error") or (
-        peer_cum.get("last_error") if use_cumulative else None
-    )
+    raw_peer_err = peer.get("last_error")
+    if raw_peer_err in _NON_DELIVERY_PEER_ERRORS:
+        raw_peer_err = None
+    cum_err = peer_cum.get("last_error") if use_cumulative else None
+    if cum_err in _NON_DELIVERY_PEER_ERRORS:
+        cum_err = None
+    peer_err = raw_peer_err or cum_err
     if stats.get("last_error") is None and peer_err and has_peer_failure:
         stats["last_error"] = peer_err
     return peer_had_error
@@ -541,10 +589,6 @@ def _acquire_status_lock(dest_dir: Path, *, wait_s: float = 0.5) -> Iterator[boo
             pass
 
 
-# The last_error of a `flush --wait` that gave up on .drainer.lock. It says
-# nothing about delivery, so it never replaces a recorded failure or outlives
-# the "locked" record it is written in.
-_LOCK_WAIT_TIMEOUT = "lock_wait_timeout"
 _HOLDER_STATUS_LOCK_WAIT_S = 5.0
 _LOCKED_STATUS_LOCK_WAIT_S = 0.25
 
@@ -595,6 +639,9 @@ def _persist_drain_status(
     deadline: float | None = None,
     peer_merged_counts: Mapping[str, int] | None = None,
     peer_had_error: bool = False,
+    own_error: bool | None = None,
+    already_persisted_counts: Mapping[str, int] | None = None,
+    persisted_counts_out: dict[str, int] | None = None,
 ) -> bool:
     """Persist the latest drain summary to ``dest_dir/.drain_status.json``.
 
@@ -684,6 +731,15 @@ def _persist_drain_status(
             return True, cur_seq
         return False, cur_seq
 
+    pending_own_deltas: dict[str, int] = {}
+
+    def _record_persisted_counts() -> None:
+        if persisted_counts_out is None:
+            return
+        for key, val in pending_own_deltas.items():
+            if val > 0:
+                persisted_counts_out[key] = persisted_counts_out.get(key, 0) + val
+
     def _build_record(
         effective_lease: str,
         *,
@@ -694,10 +750,12 @@ def _persist_drain_status(
     ) -> dict[str, Any] | None:
         prev_seq = max(0, int(min_seq))
         merged_counts = peer_merged_counts or {}
+        already_persisted = already_persisted_counts or {}
         own_rows_sent = max(
             0,
             _safe_nonneg_int(stats.get("rows_sent"))
-            - _safe_nonneg_int(merged_counts.get("rows_sent")),
+            - _safe_nonneg_int(merged_counts.get("rows_sent"))
+            - _safe_nonneg_int(already_persisted.get("rows_sent")),
         )
         # Nothing was delivered and nothing failed, so the last failure stands.
         keeps_last_error = (
@@ -705,32 +763,38 @@ def _persist_drain_status(
         )
         existing: Any = None
         read_error = False
-        try:
-            if (
-                repair_written_seq is not None
-                or require_dest_lock_held
-                or keeps_last_error
-            ):
+        allow_retry_read = (
+            repair_written_seq is None
+            and not require_dest_lock_held
+            and not keeps_last_error
+        )
+        for _ in range(2 if allow_retry_read else 1):
+            try:
                 existing = _spool.read_drain_status(
                     dest_dir, raise_on_read_error=True
                 )
-            else:
-                existing = _spool.read_drain_status(dest_dir)
-        except FileNotFoundError:
-            existing = None
-        except OSError:
-            # Non-ENOENT stat/open/read errors fail closed on follow-up repair
-            # and lock-loser writes so a transient permission/I/O error cannot
-            # overwrite a newer lease or terminal status, and on a write that
-            # would keep last_error so it cannot erase one; missing and corrupt
-            # JSON files still return None.
-            existing = None
-            read_error = True
-        if read_error and keeps_last_error:
+                read_error = False
+                break
+            except FileNotFoundError:
+                existing = None
+                read_error = False
+                break
+            except _spool.SpoolSecurityError:
+                existing = None
+                read_error = True
+                break
+            except OSError:
+                # Non-ENOENT stat/open/read errors fail closed so a permission
+                # or I/O error cannot overwrite a newer lease or terminal
+                # status, erase last_error, or reset status_seq/cumulative to
+                # 0; writes that replace last_error retry once on a transient
+                # read error before failing closed. Missing and corrupt JSON
+                # files still return None.
+                existing = None
+                read_error = True
+        if read_error:
             return None
         if repair_written_seq is not None:
-            if read_error:
-                return None
             needs_repair, cur_seq = _should_repair_status(
                 existing, repair_written_seq
             )
@@ -738,8 +802,6 @@ def _persist_drain_status(
                 return None
             prev_seq = max(prev_seq, cur_seq)
         if require_dest_lock_held:
-            if read_error:
-                return None
             if isinstance(existing, dict):
                 ex_lease = str(existing.get("lease_id") or "").strip()
                 if (
@@ -780,8 +842,10 @@ def _persist_drain_status(
         if repair_written_seq is not None and isinstance(repair_cumulative, Mapping):
             cumulative: dict[str, Any] = dict(repair_cumulative)
         elif require_dest_lock_held or stats.get("outcome") == "locked":
+            pending_own_deltas.clear()
             cumulative = dict(prev_cum)
         else:
+            pending_own_deltas.clear()
             cumulative = dict(prev_cum)
             own_dead = 0
             own_uncertain = 0
@@ -789,17 +853,25 @@ def _persist_drain_status(
                 own_val = max(
                     0,
                     _safe_nonneg_int(stats.get(key))
-                    - _safe_nonneg_int(merged_counts.get(key)),
+                    - _safe_nonneg_int(merged_counts.get(key))
+                    - _safe_nonneg_int(already_persisted.get(key)),
                 )
+                pending_own_deltas[key] = own_val
                 cumulative[key] = prev_cum[key] + own_val
                 if key in ("rows_dead_lettered", "files_dead_lettered"):
                     own_dead += own_val
                 elif key in ("rows_uncertain", "files_uncertain"):
                     own_uncertain += own_val
-            own_error = stats.get("outcome") == "error" and not peer_had_error
-            if own_error:
+            effective_own_error = (
+                bool(own_error)
+                if own_error is not None
+                else (stats.get("outcome") == "error" and not peer_had_error)
+            )
+            if effective_own_error:
                 cumulative["error_outcomes"] = prev_cum["error_outcomes"] + 1
-            if (own_dead > 0 or own_uncertain > 0 or own_error) and stats.get("last_error"):
+            if (
+                own_dead > 0 or own_uncertain > 0 or effective_own_error
+            ) and stats.get("last_error"):
                 cumulative["last_error"] = stats["last_error"]
         rec: dict[str, Any] = {
             "last_run_at": time.time(),
@@ -880,6 +952,7 @@ def _persist_drain_status(
                     try:
                         if written_rec is not None:
                             _spool.write_drain_status(dest_dir, written_rec)
+                            _record_persisted_counts()
                             unlocked_fallback_rec = written_rec
                     finally:
                         if dest_lock_release is not None:
@@ -924,6 +997,7 @@ def _persist_drain_status(
                     wrote_attempted = True
                     try:
                         _spool.write_drain_status(dest_dir, rec_to_write)
+                        _record_persisted_counts()
                     finally:
                         if dest_lock_release is not None:
                             dest_lock_release()
@@ -945,6 +1019,7 @@ def _persist_drain_status(
             try:
                 if fallback_rec is not None:
                     _spool.write_drain_status(dest_dir, fallback_rec)
+                    _record_persisted_counts()
             finally:
                 if dest_lock_release is not None:
                     dest_lock_release()
@@ -1857,7 +1932,7 @@ def _restore_claimed_envelope(src_claim: Path, orig_path: Path | None) -> Path:
             if _same_inode(src_claim, preferred):
                 try:
                     os.unlink(str(src_claim))
-                except OSError:
+                except FileNotFoundError:
                     pass
                 _spool._fsync_dir(dest)
                 return preferred
@@ -1875,7 +1950,7 @@ def _restore_claimed_envelope(src_claim: Path, orig_path: Path | None) -> Path:
         else:
             try:
                 os.unlink(str(src_claim))
-            except OSError:
+            except FileNotFoundError:
                 pass
             _spool._fsync_dir(dest)
             return preferred
@@ -1900,6 +1975,23 @@ def _try_restore_claimed_envelope(src_claim: Path, orig_path: Path | None) -> Pa
         return None
 
 
+def _pending_file_inodes(dest_dir: Path) -> set[tuple[int, int]]:
+    """Return ``(st_dev, st_ino)`` pairs for visible regular ``.json`` pending files."""
+    inodes: set[tuple[int, int]] = set()
+    with _spool.open_dir_entries(dest_dir) as entries:
+        for entry in entries:
+            name = entry.name
+            if name.startswith(".") or not name.endswith(".json"):
+                continue
+            try:
+                st = os.lstat(dest_dir / name)
+            except OSError:
+                continue
+            if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode) and st.st_ino != 0:
+                inodes.add((st.st_dev, st.st_ino))
+    return inodes
+
+
 def _recover_drainer_claims(
     dest_dir: Path, *, claim_names: Sequence[str] | None = None
 ) -> int:
@@ -1917,6 +2009,7 @@ def _recover_drainer_claims(
         )
     if not names:
         return 0
+    pending_inodes = _pending_file_inodes(dest_dir)
     euid = _spool._euid()
     recovered = 0
     for name in names:
@@ -1933,6 +2026,14 @@ def _recover_drainer_claims(
             raise _spool.SpoolSecurityError(
                 f"Claim file {claim_path} owned by another uid"
             )
+        if st.st_ino != 0 and (st.st_dev, st.st_ino) in pending_inodes:
+            try:
+                os.unlink(claim_path)
+            except FileNotFoundError:
+                pass
+            _spool._fsync_dir(dest_dir)
+            recovered += 1
+            continue
         target_name = _parse_drainer_claim_name(name)
         orig_path = dest_dir / target_name if target_name else None
         _restore_claimed_envelope(claim_path, orig_path)
@@ -1967,6 +2068,18 @@ def _envelope_dest_key(env: Mapping[str, Any]) -> tuple[Any, ...]:
     )
 
 
+# Replay/quarantine authorization fields that control whether batch_exporter
+# treats an envelope as explicitly authorized to bypass already-handled dedup
+# (matches batch_exporter._SENT_ALIKE_KEYS aside from "destination").
+_RETRY_SHED_AUTH_KEYS: tuple[str, ...] = (
+    "replayed_from",
+    "replayed_origins",
+    "replayed_job_ids",
+    "quarantined_at",
+    "job_id",
+)
+
+
 def _shed_already_published_rows(
     updated: Mapping[str, Any], concurrent_raw: bytes | None
 ) -> dict[str, Any] | None:
@@ -1988,6 +2101,11 @@ def _shed_already_published_rows(
         or updated.get("dry_run")
         or theirs.get("dry_run")
         or _envelope_dest_key(updated) != _envelope_dest_key(theirs)
+    ):
+        return dict(updated)
+    if any(
+        (key in updated) != (key in theirs) or updated.get(key) != theirs.get(key)
+        for key in _RETRY_SHED_AUTH_KEYS
     ):
         return dict(updated)
     mine_rows = updated.get("rows")
@@ -2879,6 +2997,8 @@ def drain_destination(
     )
 
     unreadable_backoff: dict[Path, tuple[int, float]] = {}
+    persisted_own_counts: dict[str, int] = {}
+    peer_merged_counts: dict[str, int] = {}
     preflight_done = False
     pass_num = 0
     while True:
@@ -2891,7 +3011,6 @@ def drain_destination(
         saw_flush_request = False
         waited_peer_status: dict[str, Any] | None = None
         observed_pre_status: Mapping[str, Any] | None = None
-        peer_merged_counts: dict[str, int] = {}
         peer_had_error = False
         peer_status_applied = False
         waiting = wait_for_lock and pass_num == 0
@@ -2966,8 +3085,12 @@ def drain_destination(
                     peer_lease = str(peer_status.get("lease_id") or "").strip()
                     if (
                         peer_seq > observed_pre_seq
-                        and peer_status.get("outcome") != "locked"
-                        and (not holder_lease_id or peer_lease != holder_lease_id)
+                        and _peer_status_mergeable(peer_status, pre_status=observed_pre_status)
+                        and (
+                            peer_status.get("outcome") == "locked"
+                            or not holder_lease_id
+                            or peer_lease != holder_lease_id
+                        )
                     ):
                         waited_peer_status = peer_status
 
@@ -3020,6 +3143,9 @@ def drain_destination(
                         deadline=overall_deadline,
                         peer_merged_counts=peer_merged_counts,
                         peer_had_error=peer_had_error,
+                        own_error=True,
+                        already_persisted_counts=persisted_own_counts,
+                        persisted_counts_out=persisted_own_counts,
                     )
                     return stats
                 except OSError as exc:
@@ -3027,7 +3153,9 @@ def drain_destination(
                         f"queue_dir_unreadable: {exc}", 1000
                     )
                     remaining_budget = overall_deadline - time.monotonic()
-                    if once or remaining_budget <= 0:
+                    preflight_attempt += 1
+                    sleep_for = max(0.05, min(compute_backoff_s(preflight_attempt), 2.0))
+                    if once or remaining_budget <= 0 or sleep_for >= remaining_budget:
                         stats["pending_count_complete"] = False
                         stats["outcome"] = "error"
                         _apply_waited_peer_status()
@@ -3039,11 +3167,12 @@ def drain_destination(
                             deadline=overall_deadline,
                             peer_merged_counts=peer_merged_counts,
                             peer_had_error=peer_had_error,
+                            own_error=True,
+                            already_persisted_counts=persisted_own_counts,
+                            persisted_counts_out=persisted_own_counts,
                         )
                         return stats
-                    preflight_attempt += 1
-                    wait_for = min(compute_backoff_s(preflight_attempt), remaining_budget, 2.0)
-                    time.sleep(min(max(0.05, wait_for), remaining_budget))
+                    time.sleep(sleep_for)
                     continue
 
                 if scan.timed_out:
@@ -3064,6 +3193,9 @@ def drain_destination(
                         deadline=overall_deadline,
                         peer_merged_counts=peer_merged_counts,
                         peer_had_error=peer_had_error,
+                        own_error=False,
+                        already_persisted_counts=persisted_own_counts,
+                        persisted_counts_out=persisted_own_counts,
                     )
                     return stats
                 if scan.has_dry_run:
@@ -3083,6 +3215,9 @@ def drain_destination(
                         deadline=overall_deadline,
                         peer_merged_counts=peer_merged_counts,
                         peer_had_error=peer_had_error,
+                        own_error=False,
+                        already_persisted_counts=persisted_own_counts,
+                        persisted_counts_out=persisted_own_counts,
                     )
                     return stats
                 initial_pending = scan.pending_files
@@ -3454,6 +3589,31 @@ def drain_destination(
                             left = stats.get("load_job")
                             if isinstance(left, dict) and left.get("state") == "delegated":
                                 stats["last_error"] = last_error
+                            else:
+                                if (
+                                    cleanup.held
+                                    and not cleanup.waiting
+                                    and left is None
+                                    and _is_blocked_load_job_error(stats.get("last_error"))
+                                ):
+                                    batch_blocked = True
+                                if (
+                                    not cleanup.waiting
+                                    and left is None
+                                    and (
+                                        (
+                                            not cleanup_pending
+                                            and not cleanup.did_work
+                                            and _is_load_job_refusal_error(
+                                                stats.get("last_error")
+                                            )
+                                        )
+                                        or _is_claim_security_refusal_error(
+                                            stats.get("last_error")
+                                        )
+                                    )
+                                ):
+                                    queue_error = True
 
                 if once or dry_run_aborted or queue_error:
                     break
@@ -3498,6 +3658,17 @@ def drain_destination(
                     stats["last_error"] = _bq_rest.redact_diagnostic(
                         f"queue_dir_unreadable: {exc}", 1000
                     )
+            own_had_error = bool(
+                not dry_run_aborted
+                and (
+                    queue_error
+                    or (
+                        batch_blocked
+                        and stats["pending_remaining"] > 0
+                        and not deadline_exceeded
+                    )
+                )
+            )
             if _apply_waited_peer_status():
                 queue_error = True
             has_active_batch = (
@@ -3505,6 +3676,7 @@ def drain_destination(
                 or _has_load_claims(dest_dir)
                 or _has_drainer_claims(dest_dir)
             )
+            has_scheduled_retry = _has_scheduled_load_job_retry(dest_dir, stats)
             if dry_run_aborted:
                 stats["outcome"] = "dry_run"
                 stats["pending_files"] = stats["pending_remaining"]
@@ -3515,7 +3687,7 @@ def drain_destination(
             elif (
                 batch_waiting
                 and (stats["pending_remaining"] > 0 or has_active_batch)
-                and not (deadline_exceeded and _has_scheduled_load_job_retry(dest_dir, stats))
+                and not (deadline_exceeded and has_scheduled_retry)
             ):
                 # Rows wait for a load-job batch to come due or its job to end.
                 stats["outcome"] = "deferred"
@@ -3523,11 +3695,24 @@ def drain_destination(
                 stats["outcome"] = "timeout"
                 if not (batch_blocked and stats["last_error"]):
                     stats["last_error"] = "drain_timeout"
-            elif stats["files_retried"] > 0 and stats["rows_sent"] == 0 and stats["rows_dead_lettered"] == 0:
+            elif (
+                (stats["files_retried"] > 0 or has_scheduled_retry)
+                and stats["rows_sent"] == 0
+                and stats["rows_dead_lettered"] == 0
+            ):
                 stats["outcome"] = "retry"
-            elif stats["rows_dead_lettered"] > 0 and stats["rows_sent"] == 0 and stats["files_retried"] == 0:
+            elif (
+                stats["rows_dead_lettered"] > 0
+                and stats["rows_sent"] == 0
+                and stats["files_retried"] == 0
+                and not has_scheduled_retry
+            ):
                 stats["outcome"] = "rejected"
-            elif stats["files_retried"] > 0 or stats["rows_dead_lettered"] > 0:
+            elif (
+                stats["files_retried"] > 0
+                or stats["rows_dead_lettered"] > 0
+                or has_scheduled_retry
+            ):
                 stats["outcome"] = "partial"
             elif stats["rows_sent"] > 0 or stats["files_drained"] > 0:
                 stats["outcome"] = "ok"
@@ -3542,6 +3727,9 @@ def drain_destination(
                 deadline=overall_deadline,
                 peer_merged_counts=peer_merged_counts,
                 peer_had_error=peer_had_error,
+                own_error=own_had_error,
+                already_persisted_counts=persisted_own_counts,
+                persisted_counts_out=persisted_own_counts,
             )
 
         # Close the idle-exit wake-up window: after releasing .drainer.lock,
@@ -3621,7 +3809,9 @@ def _deadline_spent_result(
             peer_status = None
         if isinstance(peer_status, dict):
             peer_seq = _status_seq_from_record(peer_status)
-            if peer_seq > observed_pre_seq and peer_status.get("outcome") != "locked":
+            if peer_seq > observed_pre_seq and _peer_status_mergeable(
+                peer_status, pre_status=observed_pre_status
+            ):
                 peer_had_error = _merge_peer_status(
                     stats, peer_status, pre_status=observed_pre_status
                 )
@@ -3948,6 +4138,16 @@ DRAIN_HOLDS: tuple[tuple[str, str, str], ...] = (
         "Flush from the workspace that queued them (flush --workspace DIR).",
     ),
     (
+        "transport_conflict: configs with different transport or load-job settings "
+        "let workspaces choose any table in this spool directory",
+        "in a spool directory where configs with different transport or load-job "
+        "settings let workspaces choose their table "
+        "(allow_workspace_destination_override).",
+        "Give those configs the same transport and load-job settings, give them "
+        "separate spool_dir values, or flush from the workspace that queued them "
+        "(flush --workspace DIR).",
+    ),
+    (
         "routing_unavailable: the http_endpoint for this table cannot be found, as "
         "the global config cannot be read or config.py is missing",
         "whose http_endpoint cannot be found, as the global config cannot be read "
@@ -3960,6 +4160,7 @@ DRAIN_HOLDS: tuple[tuple[str, str, str], ...] = (
     ENDPOINT_CONFLICT_OFF_RULE,
     ENDPOINT_CONFLICT_ANY_TABLE,
     ENDPOINT_UNKNOWN,
+    TRANSPORT_CONFLICT_ANY_TABLE,
     ROUTING_UNAVAILABLE,
 ) = (reason for reason, _, _ in DRAIN_HOLDS)
 # BQAA_TRACE_ENABLED values that turn tracing on, as config.py reads them. Any
@@ -4317,15 +4518,30 @@ def route_queues(
         on = [row for row in writers if getattr(row[5], "enabled", False) is True]
         ends = {row[2] for row in writers}
         endpoints = ends | {row[2] for row in local if row[4]}
+        override_writers = [row for row in local if row[4]]
         if not writers:
-            if single_endpoint:
+            if not single_endpoint:
+                plan[dest] = ENDPOINT_UNKNOWN
+            elif override_writers:
+                override_keys = {
+                    _transport_settings_key(row[5]) for row in override_writers
+                }
+                if len(override_keys) > 1:
+                    plan[dest] = TRANSPORT_CONFLICT_ANY_TABLE
+                else:
+                    override_on = [
+                        row
+                        for row in override_writers
+                        if getattr(row[5], "enabled", False) is True
+                    ]
+                    chosen = (override_on or override_writers)[0][5]
+                    plan[dest] = _with_load_job_settings(cfg, chosen)
+            else:
                 plan[dest] = (
                     _with_load_job_settings(cfg, defaults_scope)
                     if cfg_has_project_rule
                     else cfg
                 )
-            else:
-                plan[dest] = ENDPOINT_UNKNOWN
         elif not single_endpoint and len(ends) > 1:
             # The configs that are on agree, so a project rule that is off does not.
             agree = {row[2] for row in on}

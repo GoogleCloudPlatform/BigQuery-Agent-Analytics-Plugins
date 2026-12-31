@@ -6566,6 +6566,27 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
         on_disk = spool.read_envelope(pending[0])
         self.assertEqual([r["event_id"] for r in on_disk["rows"]], ["win-0", "win-1"])
 
+        # Sub-case: simulate partial sub-batch progress by the concurrent drainer
+        # (dropping win-0 from disk) so a claim-rewrite path would fail to shed win-0
+        # and multiply envelopes into a second restored-*.json file.
+        def race_partial_progress_on_503(*args: Any, **kwargs: Any) -> Any:
+            current = spool.read_envelope(env_path)
+            current["attempts"] = int(current.get("attempts") or 0) + 1
+            current["rows"] = current["rows"][1:]
+            spool.write_envelope_atomic(self.dest, current, filename=env_path.name)
+            return retry_outcome
+
+        with (
+            mock.patch.object(drainer, "fcntl", None),
+            mock.patch.object(self.client, "insert_rows", side_effect=race_partial_progress_on_503),
+        ):
+            res_partial = self._drain(
+                self._drain_cfg("insert_all"), once=True, ignore_backoff=True
+            )
+            self.assertEqual(res_partial["files_retried"], 1, res_partial)
+        pending_partial = spool.list_pending_files(self.dest)
+        self.assertEqual([p.name for p in pending_partial], ["win.json"])
+
     def test_corrupt_claim_original_name_long_filename_recovery_symlink_and_eperm(self) -> None:
         # 1. Quarantine preserves original_name (kills display_name = corrupt_path.name mutant).
         live = _write_private(self.dest / "broken-orig.json", "{not-json")
@@ -6790,6 +6811,8 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
         ):
             res1 = self._drain(self._drain_cfg("load_job"), once=True)
         self.assertEqual(res1["files_retried"], 1, res1)
+        self.assertTrue(blocked_once[0])
+        self.assertTrue(drainer._has_drainer_claims(self.dest))
         # Only one visible pending file exists even if the hidden claim remained.
         self.assertEqual([p.name for p in spool.list_pending_files(self.dest)], ["single.json"])
         # Next drain recovers same-inode hidden claim and sends the single row once (not twice).
@@ -7493,6 +7516,1152 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
             spool.read_envelope(p)["destination"]["project"] for p in pending
         )
         self.assertEqual(projects, ["proj-a", "proj-b"])
+
+    def test_retry_shed_preserves_replay_and_uncertain_authorization_keys(self) -> None:
+        rows = exporter_tests._rows("auth-shed", 1)
+        base_env = {
+            "version": spool.SPOOL_VERSION,
+            "created_at": time.time(),
+            "attempts": 1,
+            "next_attempt_at": 0.0,
+            "destination": dict(exporter_tests._DESTINATION),
+            "rows": rows,
+        }
+        unauth_raw = json.dumps(base_env).encode("utf-8")
+
+        # 1. Every replay/quarantine authorization key (including quarantined_at=None vs absent)
+        #    must prevent _shed_already_published_rows from dropping the authorized envelope.
+        auth_cases = (
+            ("replayed_from", {"replayed_from": "dl-deadbeef.json"}),
+            ("replayed_origins", {"replayed_origins": ["dl-deadbeef.json"]}),
+            ("replayed_job_ids", {"replayed_job_ids": ["bqaa_agy_job1"]}),
+            ("quarantined_at_ts", {"quarantined_at": 1000.0}),
+            ("quarantined_at_none", {"quarantined_at": None}),
+            ("job_id", {"job_id": "bqaa_agy_job1"}),
+        )
+        for label, extra in auth_cases:
+            with self.subTest(auth_key=label):
+                auth_env = dict(base_env, **extra)
+                kept = drainer._shed_already_published_rows(auth_env, unauth_raw)
+                self.assertIsNotNone(kept)
+                assert kept is not None
+                self.assertEqual([r["event_id"] for r in kept["rows"]], [rows[0]["event_id"]])
+                # Matching identical authorization keys still allows shedding.
+                self.assertIsNone(
+                    drainer._shed_already_published_rows(
+                        auth_env, json.dumps(auth_env).encode("utf-8")
+                    )
+                )
+
+        # 2. Hand-restored dead-letter (dl-*) and load-uncertain (lu-*) copies racing with an
+        #    unauthorized outbox republication under pre-claim and post-claim replacement must
+        #    keep the authorized copy and deliver it on the next healthy load_job drain.
+        for copy_kind in ("dead_letter", "load_uncertain"):
+            for race_phase in ("pre_claim", "post_claim"):
+                with self.subTest(copy_kind=copy_kind, race_phase=race_phase):
+                    self._fresh()
+                    self.sent.clear()
+                    row_batch = exporter_tests._rows(f"auth-{copy_kind}-{race_phase}", 1)
+                    if copy_kind == "dead_letter":
+                        self._envelope("seed.json", row_batch)
+                        self.server.reply_done = True
+                        self.server.next_job_errors = [exporter_tests._ACCESS_DENIED]
+                        res_seed = self._drain(self._drain_cfg("load_job"), once=True)
+                        self.assertEqual(res_seed["files_dead_lettered"], 1, res_seed)
+                        copy_dir = spool.dead_letter_dir(self.dest)
+                        copy_file = next(p for p in copy_dir.iterdir() if p.name.startswith("dl-"))
+                    else:
+                        self._envelope("seed_u.json", row_batch)
+                        self.server.reply_done = True
+                        self.server.running_gets = 0
+                        self.server.output_rows = "999"
+                        res_seed = self._drain(self._drain_cfg("load_job"), once=True)
+                        self.assertEqual(res_seed["files_uncertain"], 1, res_seed)
+                        self.server.output_rows = None
+                        copy_dir = batch_exporter.uncertain_dir(self.dest)
+                        copy_file = next(p for p in copy_dir.iterdir() if p.name.startswith("lu-"))
+
+                    # Hand-restore copy into dest_dir/ so it carries quarantined_at (+ job_id for lu-*).
+                    restored_path = self.dest / copy_file.name
+                    os.replace(copy_file, restored_path)
+                    expected_id = drainer._envelope_identity(restored_path)
+                    expected_raw = restored_path.read_bytes()
+                    auth_updated = dict(
+                        json.loads(expected_raw.decode("utf-8")),
+                        attempts=1,
+                        next_attempt_at=0.0,
+                    )
+                    unauth_outbox = {
+                        "version": spool.SPOOL_VERSION,
+                        "created_at": time.time(),
+                        "attempts": 0,
+                        "next_attempt_at": 0.0,
+                        "destination": dict(exporter_tests._DESTINATION),
+                        "rows": row_batch,
+                    }
+                    if race_phase == "pre_claim":
+                        spool.write_envelope_atomic(
+                            self.dest, unauth_outbox, filename=restored_path.name
+                        )
+                        rewrote = drainer._rewrite_screened_envelope(
+                            self.dest,
+                            restored_path,
+                            auth_updated,
+                            expected_identity=expected_id,
+                            expected_raw=expected_raw,
+                        )
+                    else:
+                        real_link = drainer._link_nofollow
+                        injected = [False]
+
+                        def link_after_concurrent_outbox(src: Path, dst: Path) -> None:
+                            if not injected[0] and dst == restored_path:
+                                injected[0] = True
+                                spool.write_envelope_atomic(
+                                    self.dest, unauth_outbox, filename=restored_path.name
+                                )
+                            return real_link(src, dst)
+
+                        with mock.patch.object(
+                            drainer, "_link_nofollow", side_effect=link_after_concurrent_outbox
+                        ):
+                            rewrote = drainer._rewrite_screened_envelope(
+                                self.dest,
+                                restored_path,
+                                auth_updated,
+                                expected_identity=expected_id,
+                                expected_raw=expected_raw,
+                            )
+                        self.assertTrue(injected[0])
+                    self.assertFalse(rewrote)
+                    pending_after = spool.list_pending_files(self.dest)
+                    self.assertEqual(len(pending_after), 2, [p.name for p in pending_after])
+                    # Next healthy load_job drain skips the unauthorized outbox copy as
+                    # already-handled and delivers the preserved authorized copy!
+                    self.server.reply_done = True
+                    self.server.next_job_errors = []
+                    res_ok = self._drain(
+                        self._drain_cfg("load_job"), once=True, ignore_backoff=True
+                    )
+                    self.assertEqual(res_ok["outcome"], "ok", res_ok)
+                    self.assertEqual(res_ok["rows_sent"], 1, res_ok)
+                    self.assertEqual(res_ok["files_drained"], 1, res_ok)
+                    self.assertEqual(res_ok["rows_already_handled"], 1, res_ok)
+                    self.assertEqual(res_ok["files_already_handled"], 1, res_ok)
+                    self.assertEqual(self.sent, [row_batch[0]["event_id"]])
+
+    def test_intervening_locked_status_preserves_cumulative_peer_failure_and_error(self) -> None:
+        if drainer.fcntl is None:
+            self.skipTest("needs fcntl.flock")
+        base = Path(os.path.realpath(self.root)) / "locked_peer_merge"
+        for sub in ("home", "tmp", "spool", "ws", "transcripts"):
+            (base / sub).mkdir(parents=True)
+        ws = base / "ws"
+        cfg_path = base / "bqaa.json"
+        spool_root = base / "spool"
+        if os.name == "posix":
+            os.chmod(spool_root, 0o700)
+        doc = {
+            "version": 1,
+            "defaults": {
+                "enabled": True,
+                "gcp_project": exporter_tests._PROJECT,
+                "dataset": exporter_tests._DATASET,
+                "table": exporter_tests._TABLE,
+                "location": "US",
+                "transport": "load_job",
+                "load_job_interval_s": 3600,
+            },
+            "projects": {},
+        }
+        _write_private(cfg_path, json.dumps(doc))
+        env = self._cli_env(base, cfg_path, spool_root)
+        with mock.patch.dict(os.environ, env, clear=True):
+            cfg = config.resolve_config(
+                workspace_paths=[str(ws)], cwd=str(ws), env=env, config_path=str(cfg_path)
+            )
+        dest = spool.destination_dir(cfg)
+        dest.mkdir(parents=True, mode=0o700)
+
+        def write_locked_record(
+            target_dest: Path, *, lock_err: str, lease_id: str = "peer3-holder-lease"
+        ) -> None:
+            lstats = drainer._new_drain_stats(target_dest, load_job=True)
+            lstats["outcome"] = "locked"
+            lstats["last_error"] = lock_err
+            drainer._persist_drain_status(target_dest, lstats, lease_id=lease_id)
+
+        # 1. Plain `flush --json` reports Peer 1 dead-letter + real last_error even after
+        #    Peer 3 overwrote .drain_status.json with outcome="locked", last_error="drainer_lock_held".
+        env_payload = {
+            "version": spool.SPOOL_VERSION,
+            "created_at": time.time(),
+            "attempts": 0,
+            "next_attempt_at": 0.0,
+            "gcp_project": exporter_tests._PROJECT,
+            "dataset": exporter_tests._DATASET,
+            "table": exporter_tests._TABLE,
+            "location": "US",
+            "rows": exporter_tests._rows("locked-flush", 2),
+        }
+        spool.write_envelope_atomic(dest, env_payload, filename="locked-flush.json")
+        peer_locked = threading.Event()
+        release_peer = threading.Event()
+
+        def run_peer1_then_peer3_locked() -> None:
+            with drainer.acquire_dest_lock(dest) as lease:
+                self.assertTrue(lease)
+                peer_locked.set()
+                release_peer.wait(timeout=10.0)
+                spool.quarantine_rows(dest, env_payload, env_payload["rows"], "bad_schema_400")
+                if (dest / "locked-flush.json").exists():
+                    (dest / "locked-flush.json").unlink()
+                pstats = drainer._new_drain_stats(dest, load_job=True)
+                pstats["rows_dead_lettered"] = 2
+                pstats["files_dead_lettered"] = 1
+                pstats["outcome"] = "rejected"
+                pstats["last_error"] = "bad_schema_400"
+                drainer._persist_drain_status(
+                    dest, pstats, dest_lock_release=lease.release, lease_id=lease.holder_lease_id
+                )
+            # Peer 3 loses lock right after Peer 1 and writes outcome="locked".
+            write_locked_record(dest, lock_err="drainer_lock_held")
+
+        t1 = threading.Thread(target=run_peer1_then_peer3_locked, daemon=True)
+        t1.start()
+        self.assertTrue(peer_locked.wait(timeout=5.0))
+        real_req = bqaa_agy._request_load_job_flushes
+
+        def signal_and_release(*args: Any, **kwargs: Any) -> Any:
+            out = real_req(*args, **kwargs)
+            release_peer.set()
+            t1.join(timeout=5.0)
+            return out
+
+        try:
+            with mock.patch.object(
+                bqaa_agy, "_request_load_job_flushes", side_effect=signal_and_release
+            ):
+                rc, out, err = self._run_cli(env, ws, cfg_path, "flush", "--json")
+        finally:
+            release_peer.set()
+            t1.join(timeout=5.0)
+        payload = json.loads(out)
+        self.assertEqual(rc, 1, out + err)
+        self.assertFalse(payload["ok"], payload)
+        self.assertEqual(payload["rows_dead_lettered"], 2, payload)
+        self.assertEqual(payload["destinations"][0]["last_error"], "bad_schema_400", payload)
+
+        # Subsequent empty `flush` (even if another "locked" record arrives with 0 new delta)
+        # must report idle/ok with zero stale failure replay.
+        write_locked_record(dest, lock_err="drainer_lock_held", lease_id="peer4-lease")
+        rc_idle, out_idle, err_idle = self._run_cli(env, ws, cfg_path, "flush", "--json")
+        payload_idle = json.loads(out_idle)
+        self.assertEqual(rc_idle, 0, out_idle + err_idle)
+        self.assertTrue(payload_idle["ok"], payload_idle)
+        self.assertEqual(payload_idle["destinations"][0]["outcome"], "idle", payload_idle)
+        self.assertIsNone(payload_idle["destinations"][0]["last_error"], payload_idle)
+        self.assertEqual(payload_idle["rows_dead_lettered"], 0, payload_idle)
+
+        # 2. `import --flush` reports Peer 1 dead-letter + real last_error across intervening
+        #    outcome="locked", last_error="lock_wait_timeout".
+        transcript = base / "transcripts" / "session_locked.jsonl"
+        _write_private(
+            transcript,
+            json.dumps(
+                {
+                    "type": "user",
+                    "sessionId": "sess-imp-locked",
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "message": {"role": "user", "content": "hello"},
+                }
+            )
+            + "\n",
+        )
+        peer_locked2 = threading.Event()
+        release_peer2 = threading.Event()
+
+        def run_import_peer_then_locked() -> None:
+            with drainer.acquire_dest_lock(dest) as lease:
+                self.assertTrue(lease)
+                peer_locked2.set()
+                release_peer2.wait(timeout=10.0)
+                for p in spool.list_pending_files(dest):
+                    p.unlink()
+                pstats = drainer._new_drain_stats(dest, load_job=True)
+                pstats["rows_dead_lettered"] = 1
+                pstats["files_dead_lettered"] = 1
+                pstats["outcome"] = "rejected"
+                pstats["last_error"] = "import_peer_400"
+                drainer._persist_drain_status(
+                    dest, pstats, dest_lock_release=lease.release, lease_id=lease.holder_lease_id
+                )
+            write_locked_record(dest, lock_err=drainer._LOCK_WAIT_TIMEOUT)
+
+        t2 = threading.Thread(target=run_import_peer_then_locked, daemon=True)
+        t2.start()
+        self.assertTrue(peer_locked2.wait(timeout=5.0))
+
+        def signal_and_release2(*args: Any, **kwargs: Any) -> Any:
+            out = real_req(*args, **kwargs)
+            release_peer2.set()
+            t2.join(timeout=5.0)
+            return out
+
+        try:
+            with mock.patch.object(
+                bqaa_agy, "_request_load_job_flushes", side_effect=signal_and_release2
+            ):
+                rc_imp, out_imp, err_imp = self._run_cli(
+                    env, ws, cfg_path, "import", str(transcript), "--flush", "--json"
+                )
+        finally:
+            release_peer2.set()
+            t2.join(timeout=5.0)
+        payload_imp = json.loads(out_imp)
+        self.assertEqual(rc_imp, 1, out_imp + err_imp)
+        self.assertFalse(payload_imp["ok"], payload_imp)
+        self.assertEqual(payload_imp["drain"]["rows_dead_lettered"], 1, payload_imp)
+        self.assertEqual(
+            payload_imp["drain"]["last_error"], "import_peer_400", payload_imp
+        )
+
+        # 3. `flush --wait` (drain_destination with wait_for_lock=True) AND `_deadline_spent_result`
+        #    (drain_destinations_with_wait) both merge cumulative failure across intervening "locked".
+        dest_a = base / "dest_locked_a"
+        dest_b = base / "dest_locked_b"
+        for d in (dest_a, dest_b):
+            d.mkdir(parents=True, mode=0o700)
+        pre_a = drainer._read_status_snapshot(dest_a)
+        pre_b = drainer._read_status_snapshot(dest_b)
+        with drainer.acquire_dest_lock(dest_b) as lease_b:
+            bstats = drainer._new_drain_stats(dest_b, load_job=True)
+            bstats["rows_dead_lettered"] = 2
+            bstats["files_dead_lettered"] = 1
+            bstats["outcome"] = "rejected"
+            bstats["last_error"] = "dest_b_peer_400"
+            drainer._persist_drain_status(
+                dest_b, bstats, dest_lock_release=lease_b.release, lease_id=lease_b.holder_lease_id
+            )
+        write_locked_record(dest_b, lock_err="drainer_lock_held")
+
+        # 3a. Direct drain_destination(wait_for_lock=True) sees Peer 1's rejected + dest_b_peer_400.
+        res_wait = drainer.drain_destination(
+            dest_b,
+            self._drain_cfg("load_job"),
+            once=True,
+            wait_for_lock=True,
+            deadline_s=5.0,
+            pre_status=pre_b,
+            client=self.client,
+        )
+        self.assertEqual(res_wait["outcome"], "rejected", res_wait)
+        self.assertEqual(res_wait["rows_dead_lettered"], 2, res_wait)
+        self.assertEqual(res_wait["last_error"], "dest_b_peer_400", res_wait)
+
+        # 3b. _deadline_spent_result (budget spent on dest_a before visiting dest_c) also merges it
+        #     across an intervening outcome="locked" record.
+        dest_c = base / "dest_locked_c"
+        dest_c.mkdir(parents=True, mode=0o700)
+        pre_c = drainer._read_status_snapshot(dest_c)
+        with drainer.acquire_dest_lock(dest_c) as lease_c:
+            cstats = drainer._new_drain_stats(dest_c, load_job=True)
+            cstats["rows_dead_lettered"] = 2
+            cstats["files_dead_lettered"] = 1
+            cstats["outcome"] = "rejected"
+            cstats["last_error"] = "dest_c_peer_400"
+            drainer._persist_drain_status(
+                dest_c, cstats, dest_lock_release=lease_c.release, lease_id=lease_c.holder_lease_id
+            )
+        write_locked_record(dest_c, lock_err="drainer_lock_held")
+        with drainer.acquire_dest_lock(dest_a) as hold_a:
+            self.assertTrue(hold_a)
+            results = drainer.drain_destinations_with_wait(
+                [dest_a, dest_c],
+                self._drain_cfg("load_job"),
+                timeout_s=0.05,
+                client=self.client,
+                pre_status_by_dest={dest_a: pre_a, dest_c: pre_c},
+            )
+        self.assertEqual(results[0]["outcome"], "locked", results[0])
+        self.assertEqual(results[1]["outcome"], "rejected", results[1])
+        self.assertEqual(results[1]["rows_dead_lettered"], 2, results[1])
+        self.assertEqual(results[1]["last_error"], "dest_c_peer_400", results[1])
+
+        # 3c. Peer 3 losing the lock to our own holder_lease_id right after we acquire .drainer.lock
+        #     still carries Peer 1's cumulative failure and must not be filtered as "self".
+        dest_d = base / "dest_locked_d"
+        dest_d.mkdir(parents=True, mode=0o700)
+        pre_d = drainer._read_status_snapshot(dest_d)
+        with drainer.acquire_dest_lock(dest_d) as lease_d:
+            dstats = drainer._new_drain_stats(dest_d, load_job=True)
+            dstats["rows_dead_lettered"] = 2
+            dstats["files_dead_lettered"] = 1
+            dstats["outcome"] = "rejected"
+            dstats["last_error"] = "dest_d_peer_400"
+            drainer._persist_drain_status(
+                dest_d, dstats, dest_lock_release=lease_d.release, lease_id=lease_d.holder_lease_id
+            )
+        real_read_status = spool.read_drain_status
+        injected_self_lease_locked = [False]
+
+        def read_after_peer3_writes_our_lease(target: Path, *args: Any, **kwargs: Any) -> Any:
+            if target == dest_d and not injected_self_lease_locked[0]:
+                cur_lease = drainer._read_lock_lease_id(dest_d)
+                if cur_lease:
+                    injected_self_lease_locked[0] = True
+                    write_locked_record(dest_d, lock_err="drainer_lock_held", lease_id=cur_lease)
+            return real_read_status(target, *args, **kwargs)
+
+        with mock.patch.object(
+            spool, "read_drain_status", side_effect=read_after_peer3_writes_our_lease
+        ):
+            res_same_lease = drainer.drain_destination(
+                dest_d,
+                self._drain_cfg("load_job"),
+                once=True,
+                wait_for_lock=True,
+                deadline_s=5.0,
+                pre_status=pre_d,
+                client=self.client,
+            )
+        self.assertTrue(injected_self_lease_locked[0])
+        self.assertEqual(res_same_lease["outcome"], "rejected", res_same_lease)
+        self.assertEqual(res_same_lease["rows_dead_lettered"], 2, res_same_lease)
+        self.assertEqual(res_same_lease["last_error"], "dest_d_peer_400", res_same_lease)
+
+    def test_recover_drainer_claims_unlinks_hardlinked_long_filename_claim(self) -> None:
+        self._fresh()
+        self.sent.clear()
+        long_name = ("x" * 200) + ".json"
+        self.assertGreater(len(long_name.encode("utf-8")), 180)
+        long_path = self._envelope(long_name, exporter_tests._rows("long-hl", 1))
+        self.server.faults["upload"].append(exporter_tests._NO_JOBS)
+
+        # Simulate a crash/error right between _link_nofollow(claim, long_path) and os.unlink(claim).
+        real_unlink = os.unlink
+        blocked_once = [False]
+
+        def fail_long_claim_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+            name = os.path.basename(os.fspath(path))
+            if name.startswith(drainer._RETRY_CLAIM_PREFIX) and not blocked_once[0]:
+                blocked_once[0] = True
+                raise PermissionError(errno.EACCES, "simulated crash before claim unlink")
+            return real_unlink(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(
+                self.client,
+                "insert_rows",
+                return_value=bigquery_rest.InsertOutcome(kind="retry", message="transient_503"),
+            ),
+            mock.patch.object(drainer.os, "unlink", side_effect=fail_long_claim_unlink),
+        ):
+            res1 = self._drain(self._drain_cfg("load_job"), once=True)
+        self.assertEqual(res1["files_retried"], 1, res1)
+        self.assertTrue(blocked_once[0])
+        claims_before = [
+            p for p in self.dest.iterdir() if p.name.startswith(drainer._RETRY_CLAIM_PREFIX)
+        ]
+        self.assertEqual(len(claims_before), 1, [p.name for p in self.dest.iterdir()])
+        self.assertIn("-long-", claims_before[0].name)
+
+        # Recovery must unlink the duplicate hardlinked claim rather than publishing a second
+        # long-<16hex>.json file alongside the >180-byte pending file.
+        recovered = drainer._recover_drainer_claims(self.dest)
+        self.assertEqual(recovered, 1)
+        self.assertFalse(drainer._has_drainer_claims(self.dest))
+        self.assertEqual([p.name for p in spool.list_pending_files(self.dest)], [long_name])
+
+        # Subsequent drain sends the row exactly once (not twice).
+        res2 = self._drain(self._drain_cfg("insert_all"), once=True, ignore_backoff=True)
+        self.assertEqual(res2["rows_sent"], 1, res2)
+        self.assertEqual(self.sent, ["long-hl-0"])
+
+        # Security guard: a symlink at evil.json pointing to an unlinked claim must NOT cause
+        # _recover_drainer_claims to unlink the claim as a hardlink duplicate.
+        claim_only = self.dest / drainer._bounded_claim_name(
+            drainer._RETRY_CLAIM_PREFIX, "standalone.json"
+        )
+        _write_private(
+            claim_only,
+            json.dumps(
+                {
+                    "version": spool.SPOOL_VERSION,
+                    "created_at": time.time(),
+                    "attempts": 0,
+                    "next_attempt_at": 0.0,
+                    "destination": dict(exporter_tests._DESTINATION),
+                    "rows": exporter_tests._rows("sym-safe", 1),
+                }
+            ),
+        )
+        evil_link = self.dest / "evil.json"
+        _symlink_or_skip(self, claim_only, evil_link)
+        self.assertEqual(drainer._recover_drainer_claims(self.dest), 1)
+        self.assertTrue((self.dest / "standalone.json").exists())
+        evil_link.unlink()
+
+    def test_flush_all_respects_workspace_destination_override_rule_transport_and_detects_conflicts(
+        self,
+    ) -> None:
+        if drainer.fcntl is None:
+            self.skipTest("needs fcntl.flock for load_job transport")
+        base = Path(os.path.realpath(self.root)) / "override_routing"
+        parent = base / "parent"
+        ws = parent / "team_ws"
+        ws2 = parent / "other_ws"
+        for sub in (
+            base / "home",
+            base / "tmp",
+            base / "spool",
+            base / "transcripts",
+            ws,
+            ws2,
+        ):
+            sub.mkdir(parents=True)
+        spool_root = base / "spool"
+        if os.name == "posix":
+            os.chmod(spool_root, 0o700)
+        cfg_path = base / "bqaa.json"
+        api_base = self.server.origin + "/bigquery/v2"
+        env = {
+            **self._cli_env(base, cfg_path, spool_root),
+            "BQAA_ACCESS_TOKEN": _TOKEN,
+        }
+        # Workspace only overrides `table`; transport and load_job_project come from the project rule.
+        _write_private(ws / ".bqaa.json", json.dumps({"table": "team_custom_events"}))
+
+        def write_transcript(name: str, session_id: str) -> Path:
+            path = base / "transcripts" / name
+            _write_private(
+                path,
+                json.dumps(
+                    {
+                        "type": "user",
+                        "sessionId": session_id,
+                        "timestamp": "2026-01-01T00:00:00Z",
+                        "message": {"role": "user", "content": f"hello {session_id}"},
+                    }
+                )
+                + "\n",
+            )
+            return path
+
+        def upload_job_projects(since_idx: int) -> list[str]:
+            out: list[str] = []
+            with self.server.lock:
+                for rec in self.server.requests[since_idx:]:
+                    if rec["route"] == "upload":
+                        # /upload/bigquery/v2/projects/<job_project>/jobs
+                        out.append(rec["path"].split("/projects/", 1)[1].split("/", 1)[0])
+            return out
+
+        # 1. Single project rule allows workspace destination override with job project `jobs-team`,
+        #    while defaults uses `jobs-central`. Flushing the same queue from inside `ws` and from
+        #    outside (`parent`) must BOTH submit load jobs to `jobs-team`.
+        doc_team = {
+            "version": 1,
+            "defaults": {
+                "enabled": True,
+                "gcp_project": exporter_tests._PROJECT,
+                "dataset": exporter_tests._DATASET,
+                "table": exporter_tests._TABLE,
+                "location": "EU",
+                "http_endpoint": api_base,
+                "transport": "load_job",
+                "load_job_interval_s": 3600,
+                "load_job_project": "jobs-central",
+            },
+            "projects": {
+                str(ws): {
+                    "enabled": True,
+                    "allow_workspace_destination_override": True,
+                    "transport": "load_job",
+                    "load_job_interval_s": 3600,
+                    "load_job_project": "jobs-team",
+                },
+            },
+        }
+        _write_private(cfg_path, json.dumps(doc_team))
+        self.server.reply_done = True
+        self.server.running_gets = 0
+        self.server.next_job_errors = []
+
+        t1 = write_transcript("s1.jsonl", "sess-override-1")
+        t2 = write_transcript("s2.jsonl", "sess-override-2")
+
+        rc_i1, out_i1, err_i1 = self._run_cli(env, ws, cfg_path, "import", str(t1), "--json")
+        self.assertEqual(rc_i1, 0, out_i1 + err_i1)
+        idx_before_inside = len(self.server.requests)
+        rc_in, out_in, err_in = self._run_cli(env, ws, cfg_path, "flush", "--all", "--json")
+        self.assertEqual(rc_in, 0, out_in + err_in)
+        self.assertTrue(json.loads(out_in)["ok"], out_in)
+        self.assertEqual(upload_job_projects(idx_before_inside), ["jobs-team"])
+
+        rc_i2, out_i2, err_i2 = self._run_cli(env, ws, cfg_path, "import", str(t2), "--json")
+        self.assertEqual(rc_i2, 0, out_i2 + err_i2)
+        idx_before_outside = len(self.server.requests)
+        rc_out, out_out, err_out = self._run_cli(
+            env, parent, cfg_path, "flush", "--all", "--json"
+        )
+        self.assertEqual(rc_out, 0, out_out + err_out)
+        self.assertTrue(json.loads(out_out)["ok"], out_out)
+        self.assertEqual(upload_job_projects(idx_before_outside), ["jobs-team"])
+
+        # 2. With the project rule set to `insert_all` (while defaults is `load_job`), flushing
+        #    from the parent directory must use `insert_all` and submit NO load job.
+        doc_insert_all = json.loads(json.dumps(doc_team))
+        doc_insert_all["projects"][str(ws)]["transport"] = "insert_all"
+        _write_private(cfg_path, json.dumps(doc_insert_all))
+        t3 = write_transcript("s3.jsonl", "sess-override-3")
+        rc_i3, out_i3, err_i3 = self._run_cli(env, ws, cfg_path, "import", str(t3), "--json")
+        self.assertEqual(rc_i3, 0, out_i3 + err_i3)
+        insert_all_sent: list[str] = []
+
+        def fake_insert_rows(
+            _self: Any,
+            project: str,
+            dataset: str,
+            table: str,
+            rows: list[dict[str, Any]],
+            **kwargs: Any,
+        ) -> Any:
+            insert_all_sent.extend(r["event_id"] for r in rows)
+            return bigquery_rest.InsertOutcome(kind="ok")
+
+        idx_before_ia = len(self.server.requests)
+        with mock.patch.object(bigquery_rest.BigQueryRestClient, "insert_rows", fake_insert_rows):
+            rc_ia, out_ia, err_ia = self._run_cli(
+                env, parent, cfg_path, "flush", "--all", "--json"
+            )
+        self.assertEqual(rc_ia, 0, out_ia + err_ia)
+        self.assertTrue(json.loads(out_ia)["ok"], out_ia)
+        self.assertEqual(upload_job_projects(idx_before_ia), [])
+        self.assertEqual(len(insert_all_sent), 1, insert_all_sent)
+
+        # 3. Multiple applicable override rules that DISAGREE on transport or load_job_project
+        #    must report an error and leave rows queued when flushing from outside, while flushing
+        #    from inside the workspace still matches its exact queue and succeeds.
+        for label, ws2_override in (
+            (
+                "different_job_project",
+                {
+                    "enabled": True,
+                    "allow_workspace_destination_override": True,
+                    "transport": "load_job",
+                    "load_job_interval_s": 3600,
+                    "load_job_project": "jobs-other",
+                },
+            ),
+            (
+                "different_transport",
+                {
+                    "enabled": True,
+                    "allow_workspace_destination_override": True,
+                    "transport": "insert_all",
+                },
+            ),
+        ):
+            with self.subTest(conflict=label):
+                doc_conflict = json.loads(json.dumps(doc_team))
+                doc_conflict["projects"][str(ws2)] = ws2_override
+                _write_private(cfg_path, json.dumps(doc_conflict))
+                t_c = write_transcript(f"conflict-{label}.jsonl", f"sess-conflict-{label}")
+                rc_ic, out_ic, err_ic = self._run_cli(
+                    env, ws, cfg_path, "import", str(t_c), "--json"
+                )
+                self.assertEqual(rc_ic, 0, out_ic + err_ic)
+                idx_before_conflict = len(self.server.requests)
+                rc_cf, out_cf, err_cf = self._run_cli(
+                    env, parent, cfg_path, "flush", "--all", "--json"
+                )
+                payload_cf = json.loads(out_cf)
+                self.assertEqual(rc_cf, 1, out_cf + err_cf)
+                self.assertFalse(payload_cf["ok"], payload_cf)
+                self.assertEqual(upload_job_projects(idx_before_conflict), [])
+                errored = [
+                    d for d in payload_cf["destinations"] if d.get("outcome") == "error"
+                ]
+                self.assertEqual(len(errored), 1, payload_cf)
+                self.assertEqual(
+                    errored[0]["last_error"],
+                    drainer.TRANSPORT_CONFLICT_ANY_TABLE,
+                    payload_cf,
+                )
+                self.assertGreaterEqual(errored[0]["pending_remaining"], 1, payload_cf)
+
+                # Text output explains the held queue cleanly.
+                rc_txt, out_txt, err_txt = self._run_cli(env, parent, cfg_path, "flush", "--all")
+                self.assertEqual(rc_txt, 1, out_txt + err_txt)
+                self.assertIn("Left queued: 1", out_txt)
+
+                # Flushing from inside `ws` matches the exact destination and succeeds on `jobs-team`.
+                idx_before_ws = len(self.server.requests)
+                rc_ws, out_ws, err_ws = self._run_cli(
+                    env, ws, cfg_path, "flush", "--json"
+                )
+                self.assertEqual(rc_ws, 0, out_ws + err_ws)
+                self.assertTrue(json.loads(out_ws)["ok"], out_ws)
+                self.assertEqual(upload_job_projects(idx_before_ws), ["jobs-team"])
+
+        # 4. Multiple applicable override rules that AGREE on transport settings succeed cleanly,
+        #    and an exact table match takes precedence over an unrelated override-capable rule;
+        #    dataset/gcp_project overrides also resolve to the single override-capable rule.
+        doc_agree = json.loads(json.dumps(doc_team))
+        doc_agree["projects"][str(ws2)] = {
+            "enabled": True,
+            "allow_workspace_destination_override": True,
+            "transport": "load_job",
+            "load_job_interval_s": 3600,
+            "load_job_project": "jobs-team",
+        }
+        _write_private(cfg_path, json.dumps(doc_agree))
+        with mock.patch.dict(os.environ, env, clear=True):
+            parent_cfg = config.resolve_config(
+                workspace_paths=[str(parent)], cwd=str(parent), env=env, config_path=str(cfg_path)
+            )
+        ds_proj_override_dest = spool.destination_dir(
+            types.SimpleNamespace(
+                spool_dir=str(spool_root),
+                gcp_project="override-proj",
+                dataset="override_ds",
+                table="override_tbl",
+            )
+        )
+        with mock.patch.dict(os.environ, env, clear=True):
+            plan_agree = drainer.route_queues(
+                parent_cfg,
+                [ds_proj_override_dest],
+                config_mod=config,
+                config_path=cfg_path,
+            )
+        self.assertNotIsInstance(plan_agree[ds_proj_override_dest], str)
+        self.assertEqual(plan_agree[ds_proj_override_dest].transport, "load_job")
+        self.assertEqual(plan_agree[ds_proj_override_dest].load_job_project, "jobs-team")
+
+        # Exact table match takes precedence over a disagreeing override rule.
+        doc_exact = json.loads(json.dumps(doc_team))
+        doc_exact["projects"][str(ws2)] = {
+            "enabled": True,
+            "gcp_project": exporter_tests._PROJECT,
+            "dataset": exporter_tests._DATASET,
+            "table": "exact_match_tbl",
+            "transport": "load_job",
+            "load_job_interval_s": 3600,
+            "load_job_project": "jobs-exact",
+        }
+        _write_private(cfg_path, json.dumps(doc_exact))
+        exact_dest = spool.destination_dir(
+            types.SimpleNamespace(
+                spool_dir=str(spool_root),
+                gcp_project=exporter_tests._PROJECT,
+                dataset=exporter_tests._DATASET,
+                table="exact_match_tbl",
+            )
+        )
+        with mock.patch.dict(os.environ, env, clear=True):
+            plan_exact = drainer.route_queues(
+                parent_cfg,
+                [exact_dest, ds_proj_override_dest],
+                config_mod=config,
+                config_path=cfg_path,
+            )
+        self.assertNotIsInstance(plan_exact[exact_dest], str)
+        self.assertEqual(plan_exact[exact_dest].load_job_project, "jobs-exact")
+        self.assertNotIsInstance(plan_exact[ds_proj_override_dest], str)
+        self.assertEqual(plan_exact[ds_proj_override_dest].load_job_project, "jobs-team")
+
+    def test_drain_once_while_load_job_backing_off_after_429_reports_retry_not_idle(
+        self,
+    ) -> None:
+        self._fresh()
+        self.sent.clear()
+        self._envelope("a.json", exporter_tests._rows("backoff-429", 1))
+        self.server.faults["upload"].append(
+            (
+                "status",
+                429,
+                {
+                    "error": {
+                        "code": 429,
+                        "message": "Rate limit exceeded",
+                        "errors": [{"reason": "rateLimitExceeded"}],
+                    }
+                },
+            )
+        )
+        # First --once drain seals the batch, hits HTTP 429, and schedules manifest backoff.
+        res1 = self._drain(self._drain_cfg("load_job"), once=True, ignore_backoff=False)
+        self.assertEqual(res1["outcome"], "retry", res1)
+        self.assertIsNotNone(res1.get("load_job"), res1)
+        self.assertTrue(drainer._has_scheduled_load_job_retry(self.dest, res1))
+
+        # Second --once drain while still inside the 429 backoff window must report "retry"
+        # (never "idle"), because the sealed load job is actively waiting to retry.
+        res2 = self._drain(self._drain_cfg("load_job"), once=True, ignore_backoff=False)
+        self.assertEqual(res2["outcome"], "retry", res2)
+        self.assertIsNotNone(res2.get("load_job"), res2)
+        status_after = spool.read_drain_status(self.dest)
+        self.assertIsNotNone(status_after)
+        assert status_after is not None
+        self.assertEqual(status_after["outcome"], "retry", status_after)
+
+    def test_restore_claimed_envelope_propagates_persistent_unlink_error_without_looping(
+        self,
+    ) -> None:
+        self._fresh()
+        self.sent.clear()
+        claim = self.dest / drainer._bounded_claim_name(
+            drainer._RETRY_CLAIM_PREFIX, "stuck.json"
+        )
+        _write_private(
+            claim,
+            json.dumps(
+                {
+                    "version": spool.SPOOL_VERSION,
+                    "created_at": time.time(),
+                    "attempts": 0,
+                    "next_attempt_at": 0.0,
+                    "destination": dict(exporter_tests._DESTINATION),
+                    "rows": exporter_tests._rows("stuck", 1),
+                }
+            ),
+        )
+        real_unlink = os.unlink
+        unlink_attempts = [0]
+
+        def deny_claim_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+            if os.path.basename(os.fspath(path)).startswith(drainer._RETRY_CLAIM_PREFIX):
+                unlink_attempts[0] += 1
+                raise PermissionError(errno.EACCES, "cannot unlink claim")
+            return real_unlink(path, *args, **kwargs)
+
+        # 1. Direct _restore_claimed_envelope raises PermissionError both on initial link
+        #    and on same-inode retry (never silently swallows non-ENOENT OSError).
+        with mock.patch.object(drainer.os, "unlink", side_effect=deny_claim_unlink):
+            with self.assertRaises(PermissionError):
+                drainer._restore_claimed_envelope(claim, self.dest / "stuck.json")
+            # Target already exists with the same inode now; second call hits the same-inode path.
+            self.assertTrue((self.dest / "stuck.json").exists())
+            with self.assertRaises(PermissionError):
+                drainer._restore_claimed_envelope(claim, self.dest / "stuck.json")
+        self.assertEqual(unlink_attempts[0], 2)
+
+        # 2. Full drain_destination(once=False) stops cleanly with outcome="error" and sends
+        #    ZERO duplicate rows instead of looping indefinitely.
+        with mock.patch.object(drainer.os, "unlink", side_effect=deny_claim_unlink):
+            res = self._drain(
+                self._drain_cfg("insert_all"), once=False, deadline_s=0.3, idle_exit_s=0.05
+            )
+        self.assertEqual(res["outcome"], "error", res)
+        self.assertIn("queue_dir_unreadable:", str(res.get("last_error") or ""), res)
+        self.assertEqual(self.sent, [])
+
+    def test_multipass_idle_wakeup_does_not_double_count_cumulative_status(self) -> None:
+        if drainer.fcntl is None:
+            self.skipTest("needs fcntl.flock for idle-exit wake-up pass")
+        self._fresh()
+        self.sent.clear()
+        self._envelope("bad.json", exporter_tests._rows("dl-mp", 2))
+        enqueued_pass1 = [False]
+        real_list = spool.list_pending_files
+
+        def insert_rows_reject_then_ok(
+            project: str, dataset: str, table: str, rows: list[dict[str, Any]], **kwargs: Any
+        ) -> Any:
+            if any(r["event_id"].startswith("dl-mp") for r in rows):
+                return bigquery_rest.InsertOutcome(
+                    kind="rejected", message="bad_row_400"
+                )
+            self.sent.extend(r["event_id"] for r in rows)
+            return bigquery_rest.InsertOutcome(kind="ok")
+
+        real_persist = drainer._persist_drain_status
+
+        def enqueue_after_pass0_persist(dest_dir: Path, *args: Any, **kwargs: Any) -> bool:
+            ok = real_persist(dest_dir, *args, **kwargs)
+            if not enqueued_pass1[0]:
+                enqueued_pass1[0] = True
+                # Producer enqueues a healthy envelope right after Pass 0 unlocks, triggering pass_num=1.
+                self._envelope("good.json", exporter_tests._rows("ok-mp", 1))
+            return ok
+
+        with (
+            mock.patch.object(self.client, "insert_rows", side_effect=insert_rows_reject_then_ok),
+            mock.patch.object(drainer, "_persist_drain_status", side_effect=enqueue_after_pass0_persist),
+        ):
+            res = self._drain(
+                self._drain_cfg("insert_all"), once=False, deadline_s=5.0, idle_exit_s=0.05
+            )
+        self.assertTrue(enqueued_pass1[0])
+        self.assertEqual(self.sent, ["ok-mp-0"])
+        self.assertEqual(res["rows_dead_lettered"], 2, res)
+        self.assertEqual(res["rows_sent"], 1, res)
+        status = spool.read_drain_status(self.dest)
+        self.assertIsNotNone(status)
+        assert status is not None
+        cum = status["cumulative"]
+        # Pass 0 dead-lettered 2 rows (1 file), Pass 1 sent 1 row (1 file) ->
+        # cumulative must NOT double-count Pass 0's counts (4 dead-lettered / 3 drained).
+        self.assertEqual(cum["rows_dead_lettered"], 2, status)
+        self.assertEqual(cum["files_dead_lettered"], 1, status)
+        self.assertEqual(cum["rows_sent"], 1, status)
+        self.assertEqual(cum["files_drained"], 2, status)
+
+    def test_persist_drain_status_records_own_error_even_when_waited_peer_errored(
+        self,
+    ) -> None:
+        if drainer.fcntl is None:
+            self.skipTest("needs fcntl.flock")
+        self._fresh()
+        pre_snap = drainer._read_status_snapshot(self.dest)
+        # Peer 1 records an error outcome (error_outcomes -> 1).
+        with drainer.acquire_dest_lock(self.dest) as lease1:
+            pstats = drainer._new_drain_stats(self.dest, load_job=False)
+            pstats["outcome"] = "error"
+            pstats["last_error"] = "peer_queue_error"
+            drainer._persist_drain_status(
+                self.dest, pstats, dest_lock_release=lease1.release, lease_id=lease1.holder_lease_id
+            )
+        status1 = spool.read_drain_status(self.dest)
+        self.assertIsNotNone(status1)
+        assert status1 is not None
+        self.assertEqual(status1["cumulative"]["error_outcomes"], 1, status1)
+
+        # Peer 2 waits on Peer 1 AND encounters its own error in preflight.
+        with mock.patch.object(
+            drainer,
+            "_scan_pending_for_dry_run",
+            side_effect=spool.SpoolSecurityError("own_security_failure"),
+        ):
+            res2 = drainer.drain_destination(
+                self.dest,
+                self._drain_cfg("insert_all"),
+                once=True,
+                wait_for_lock=True,
+                deadline_s=5.0,
+                pre_status=pre_snap,
+                client=self.client,
+            )
+        self.assertEqual(res2["outcome"], "error", res2)
+        self.assertIn("own_security_failure", str(res2.get("last_error") or ""), res2)
+        status2 = spool.read_drain_status(self.dest)
+        self.assertIsNotNone(status2)
+        assert status2 is not None
+        self.assertEqual(status2["cumulative"]["error_outcomes"], 2, status2)
+        self.assertIn("own_security_failure", str(status2["cumulative"].get("last_error") or ""), status2)
+
+    def test_load_job_claim_security_prefixes_and_delegated_cleanup_queue_error(
+        self,
+    ) -> None:
+        for msg in (
+            "load_job_io_error: Spool directory /tmp/x is owned by another uid",
+            "load_job_io_error: Directory /tmp/x is world-writable",
+            "load_job_io_error: Expected directory at /tmp/x",
+            "load_job_io_error: Refusing spool directory /tmp/x",
+            "load_job_io_error: Refusing non-regular file: /tmp/x/a.json",
+            "load_job_io_error: File /tmp/x/a.json owned by another uid",
+        ):
+            with self.subTest(prefix=msg[:42]):
+                self.assertTrue(drainer._is_claim_security_refusal_error(msg), msg)
+                self.assertTrue(drainer._is_blocked_load_job_error(msg), msg)
+
+        # Delegated cleanup pass returning a claim-security refusal must set outcome="error".
+        self._fresh()
+        self.sent.clear()
+        env_path = self._envelope("d.json", exporter_tests._rows("del-sec", 1))
+        call_num = [0]
+
+        def fake_export_pass(
+            batch_mod: Any,
+            pending: Any,
+            dest_dir: Path,
+            cfg: Any,
+            client: Any,
+            stats: dict[str, Any],
+            **kwargs: Any,
+        ) -> Any:
+            call_num[0] += 1
+            if call_num[0] == 1:
+                stats["load_job"] = {"state": "delegated", "job_id": "job-1"}
+                return batch_exporter.BatchPass(
+                    delegate=(env_path,),
+                    held=frozenset(),
+                    wake_at=None,
+                    waiting=False,
+                    did_work=False,
+                )
+            stats["load_job"] = None
+            stats["last_error"] = "load_job_io_error: Refusing non-regular file: /tmp/evil"
+            return batch_exporter.BatchPass(
+                delegate=(),
+                held=frozenset({"d.json"}),
+                wake_at=time.monotonic() + 5.0,
+                waiting=False,
+                did_work=True,
+            )
+
+        with (
+            mock.patch.object(drainer, "_export_pass", side_effect=fake_export_pass),
+            mock.patch.object(
+                batch_exporter,
+                "screen_envelope_for_streaming",
+                return_value=batch_exporter.StreamingSnapshot(
+                    action="send",
+                    path=env_path,
+                    envelope=spool.read_envelope(env_path),
+                    raw=env_path.read_bytes(),
+                ),
+            ),
+        ):
+            res = self._drain(self._drain_cfg("load_job"), once=True)
+        self.assertEqual(call_num[0], 2)
+        self.assertEqual(res["outcome"], "error", res)
+        self.assertIn("Refusing non-regular file:", str(res.get("last_error") or ""), res)
+
+    def test_persist_drain_status_preserves_monotonic_seq_and_cumulative_on_read_error(
+        self,
+    ) -> None:
+        self._fresh()
+        seed = {
+            "last_run_at": time.time(),
+            "status_seq": 5,
+            "outcome": "ok",
+            "rows_sent": 10,
+            "rows_dead_lettered": 0,
+            "files_drained": 2,
+            "files_retried": 0,
+            "files_dead_lettered": 0,
+            "pending_remaining": 0,
+            "last_error": None,
+            "cumulative": {
+                "rows_sent": 10,
+                "files_drained": 2,
+                "rows_dead_lettered": 0,
+                "files_dead_lettered": 0,
+                "rows_uncertain": 0,
+                "files_uncertain": 0,
+                "rows_already_handled": 0,
+                "files_already_handled": 0,
+                "rows_already_loaded": 0,
+                "error_outcomes": 0,
+            },
+        }
+        spool.write_drain_status(self.dest, seed)
+        new_stats = drainer._new_drain_stats(self.dest, load_job=False)
+        new_stats["outcome"] = "ok"
+        new_stats["rows_sent"] = 1
+        new_stats["files_drained"] = 1
+
+        with mock.patch.object(
+            spool,
+            "read_drain_status",
+            side_effect=PermissionError(errno.EACCES, "persistent read error"),
+        ):
+            wrote = drainer._persist_drain_status(self.dest, new_stats)
+        self.assertFalse(wrote)
+        after = spool.read_drain_status(self.dest)
+        self.assertIsNotNone(after)
+        assert after is not None
+        self.assertEqual(after["status_seq"], 5, after)
+        self.assertEqual(after["cumulative"]["rows_sent"], 10, after)
+
+        # One-shot transient OSError retries once and advances seq/cumulative monotonically.
+        real_read = spool.read_drain_status
+        transient_seen = [False]
+
+        def fail_once_then_read(dest_dir: Path, **kwargs: Any) -> Any:
+            if not transient_seen[0]:
+                transient_seen[0] = True
+                raise OSError(errno.EIO, "transient read error")
+            return real_read(dest_dir, **kwargs)
+
+        with mock.patch.object(spool, "read_drain_status", side_effect=fail_once_then_read):
+            wrote2 = drainer._persist_drain_status(self.dest, new_stats)
+        self.assertTrue(transient_seen[0])
+        self.assertTrue(wrote2)
+        after2 = spool.read_drain_status(self.dest)
+        self.assertIsNotNone(after2)
+        assert after2 is not None
+        self.assertEqual(after2["status_seq"], 6, after2)
+        self.assertEqual(after2["cumulative"]["rows_sent"], 11, after2)
+
+    def test_backfill_reports_peer_failure_occurring_after_replay_lock_release(self) -> None:
+        if drainer.fcntl is None:
+            self.skipTest("needs fcntl.flock")
+        base = Path(os.path.realpath(self.root)) / "backfill_peer_fail"
+        for sub in ("home", "tmp", "spool", "ws"):
+            (base / sub).mkdir(parents=True)
+        ws = base / "ws"
+        cfg_path = base / "bqaa.json"
+        spool_root = base / "spool"
+        if os.name == "posix":
+            os.chmod(spool_root, 0o700)
+        doc = {
+            "version": 1,
+            "defaults": {
+                "enabled": True,
+                "gcp_project": exporter_tests._PROJECT,
+                "dataset": exporter_tests._DATASET,
+                "table": exporter_tests._TABLE,
+                "location": "EU",
+                "transport": "load_job",
+                "load_job_interval_s": 3600,
+            },
+            "projects": {},
+        }
+        _write_private(cfg_path, json.dumps(doc))
+        env = self._cli_env(base, cfg_path, spool_root)
+        with mock.patch.dict(os.environ, env, clear=True):
+            cfg = config.resolve_config(
+                workspace_paths=[str(ws)], cwd=str(ws), env=env, config_path=str(cfg_path)
+            )
+        dest = spool.destination_dir(cfg)
+        dest.mkdir(parents=True, mode=0o700)
+        dl_env = {
+            "version": spool.SPOOL_VERSION,
+            "created_at": time.time(),
+            "attempts": 0,
+            "next_attempt_at": 0.0,
+            "gcp_project": exporter_tests._PROJECT,
+            "dataset": exporter_tests._DATASET,
+            "table": exporter_tests._TABLE,
+            "location": "EU",
+            "rows": exporter_tests._rows("bf-peer", 1),
+        }
+        spool.quarantine_rows(dest, dl_env, dl_env["rows"], "initial_400")
+
+        # Intercept right before _drain_routed runs (after backfill released .drainer.lock) and
+        # simulate a background drainer grabbing the lock and dead-lettering the replayed file.
+        real_drain_routed = bqaa_agy._drain_routed
+
+        def peer_dead_letters_before_backfill_drain(
+            c: Any, cp: Path, d: Path, **kwargs: Any
+        ) -> dict[str, Any]:
+            with drainer.acquire_dest_lock(d) as lease:
+                self.assertTrue(lease)
+                for p in spool.list_pending_files(d):
+                    p.unlink()
+                pstats = drainer._new_drain_stats(d, load_job=True)
+                pstats["rows_dead_lettered"] = 1
+                pstats["files_dead_lettered"] = 1
+                pstats["outcome"] = "rejected"
+                pstats["last_error"] = "peer_redeadletter_400"
+                drainer._persist_drain_status(
+                    d, pstats, dest_lock_release=lease.release, lease_id=lease.holder_lease_id
+                )
+            return real_drain_routed(c, cp, d, **kwargs)
+
+        with mock.patch.object(
+            bqaa_agy, "_drain_routed", side_effect=peer_dead_letters_before_backfill_drain
+        ):
+            rc, out, err = self._run_cli(env, ws, cfg_path, "backfill", "--json")
+        payload = json.loads(out)
+        self.assertEqual(rc, 1, out + err)
+        self.assertFalse(payload["ok"], payload)
+        self.assertEqual(payload["drain"]["rows_dead_lettered"], 1, payload)
+        self.assertEqual(payload["drain"]["last_error"], "peer_redeadletter_400", payload)
 
 
 if __name__ == "__main__":

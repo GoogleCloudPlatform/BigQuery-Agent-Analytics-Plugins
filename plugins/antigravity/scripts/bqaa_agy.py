@@ -4797,6 +4797,7 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
         "failed_files": 0,
     }
     batch_res: dict[str, Any] | None = None
+    backfill_pre_status: dict[str, Any] | None = None
     refusal = ""
     try:
         # Under the queue's lock, as a drain: the batch in flight is finished
@@ -4814,6 +4815,7 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
                 batch_res, refusal = _finish_batch_before_replay(cfg, cfg_path, dest)
                 if not refusal:
                     replayed = _spool.replay_dead_letters(dest)
+                    backfill_pre_status = _drainer._read_status_snapshot(dest)
     except OSError as exc:
         refusal = f"replay_dead_letters_error: {exc}"
     if refusal:
@@ -4874,6 +4876,7 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
             once=True,
             ignore_backoff=True,
             deadline_s=float(args.timeout),
+            pre_status=backfill_pre_status,
         )
 
     failed_dl = int(replayed.get("failed_files") or 0)
