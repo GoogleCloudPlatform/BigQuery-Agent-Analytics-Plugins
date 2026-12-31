@@ -4483,15 +4483,6 @@ def _request_load_job_flushes(
 
 def _cmd_flush(args: argparse.Namespace) -> int:
     wait = bool(getattr(args, "wait", False))
-    wait_timeout_s = 0.0
-    if wait:
-        try:
-            wait_timeout_s = _drainer.validate_wait_timeout_s(args.timeout)
-        except ValueError:
-            raise ValueError(
-                "flush --wait needs --timeout to be a finite number of seconds >= 0 "
-                f"(got {args.timeout!r}); for example: --timeout 60"
-            ) from None
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
     # While the global config cannot be read, the queue is where the settings
@@ -4611,7 +4602,7 @@ def _cmd_flush(args: argparse.Namespace) -> int:
         drained = _drainer.drain_destinations_with_wait(
             drainable,
             cfg,
-            timeout_s=wait_timeout_s,
+            timeout_s=args.timeout,
             ignore_backoff=True,
             cfg_by_dest={dest: plan[dest] for dest in drainable},
             pre_status_by_dest=pre_status_by_dest,
@@ -4668,7 +4659,7 @@ def _cmd_flush(args: argparse.Namespace) -> int:
     }
     if wait:
         payload["wait"] = {
-            "timeout_s": wait_timeout_s,
+            "timeout_s": args.timeout,
             "lock_wait_s": round(sum(float(r.get("lock_wait_s") or 0.0) for r in results), 3),
             "locked_destinations": sum(1 for r in results if r.get("lock_wait_timed_out")),
         }
@@ -4693,7 +4684,7 @@ def _cmd_flush(args: argparse.Namespace) -> int:
         wait_info = payload["wait"]
         text_lines.append(
             f"Lock wait: {wait_info['lock_wait_s']:.2f}s of the "
-            f"{wait_timeout_s:g}s --timeout budget"
+            f"{args.timeout:g}s --timeout budget"
         )
         if wait_info["locked_destinations"]:
             text_lines.append(
@@ -6711,6 +6702,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     saved_plugin_data = os.environ.get("PLUGIN_DATA")
     try:
         _validate_dest_dir(args)
+        _validate_drain_timeout(args)
         info = _apply_plugin_data_dir(getattr(args, "plugin_data", None))
         resolved_cfg: Any = None
         if info["source"] == "discovered_ambiguous" and _command_needs_unambiguous_spool(args):
@@ -6760,6 +6752,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             os.environ["PLUGIN_DATA"] = saved_plugin_data or ""
         else:
             os.environ.pop("PLUGIN_DATA", None)
+
+
+def _validate_drain_timeout(args: argparse.Namespace) -> None:
+    """Check the budget before import or backfill can enqueue any rows."""
+    if args.command not in _SPOOL_MUTATING_COMMANDS:
+        return
+    try:
+        args.timeout = _drainer.validate_wait_timeout_s(args.timeout)
+    except ValueError:
+        command = "flush --wait" if getattr(args, "wait", False) else args.command
+        raise ValueError(
+            f"{command} needs --timeout to be a finite number of seconds >= 0 "
+            f"(got {args.timeout!r}); for example: --timeout 60"
+        ) from None
 
 
 def _validate_dest_dir(args: argparse.Namespace) -> None:

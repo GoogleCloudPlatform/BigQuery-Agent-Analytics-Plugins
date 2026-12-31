@@ -8843,6 +8843,25 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(len(queues), 1, queues)
         return queues[0], rows
 
+    def test_invalid_drain_timeouts_are_rejected_before_queue_changes(self) -> None:
+        dest, _ = self._spool_rows_for_flush_wait("--dry-run")
+        pending = set(dest.glob("*.json"))
+        transcript = self.root / "wait-conv" / "transcript_full.jsonl"
+        base_args = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+        for command, raw in (
+            (["flush"], "nan"),
+            (["drain", "--once"], "inf"),
+            (["backfill"], "-1"),
+            (["import", str(transcript), "--flush"], "1e999"),
+        ):
+            with self.subTest(command=command, timeout=raw):
+                proc = self._run_cli([*command, f"--timeout={raw}", "--json", *base_args])
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                payload = json.loads(proc.stdout)
+                self.assertFalse(payload["ok"])
+                self.assertIn("--timeout to be a finite number of seconds >= 0", payload["error"])
+        self.assertEqual(set(dest.glob("*.json")), pending)
+
     def test_flush_wait_rejects_timeouts_that_are_not_finite_and_non_negative(self) -> None:
         base_args = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
         for raw in ("nan", "inf", "-inf", "-1"):

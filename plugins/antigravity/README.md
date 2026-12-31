@@ -1881,6 +1881,10 @@ dead-letters, or rows set aside in `load-uncertain/` (`ok`, `idle`, or
 should check `ok`, not `outcome`: a drain that only sets rows aside in
 `load-uncertain/` keeps the outcome `idle` and reports `"ok": false`.
 
+`flush`, `drain`, `import` and `backfill` require a finite, non-negative
+`--timeout` in seconds. An invalid timeout fails before the command changes
+the queue, including when `import --flush` would enqueue rows before sending.
+
 `bqaa_agy.py flush` waits at most 2 s (or `--timeout`, if shorter) for a
 destination's `.drainer.lock`. If a background drainer holds it longer, that
 destination reports `outcome: "locked"` and `flush` exits `1`. Pass `--wait` to
@@ -1902,8 +1906,8 @@ one budget shared by every lock wait and drain, across all destinations with
 - In `--json` output each destination adds `lock_wait_s` and
   `lock_wait_timed_out`, and a top-level `wait` object summarizes them
   (`timeout_s`, `lock_wait_s`, `locked_destinations`).
-- A negative, infinite, or NaN `--timeout` is rejected. Locks are polled every
-  50 ms, and an insert already in flight can finish shortly after the deadline.
+- Locks are polled every 50 ms. An insert already in flight can finish shortly
+  after the deadline.
   Where `fcntl.flock` is unavailable (for example, on Windows) there is no lock
   to wait for, so `--wait` never blocks on one.
 
