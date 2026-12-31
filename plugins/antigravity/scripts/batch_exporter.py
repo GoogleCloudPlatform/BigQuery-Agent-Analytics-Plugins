@@ -5287,10 +5287,17 @@ class _Run:
                 float | None,
                 int,
                 list[tuple[tuple[str, str, str], str, bool, bool]],
+                set[tuple[tuple[str, str, str], str]],
             ]
         ] = []
+        # Downgrade comparison keys are 3-tuples ``(origin_at, unseq_rank, seq)``.
+        # Unsequenced external ``metadata_only`` replays (``origin_seq < 0``) get
+        # ``unseq_rank = 1`` so same-tick ambiguity with sequenced load-job dead-letters
+        # (``unseq_rank = 0, origin_seq >= 0``) or other unsequenced copies fails closed
+        # toward privacy, while same-tick sequenced upgrades (``0 <= m_seq < v_seq``)
+        # and same-batch pairs (``0 <= m_seq == v_seq``) keep ``v_key >= m_key``.
         co_meta_by_row: dict[
-            tuple[tuple[str, str, str], str], list[tuple[tuple[float, int], int]]
+            tuple[tuple[str, str, str], str], list[tuple[tuple[float, int, int], int]]
         ] = {}
         for slot_idx, path in enumerate(todo):
             if not _safe_name(path.name):
@@ -5321,16 +5328,23 @@ class _Run:
             entry_idx = len(entries)
             seen_meta_rows: set[tuple[tuple[str, str, str], str]] = set()
             row_infos: list[tuple[tuple[str, str, str], str, bool, bool]] = []
+            meta_key = (
+                (
+                    origin_at,
+                    1 if origin_seq < 0 else 0,
+                    0 if origin_seq < 0 else origin_seq,
+                )
+                if origin_at is not None
+                else None
+            )
             for row, line, row_id in zip(rows, lines, ids):
                 if not row_id:
                     continue
                 is_meta = _row_privacy_mode(row) == "metadata_only"
                 row_key = (dest_table, row_id)
-                if is_meta and origin_at is not None and row_key not in seen_meta_rows:
+                if is_meta and meta_key is not None and row_key not in seen_meta_rows:
                     seen_meta_rows.add(row_key)
-                    co_meta_by_row.setdefault(row_key, []).append(
-                        ((origin_at, origin_seq), entry_idx)
-                    )
+                    co_meta_by_row.setdefault(row_key, []).append((meta_key, entry_idx))
                 authorizes_active_uncertain = False
                 if not is_meta:
                     digest = _row_digest(line) if line is not None else None
@@ -5356,13 +5370,13 @@ class _Run:
                             authorizes_active_uncertain = True
                             break
                 row_infos.append((dest_table, row_id, is_meta, authorizes_active_uncertain))
-            entries.append((slot_idx, path, origin_at, origin_seq, row_infos))
+            entries.append((slot_idx, path, origin_at, origin_seq, row_infos, seen_meta_rows))
         n = len(entries)
         if n < 2:
             return todo
 
         def _priority(idx: int) -> tuple[int, float, int, int]:
-            slot_idx, _path, origin_at, origin_seq, _row_infos = entries[idx]
+            slot_idx, _path, origin_at, origin_seq, _row_infos, _own_meta = entries[idx]
             if downgrade_only:
                 return (0, 0.0, 0, slot_idx)
             if origin_at is None:
@@ -5372,10 +5386,23 @@ class _Run:
         # Group non-meta consumers by (dest_table, row_id) so we only allocate
         # suffix-chain virtual nodes for rows with at least one downgrade edge.
         consumers_by_row: dict[
-            tuple[tuple[str, str, str], str], list[tuple[tuple[float, int], int]]
+            tuple[tuple[str, str, str], str], list[tuple[tuple[float, int, int], int]]
         ] = {}
-        for idx, (_slot, _path, origin_at, origin_seq, row_infos) in enumerate(entries):
-            own_key = (origin_at, origin_seq) if origin_at is not None else (-math.inf, -1)
+        for idx, (_slot, _path, origin_at, origin_seq, row_infos, own_meta_rows) in enumerate(
+            entries
+        ):
+            own_key = (
+                (origin_at, 0, origin_seq) if origin_at is not None else (-math.inf, 0, -1)
+            )
+            own_meta_key = (
+                (
+                    origin_at,
+                    1 if origin_seq < 0 else 0,
+                    0 if origin_seq < 0 else origin_seq,
+                )
+                if origin_at is not None
+                else None
+            )
             seen_consumer_rows: set[tuple[tuple[str, str, str], str]] = set()
             for dest_table, row_id, is_meta, authorizes_active_uncertain in row_infos:
                 if is_meta or authorizes_active_uncertain:
@@ -5383,7 +5410,15 @@ class _Run:
                 row_key = (dest_table, row_id)
                 if row_key in co_meta_by_row and row_key not in seen_consumer_rows:
                     seen_consumer_rows.add(row_key)
-                    consumers_by_row.setdefault(row_key, []).append((own_key, idx))
+                    # A file carrying both metadata_only and full for the same row
+                    # must not depend on itself, while still waiting for strictly newer
+                    # co-pending metadata_only replays.
+                    consumer_key = (
+                        own_meta_key
+                        if own_meta_key is not None and row_key in own_meta_rows
+                        else own_key
+                    )
+                    consumers_by_row.setdefault(row_key, []).append((consumer_key, idx))
 
         adj: list[list[int]] = [[] for _ in range(n)]
         in_deg: list[int] = [0] * n

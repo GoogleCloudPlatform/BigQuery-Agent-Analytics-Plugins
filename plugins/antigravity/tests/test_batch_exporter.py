@@ -15934,7 +15934,7 @@ class ChangedContentTest(_ExporterTestBase):
     def test_outbox_aside_preserves_same_privacy_siblings_on_dead_letter_and_uncertain(
         self,
     ) -> None:
-        # F1: same-privacy distinct-digest siblings under one outbox batch prefix
+        # Same-privacy distinct-digest siblings under one outbox batch prefix
         # (both single-file splits and multi-chunk b000/b001 files) must NOT be dropped
         # when Batch 1 ends in dead-letter or uncertain; cross-privacy recovery still matches.
         for mode_label, attrs in (
@@ -22271,7 +22271,12 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertEqual(res.delegate, (blocker,))
             recovered = [self.dest / n for n in self._pending_names() if n != blocker.name]
             self.assertEqual(len(recovered), 1, self._pending_names())
-            self.assertTrue(recovered[0].name.startswith("recovered-"))
+            if os.name == "posix":
+                self.assertTrue(recovered[0].name.startswith("recovered-"))
+            else:
+                # On Windows _give_back falls back to no-clobber os.rename into place
+                # when the target name is unoccupied.
+                self.assertEqual(recovered[0].name, dl_name)
             rec_env = json.loads(recovered[0].read_text(encoding="utf-8"))
             self.assertEqual(
                 [json.loads(r["content"])["text"] for r in rec_env["rows"]], ["SPILLED_V2"]
@@ -22421,6 +22426,146 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertIsNotNone(snap_rescreen.envelope)
             assert snap_rescreen.envelope is not None
             self.assertIn(dl_name, snap_rescreen.envelope.get("replayed_origins", []))
+
+    def test_order_replays_same_tick_unsequenced_meta_precedes_sequenced_full(self) -> None:
+        """_order_replays orders same-tick unsequenced metadata_only ahead of sequenced full."""
+        t0 = 1000.0
+        t0_ns = int(t0 * 1_000_000_000)
+        t1_ns = int((t0 + 1.0) * 1_000_000_000)
+        full_attrs = json.dumps({"model": "test-model", "privacy_mode": "full"})
+        meta_attrs = json.dumps({"model": "test-model", "privacy_mode": "metadata_only"})
+        full_a = _row("ev-ord-a", content=json.dumps({"text": "TOP_SECRET_A"}), attributes=full_attrs)
+        meta_a = _row("ev-ord-a", content=None, attributes=meta_attrs)
+        full_b = _row("ev-ord-b", content=json.dumps({"text": "TOP_SECRET_B"}), attributes=full_attrs)
+        meta_b = _row("ev-ord-b", content=None, attributes=meta_attrs)
+
+        def _seed_dl(name: str, rows: list[dict[str, Any]], ts: float) -> None:
+            self.clock.wall = ts
+            self._envelope(name, rows)
+            self.server.faults["upload"].append(
+                ("status", 400, _error(400, "Invalid field", "invalid"))
+            )
+            self.assertEqual(self._run(force=True), _DONE)
+
+        with self.subTest(case="streaming_delegation_same_tick_unseq_meta_before_seq_full"):
+            self._fresh()
+            _seed_dl("00_seed_full_a.json", [full_a], t0)
+            with (
+                mock.patch.object(spool.time, "time", return_value=t0),
+                mock.patch.object(spool.time, "time_ns", return_value=t0_ns),
+            ):
+                spool.quarantine_rows(
+                    self.dest, self._envelope_dict([meta_a]), [meta_a], reason="external_meta"
+                )
+            spool.replay_dead_letters(self.dest)
+            by_priv: dict[str, Path] = {}
+            for name in sorted(self._pending_names()):
+                path = self.dest / name
+                env = json.loads(path.read_text(encoding="utf-8"))
+                priv = json.loads(env["rows"][0]["attributes"])["privacy_mode"]
+                by_priv[priv] = path
+            p_full = self.dest / "00_full_replay.json"
+            p_meta = self.dest / "01_meta_replay.json"
+            by_priv["full"].rename(p_full)
+            by_priv["metadata_only"].rename(p_meta)
+            res = self._run(enabled=False, force=True)
+            self.assertEqual(res.delegate, (p_meta, p_full))
+
+        with self.subTest(case="load_job_transitive_chain_same_tick_unseq_meta_blocks_seq_full"):
+            self._fresh()
+            _seed_dl("00_seed_full_a.json", [full_a], t0)
+            spool.replay_dead_letters(self.dest)
+            replayed_e1 = self.dest / self._pending_names()[0]
+            e1 = self.dest / "00_e1_full_a.json"
+            replayed_e1.rename(e1)
+            self._envelope(
+                "01_e2_meta_a_full_b.json",
+                [meta_a, full_b],
+                replayed_from=f"dl-{t0_ns:020d}-1-00000002.json",
+                quarantined_at=t0,
+            )
+            self._envelope(
+                "02_e3_meta_b.json",
+                [meta_b],
+                replayed_from=f"dl-{t1_ns:020d}-1-00000003.json",
+                quarantined_at=t0 + 1.0,
+            )
+            self.server.reply_done = True
+            self.clock.wall = t0 + 10.0
+            self.assertEqual(self._run(force=True), _DONE)
+            with self.server.lock:
+                a_contents = [
+                    r.get("content") for r in self.server.table if r["event_id"] == "ev-ord-a"
+                ]
+                b_contents = [
+                    r.get("content") for r in self.server.table if r["event_id"] == "ev-ord-b"
+                ]
+            self.assertEqual(a_contents, [None])
+            self.assertEqual(b_contents, [None])
+
+        with self.subTest(case="same_tick_sequenced_upgrade_meta_seq0_full_seq1_preserved"):
+            self._fresh()
+            _seed_dl("00_seed_meta_seq0.json", [meta_a], t0)
+            _seed_dl("01_seed_full_seq1.json", [full_a], t0)
+            spool.replay_dead_letters(self.dest)
+            by_priv = {}
+            for name in sorted(self._pending_names()):
+                path = self.dest / name
+                env = json.loads(path.read_text(encoding="utf-8"))
+                priv = json.loads(env["rows"][0]["attributes"])["privacy_mode"]
+                by_priv[priv] = path
+            p_full = self.dest / "00_full_seq1.json"
+            p_meta = self.dest / "01_meta_seq0.json"
+            by_priv["full"].rename(p_full)
+            by_priv["metadata_only"].rename(p_meta)
+            # No downgrade edge exists when 0 <= m_seq < v_seq: downgrade_only keeps input order.
+            res_del = self._run(enabled=False, force=True)
+            self.assertEqual(res_del.delegate, (p_full, p_meta))
+            # Load-job pass loads both in chronological seq order (meta seq0 then full seq1).
+            self.server.reply_done = True
+            self.clock.wall = t0 + 10.0
+            self.assertEqual(self._run(force=True), _DONE)
+            with self.server.lock:
+                a_contents = [
+                    r.get("content") for r in self.server.table if r["event_id"] == "ev-ord-a"
+                ]
+            self.assertEqual(a_contents, [None, {"text": "TOP_SECRET_A"}])
+
+        with self.subTest(case="same_tick_two_external_replays_meta_precedes_full"):
+            self._fresh()
+            p_full = self._envelope(
+                "00_ext_full.json",
+                [full_a],
+                replayed_from=f"dl-{t0_ns:020d}-1-00000001.json",
+                quarantined_at=t0,
+            )
+            p_meta = self._envelope(
+                "01_ext_meta.json",
+                [meta_a],
+                replayed_from=f"dl-{t0_ns:020d}-1-00000002.json",
+                quarantined_at=t0,
+            )
+            res = self._run(enabled=False, force=True)
+            self.assertEqual(res.delegate, (p_meta, p_full))
+
+        with self.subTest(case="same_file_mixed_meta_and_full_no_self_cycle"):
+            self._fresh()
+            t_old = t0 - 10.0
+            t_old_ns = int(t_old * 1_000_000_000)
+            p_old = self._envelope(
+                "00_old_full.json",
+                [full_a],
+                replayed_from=f"dl-{t_old_ns:020d}-1-00000001.json",
+                quarantined_at=t_old,
+            )
+            p_both = self._envelope(
+                "01_mixed_meta_and_full.json",
+                [meta_a, full_a],
+                replayed_from=f"dl-{t0_ns:020d}-1-00000002.json",
+                quarantined_at=t0,
+            )
+            res = self._run(enabled=False, force=True)
+            self.assertEqual(res.delegate, (p_both, p_old))
 
 
 if __name__ == "__main__":
