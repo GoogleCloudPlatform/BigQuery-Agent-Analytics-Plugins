@@ -2493,7 +2493,7 @@ def _pop_tool_span_entry(
         return dict(cand)
     return None
   if not tool_call_id and has_step_idx:
-    matched_open: list[tuple[int, int, str, Mapping[str, Any]]] = []
+    matched_open: list[tuple[int, int, int, str, Mapping[str, Any]]] = []
     for order_idx, (key, entry) in enumerate(list(spans.items())):
       if isinstance(entry, Mapping) and _span_entry_matches_step(
           entry,
@@ -11397,10 +11397,8 @@ def handle_hook(
 
           best_score, best_item = max(scored_cands, key=lambda x: x[0])
           if not (
-              len(scored_cands) == 1
-              and best_score[0] == 0
+              best_score[0] == 0
               and best_score[1] == 0
-              and best_score[2] < 0
               and best_score[3] == 0
           ):
             chosen_cand = best_item

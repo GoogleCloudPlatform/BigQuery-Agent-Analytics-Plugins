@@ -3750,7 +3750,61 @@ def _read_replay_file(
   merged["emitted_tool_sigs"] = _sanitize_emitted_tool_sigs(
       parsed.get("emitted_tool_sigs"), privacy_mode=effective_replay_pm
   )
+  _migrate_legacy_reconciled_tool_spans(merged, parsed)
   return merged
+
+
+def _migrate_legacy_reconciled_tool_spans(
+    merged: dict[str, Any], parsed: Mapping[str, Any]
+) -> None:
+  """Seeds reconciled and emitted tool spans when loading legacy state."""
+  if "reconciled_tool_spans" in parsed:
+    return
+  emitted_steps = {
+      x
+      for x in merged.get("emitted_steps", [])
+      if isinstance(x, int) and not isinstance(x, bool)
+  }
+  if not emitted_steps:
+    return
+  open_spans = merged.get("open_tool_spans")
+  open_span_ids: set[str] = set()
+  open_step_keys: set[str] = set()
+  if isinstance(open_spans, Mapping):
+    for key, entry in open_spans.items():
+      if isinstance(key, str) and key.startswith("step:"):
+        open_step_keys.add(key[5:])
+      if isinstance(entry, Mapping):
+        sp = entry.get("span_id")
+        if isinstance(sp, str) and sp:
+          open_span_ids.add(sp)
+  step_meta = merged.get("step_tool_meta")
+  if not isinstance(step_meta, Mapping):
+    return
+  rec_spans = merged.setdefault("reconciled_tool_spans", [])
+  emit_spans = merged.setdefault("emitted_tool_spans", [])
+  for s_key, entry in step_meta.items():
+    if not isinstance(s_key, str) or not isinstance(entry, Mapping):
+      continue
+    try:
+      s_idx = int(s_key)
+    except ValueError:
+      continue
+    if s_idx not in emitted_steps:
+      continue
+    span_id = entry.get("span_id")
+    if not isinstance(span_id, str) or not span_id:
+      continue
+    if span_id in open_span_ids or s_key in open_step_keys:
+      continue
+    if span_id not in rec_spans:
+      rec_spans.append(span_id)
+    if span_id not in emit_spans:
+      emit_spans.append(span_id)
+  if len(rec_spans) > _MAX_EMITTED_TOOL_STEPS:
+    del rec_spans[:-_MAX_EMITTED_TOOL_STEPS]
+  if len(emit_spans) > _MAX_EMITTED_TOOL_STEPS:
+    del emit_spans[:-_MAX_EMITTED_TOOL_STEPS]
 
 
 def _read_state_file(
@@ -3937,6 +3991,7 @@ def _read_state_file(
   merged["step_tool_meta_queue"] = _sanitize_step_tool_meta_queue(
       merged.get("step_tool_meta_queue"), privacy_mode=eff_pm_load
   )
+  _migrate_legacy_reconciled_tool_spans(merged, parsed)
   merged["emitted_tool_sigs"] = _sanitize_emitted_tool_sigs(
       merged.get("emitted_tool_sigs"), privacy_mode=eff_pm_load
   )
