@@ -5998,7 +5998,7 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
             end_key=(10.3, 3),
         )
         idx = ti._StepCallIndex([c0, c1])
-        self.assertEqual(idx.closed_end_ats, [10.3, 10.9])
+        self.assertEqual(idx.closed_indices, [0, 1])
         matched = idx.match(
             step_at=10.5,
             s_inv="",
@@ -6188,6 +6188,269 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
             [e["event_id"] for e in p_far["events"]],
             ["beg", "tx-tool", "hook-llm-far"],
         )
+
+    def test_overlapping_same_step_calls_hide_both_provisional_rows(
+        self,
+    ) -> None:
+        """Overlapping same-step calls in one turn hide both provisional rows."""
+        import trace_inspector as ti
+
+        def _mk(
+            ts: float,
+            et: str,
+            inv: str,
+            span: str,
+            step: int | None,
+            tool: str,
+            cid: str,
+            *,
+            prov: bool = False,
+        ) -> tuple[tuple[object, ...], dict[str, object]]:
+            attrs: dict[str, object] = {}
+            if step is not None:
+                attrs["step_index"] = step
+            if tool:
+                attrs["tool_name"] = tool
+            if cid:
+                attrs["tool_call_id"] = cid
+            if prov:
+                attrs["transcript_pending"] = True
+            return (
+                (ts, "f", int(ts * 1000)),
+                {
+                    "event_type": et,
+                    "invocation_id": inv,
+                    "span_id": span,
+                    "status": "OK",
+                    "attributes": json.dumps(attrs),
+                    "content": json.dumps({"tool": tool, "tool_call_id": cid}),
+                },
+            )
+
+        for tx_ts in (10.0, 10.15):
+            with self.subTest(tx_ts=tx_ts):
+                items = [
+                    _mk(10.0, "INVOCATION_STARTING", "inv-1", "inv1", None, "", ""),
+                    _mk(10.2, "TOOL_STARTING", "inv-1", "s-cmd", 5, "run_command", "c1"),
+                    _mk(10.3, "TOOL_STARTING", "inv-1", "s-rf", 5, "read_file", "c2"),
+                    _mk(10.5, "TOOL_COMPLETED", "inv-1", "s-rf", 5, "read_file", "c2", prov=True),
+                    _mk(10.8, "TOOL_COMPLETED", "inv-1", "s-cmd", 5, "run_command", "c1", prov=True),
+                    _mk(tx_ts, "TOOL_COMPLETED", "inv-1", "tx-s1", 5, "run_command", ""),
+                    _mk(tx_ts, "TOOL_COMPLETED", "inv-1", "tx-s2", 5, "read_file", ""),
+                ]
+                out = ti._timeline(items)
+                comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+                self.assertEqual(len(comps), 2)
+                self.assertTrue(
+                    all(
+                        not json.loads(str(r["attributes"])).get("transcript_pending")
+                        for r in comps
+                    )
+                )
+
+    def test_failure_override_is_invocation_scoped_when_call_id_and_span_repeat(
+        self,
+    ) -> None:
+        """Turn-2 hook_failure_override never leaks onto Turn-1 rows sharing span or call ID."""
+        import trace_inspector as ti
+
+        items = [
+            (
+                (10.0, "f", 1),
+                {
+                    "event_type": "INVOCATION_STARTING",
+                    "invocation_id": "inv-1",
+                    "span_id": "i1",
+                    "attributes": "{}",
+                    "content": "{}",
+                },
+            ),
+            (
+                (10.5, "f", 2),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": "span-call0",
+                    "status": "OK",
+                    "attributes": json.dumps(
+                        {"step_index": 2, "tool_name": "run_command", "tool_call_id": "call_0", "exit_code": 0}
+                    ),
+                    "content": json.dumps(
+                        {"tool": "run_command", "tool_call_id": "call_0", "exit_code": 0}
+                    ),
+                },
+            ),
+            (
+                (20.0, "f", 3),
+                {
+                    "event_type": "INVOCATION_STARTING",
+                    "invocation_id": "inv-2",
+                    "span_id": "i2",
+                    "attributes": "{}",
+                    "content": "{}",
+                },
+            ),
+            (
+                (20.5, "f", 4),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-2",
+                    "span_id": "span-call0",
+                    "status": "OK",
+                    "attributes": json.dumps(
+                        {"step_index": 2, "tool_name": "run_command", "tool_call_id": "call_0", "exit_code": 0}
+                    ),
+                    "content": json.dumps(
+                        {"tool": "run_command", "tool_call_id": "call_0", "exit_code": 0}
+                    ),
+                },
+            ),
+            (
+                (20.8, "f", 5),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-2",
+                    "span_id": "span-call0",
+                    "status": "ERROR",
+                    "error_message": "turn2 boom",
+                    "attributes": json.dumps(
+                        {
+                            "step_index": 2,
+                            "tool_name": "run_command",
+                            "tool_call_id": "call_0",
+                            "exit_code": 2,
+                            "hook_failure_override": True,
+                        }
+                    ),
+                    "content": json.dumps(
+                        {"tool": "run_command", "tool_call_id": "call_0", "exit_code": 2}
+                    ),
+                },
+            ),
+        ]
+        out = ti._timeline(items)
+        comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(comps), 2)
+        by_inv = {r["invocation_id"]: r for r in comps}
+        self.assertEqual(by_inv["inv-1"]["status"], "OK")
+        self.assertEqual(by_inv["inv-2"]["status"], "ERROR")
+        self.assertEqual(
+            json.loads(str(by_inv["inv-2"]["attributes"])).get("exit_code"), 2
+        )
+
+    def test_exact_id_and_span_match_survive_subsec_and_cross_second_sibling(
+        self,
+    ) -> None:
+        """Exact ID/span matches survive subsecond timestamps and later-second sibling ends."""
+        import trace_inspector as ti
+
+        def _mk(
+            ts: float,
+            et: str,
+            inv: str,
+            span: str,
+            step: int | None,
+            tool: str,
+            cid: str,
+            *,
+            prov: bool = False,
+        ) -> tuple[tuple[object, ...], dict[str, object]]:
+            attrs: dict[str, object] = {}
+            if step is not None:
+                attrs["step_index"] = step
+            if tool:
+                attrs["tool_name"] = tool
+            if cid:
+                attrs["tool_call_id"] = cid
+            if prov:
+                attrs["transcript_pending"] = True
+            return (
+                (ts, "f", int(ts * 1000)),
+                {
+                    "event_type": et,
+                    "invocation_id": inv,
+                    "span_id": span,
+                    "status": "OK",
+                    "attributes": json.dumps(attrs),
+                    "content": json.dumps({"tool": tool, "tool_call_id": cid}),
+                },
+            )
+
+        for cid_pair in (("c1", "c2"), ("", "")):
+            with self.subTest(cid_pair=cid_pair):
+                items = [
+                    _mk(10.0, "INVOCATION_STARTING", "inv-1", "i1", None, "", ""),
+                    _mk(10.05, "TOOL_STARTING", "inv-1", "s1", 5, "run_command", cid_pair[0]),
+                    _mk(11.5, "TOOL_COMPLETED", "inv-1", "s1", 5, "run_command", cid_pair[0], prov=True),
+                    _mk(11.6, "TOOL_STARTING", "inv-1", "s2", 5, "run_command", cid_pair[1]),
+                    _mk(11.8, "TOOL_COMPLETED", "inv-1", "s2", 5, "run_command", cid_pair[1], prov=True),
+                    _mk(10.1, "TOOL_COMPLETED", "inv-1", "s1", 5, "run_command", cid_pair[0]),
+                    _mk(10.1, "TOOL_COMPLETED", "inv-1", "s2", 5, "run_command", cid_pair[1]),
+                ]
+                out = ti._timeline(items)
+                comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+                self.assertEqual(len(comps), 2)
+                self.assertTrue(
+                    all(
+                        not json.loads(str(r["attributes"])).get("transcript_pending")
+                        for r in comps
+                    )
+                )
+
+    def test_step_call_index_nested_lifo_closed_calls_match_in_order(
+        self,
+    ) -> None:
+        """Segment-tree closed call matcher handles deeply nested LIFO intervals cleanly."""
+        import trace_inspector as ti
+
+        n = 500
+        items: list[tuple[tuple[object, ...], dict[str, object]]] = []
+        seq = 0
+        for i in range(n):
+            inv = f"inv-{i}"
+            t_start = 1000.0 + i * 0.001
+            t_end = 10000.0 - i * 0.001
+            seq += 1
+            items.append((
+                (t_start, "f", seq),
+                {
+                    "event_type": "TOOL_STARTING",
+                    "invocation_id": inv,
+                    "span_id": f"s-{i}",
+                    "status": "OK",
+                    "attributes": json.dumps({"step_index": 5, "tool_name": "run_command"}),
+                    "content": json.dumps({"tool": "run_command"}),
+                },
+            ))
+            seq += 1
+            items.append((
+                (t_end, "f", seq),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": inv,
+                    "span_id": f"s-{i}",
+                    "status": "OK",
+                    "attributes": json.dumps(
+                        {"step_index": 5, "tool_name": "run_command", "transcript_pending": True}
+                    ),
+                    "content": json.dumps({"tool": "run_command"}),
+                },
+            ))
+            seq += 1
+            items.append((
+                (t_start + 0.0005, "f", seq),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "",
+                    "span_id": f"tx-{i}",
+                    "status": "OK",
+                    "attributes": json.dumps({"step_index": 5, "tool_name": "run_command"}),
+                    "content": json.dumps({"tool": "run_command"}),
+                },
+            ))
+        out = ti._timeline(items)
+        comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(comps), n)
 
 
 if __name__ == "__main__":

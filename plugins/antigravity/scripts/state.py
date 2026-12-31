@@ -1953,6 +1953,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "step_tool_meta_queue": {},
       "pending_planner_tool_names": [],
       "planner_tool_calls": {},
+      "used_planner_slots": {},
       "transcript_offset": 0,
       "transcript_inode": 0,
       "transcript_prefix_digest": "",
@@ -2834,6 +2835,45 @@ def _sanitize_planner_tool_calls(
           slot["id"] = clean_id
         clean_calls.append(slot)
     parsed_items[step_i] = clean_calls
+  return {
+      str(step_i): parsed_items[step_i]
+      for step_i in sorted(parsed_items)[-_MAX_PLANNER_TOOL_CALLS:]
+  }
+
+
+def _sanitize_used_planner_slots(
+    raw: Any,
+    *,
+    planner_tool_calls: Mapping[str, Sequence[Any]] | None = None,
+) -> dict[str, list[int]]:
+  if not isinstance(raw, Mapping):
+    return {}
+  parsed_items: dict[int, list[int]] = {}
+  for k, v in raw.items():
+    if not (
+        isinstance(k, str)
+        and k.isascii()
+        and k.isdigit()
+        and len(k) <= 19
+        and isinstance(v, list)
+    ):
+      continue
+    step_i = int(k)
+    if step_i > _MAX_INT64:
+      continue
+    slot_cap = _MAX_PLANNER_TOOL_NAMES
+    if isinstance(planner_tool_calls, Mapping):
+      slots = planner_tool_calls.get(str(step_i))
+      if not isinstance(slots, Sequence):
+        continue
+      slot_cap = min(slot_cap, len(slots))
+    clean_slots = sorted({
+        int(x)
+        for x in v
+        if isinstance(x, int) and not isinstance(x, bool) and 0 <= x < slot_cap
+    })
+    if clean_slots:
+      parsed_items[step_i] = clean_slots
   return {
       str(step_i): parsed_items[step_i]
       for step_i in sorted(parsed_items)[-_MAX_PLANNER_TOOL_CALLS:]
@@ -3735,6 +3775,10 @@ def _read_replay_file(
   merged["planner_tool_calls"] = _sanitize_planner_tool_calls(
       parsed.get("planner_tool_calls")
   )
+  merged["used_planner_slots"] = _sanitize_used_planner_slots(
+      parsed.get("used_planner_slots"),
+      planner_tool_calls=merged["planner_tool_calls"],
+  )
   merged["emitted_tool_steps"] = _sanitize_emitted_tool_steps(
       parsed.get("emitted_tool_steps")
   )
@@ -3926,6 +3970,10 @@ def _read_state_file(
     merged["pending_planner_tool_names"] = []
   merged["planner_tool_calls"] = _sanitize_planner_tool_calls(
       merged.get("planner_tool_calls")
+  )
+  merged["used_planner_slots"] = _sanitize_used_planner_slots(
+      merged.get("used_planner_slots"),
+      planner_tool_calls=merged["planner_tool_calls"],
   )
   if not isinstance(merged.get("emitted_steps"), list):
     merged["emitted_steps"] = []
@@ -4540,6 +4588,15 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   if "planner_tool_calls" in state:
     state["planner_tool_calls"] = _sanitize_planner_tool_calls(
         state.get("planner_tool_calls")
+    )
+  if "used_planner_slots" in state:
+    state["used_planner_slots"] = _sanitize_used_planner_slots(
+        state.get("used_planner_slots"),
+        planner_tool_calls=(
+            state.get("planner_tool_calls")
+            if isinstance(state.get("planner_tool_calls"), Mapping)
+            else None
+        ),
     )
   if "emitted_tool_steps" in state:
     state["emitted_tool_steps"] = _sanitize_emitted_tool_steps(
@@ -8421,6 +8478,10 @@ def _build_replay_checkpoint(
   planner_tool_calls = _sanitize_planner_tool_calls(
       raw_state.get("planner_tool_calls")
   )
+  used_planner_slots = _sanitize_used_planner_slots(
+      raw_state.get("used_planner_slots"),
+      planner_tool_calls=planner_tool_calls,
+  )
   emitted_tool_steps = _sanitize_emitted_tool_steps(
       raw_state.get("emitted_tool_steps")
   )
@@ -8543,6 +8604,7 @@ def _build_replay_checkpoint(
       and not tool_meta
       and not tool_meta_queue
       and not planner_tool_calls
+      and not used_planner_slots
       and not emitted_tool_steps
       and not emitted_tool_spans
       and not reconciled_tool_spans
@@ -8615,6 +8677,8 @@ def _build_replay_checkpoint(
     ckpt["turn_started_ms"] = turn_started_ms
   if planner_tool_calls:
     ckpt["planner_tool_calls"] = planner_tool_calls
+  if used_planner_slots:
+    ckpt["used_planner_slots"] = used_planner_slots
   if emitted_tool_steps:
     ckpt["emitted_tool_steps"] = emitted_tool_steps
   if emitted_tool_spans:

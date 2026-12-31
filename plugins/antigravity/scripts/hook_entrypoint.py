@@ -2369,6 +2369,52 @@ def _deterministic_tool_span(
   )
 
 
+def _mint_unique_tool_span(
+    schema_mod: Any,
+    conversation_id: str,
+    inv_id: str,
+    tool_call_id: str,
+    has_step_idx: bool,
+    step_idx: Any,
+    now_ms: int,
+    *,
+    existing_spans: Collection[str],
+    emitted_tool_spans: Collection[str],
+    reconciled_tool_spans: Collection[str],
+) -> str:
+  reuse_ord = 0
+  while True:
+    if tool_call_id:
+      base = f"agy:{conversation_id}:tool:{inv_id}:id:{tool_call_id}:{now_ms}"
+    elif has_step_idx:
+      base = f"agy:{conversation_id}:tool:{inv_id}:step:{step_idx}:{now_ms}"
+    else:
+      base = f"agy:{conversation_id}:tool:{inv_id}:anon:{now_ms}"
+    seed = base if reuse_ord == 0 else f"{base}:{reuse_ord}"
+    cand_span = schema_mod.deterministic_span(seed, chars=16)
+    if (
+        cand_span not in existing_spans
+        and cand_span not in emitted_tool_spans
+        and cand_span not in reconciled_tool_spans
+    ):
+      return cand_span
+    reuse_ord += 1
+
+
+def _record_used_planner_slot(
+    used_planner_slots: dict[str, list[int]],
+    planner_key: str,
+    slot_idx: int,
+    slot_count: int,
+) -> None:
+  if not planner_key or not (0 <= slot_idx < slot_count):
+    return
+  cur = used_planner_slots.setdefault(planner_key, [])
+  if slot_idx not in cur:
+    cur.append(slot_idx)
+    cur.sort()
+
+
 def _span_entry_matches_step(
     entry: Mapping[str, Any],
     *,
@@ -2560,8 +2606,12 @@ def _meta_entry_matches_call(
     tool_span: str,
     tool_call_id: str,
     allow_span_match: bool,
+    trace_id: str = "",
 ) -> bool:
   if not isinstance(entry, dict):
+    return False
+  entry_trace = str(entry.get("trace_id") or "")
+  if trace_id and entry_trace and entry_trace != trace_id:
     return False
   return (
       allow_span_match and bool(tool_span) and entry.get("span_id") == tool_span
@@ -2600,6 +2650,7 @@ def _find_existing_step_meta(
     tool_span: str,
     tool_call_id: str,
     allow_span_match: bool,
+    trace_id: str = "",
 ) -> dict[str, Any] | None:
   primary = step_tool_meta.get(s_key)
   if _meta_entry_matches_call(
@@ -2607,6 +2658,7 @@ def _find_existing_step_meta(
       tool_span=tool_span,
       tool_call_id=tool_call_id,
       allow_span_match=allow_span_match,
+      trace_id=trace_id,
   ):
     return primary
   queued = step_tool_meta_queue.get(s_key)
@@ -2617,6 +2669,7 @@ def _find_existing_step_meta(
           tool_span=tool_span,
           tool_call_id=tool_call_id,
           allow_span_match=allow_span_match,
+          trace_id=trace_id,
       ):
         return entry
   return None
@@ -7289,6 +7342,7 @@ def handle_hook(
       step_tool_meta.clear()
       step_tool_meta_queue.clear()
       planner_tool_calls.clear()
+      used_planner_slots.clear()
       pending_planner_tool_names.clear()
       emitted_planner_step_calls.clear()
       emitted_planner_step_records.clear()
@@ -7973,6 +8027,13 @@ def handle_hook(
         state_mod._sanitize_planner_tool_calls(st.get("planner_tool_calls"))
     )
     st["planner_tool_calls"] = planner_tool_calls
+    used_planner_slots: dict[str, list[int]] = (
+        state_mod._sanitize_used_planner_slots(
+            st.get("used_planner_slots"),
+            planner_tool_calls=planner_tool_calls,
+        )
+    )
+    st["used_planner_slots"] = used_planner_slots
     emitted_tool_steps: set[int] = set(
         state_mod._sanitize_emitted_tool_steps(st.get("emitted_tool_steps"))
     )
@@ -8209,6 +8270,7 @@ def handle_hook(
               args[2], "LLM_RESPONSE", i, "planner")))
       overrides = plan.overrides if plan else {}
       kwargs.setdefault("planner_tool_calls", planner_tool_calls)
+      kwargs.setdefault("used_planner_slots", used_planner_slots)
       kwargs.setdefault("emitted_tool_steps", emitted_tool_steps)
       kwargs.setdefault("emitted_tool_spans", emitted_tool_spans)
       kwargs.setdefault("step_tool_meta_queue", step_tool_meta_queue)
@@ -8308,6 +8370,7 @@ def handle_hook(
           dict(emitted_tool_sigs),
           list(reconciled_tool_spans),
           copy.deepcopy(step_tool_meta_queue),
+          copy.deepcopy(used_planner_slots),
       )
       saved_plan = {k: copy.deepcopy(st[k]) for k in _ROW_PLAN_KEYS if k in st}
       budget_out: dict[str, int] = {}
@@ -8346,6 +8409,8 @@ def handle_hook(
         reconciled_tool_spans[:] = saved[13]
         step_tool_meta_queue.clear()
         step_tool_meta_queue.update(copy.deepcopy(saved[14]))
+        used_planner_slots.clear()
+        used_planner_slots.update(copy.deepcopy(saved[15]))
         for k in _ROW_PLAN_KEYS:
           st.pop(k, None)
         st.update(saved_plan)
@@ -8736,6 +8801,7 @@ def handle_hook(
         # As at the end of its Stop.
         pending_planner_tool_names.clear()
         planner_tool_calls.clear()
+        used_planner_slots.clear()
         emitted_tool_steps.clear()
         unhooked_tool_steps.clear()
         if lst_upd is not None:
@@ -8812,6 +8878,7 @@ def handle_hook(
         deferred_turns.clear()
         pending_planner_tool_names.clear()
         planner_tool_calls.clear()
+        used_planner_slots.clear()
         emitted_tool_steps.clear()
         unhooked_tool_steps.clear()
         return
@@ -8846,6 +8913,7 @@ def handle_hook(
           pending_hook_user_hashes,
           pending_planner_tool_names,
           planner_tool_calls,
+          used_planner_slots,
           step_tool_meta,
           step_tool_meta_queue,
           pending_llm_call_indices,
@@ -9066,6 +9134,7 @@ def handle_hook(
         step_tool_meta.clear()
         step_tool_meta_queue.clear()
         planner_tool_calls.clear()
+        used_planner_slots.clear()
         pending_planner_tool_names.clear()
         st["turn_emitted_tx_count"] = 0
       if transcript_rotated and not new_steps and not preserve_live_turn:
@@ -10046,6 +10115,7 @@ def handle_hook(
           step_tool_meta.clear()
           step_tool_meta_queue.clear()
           planner_tool_calls.clear()
+          used_planner_slots.clear()
           pending_planner_tool_names.clear()
           st["turn_emitted_tx_count"] = 0
           st["turn_transcript_rotated"] = True
@@ -10306,6 +10376,7 @@ def handle_hook(
           step_tool_meta.clear()
           step_tool_meta_queue.clear()
           planner_tool_calls.clear()
+          used_planner_slots.clear()
           pending_planner_tool_names.clear()
           prior_turn_planner_floor = 0
           st["turn_emitted_tx_count"] = 0
@@ -10561,6 +10632,7 @@ def handle_hook(
               tool_span=tool_span,
               tool_call_id=tool_call_id,
               allow_span_match=True,
+              trace_id=trace_id,
           )
           if existing_meta is not None:
             meta_entry = existing_meta
@@ -10669,6 +10741,7 @@ def handle_hook(
                   tool_span=tool_span,
                   tool_call_id=tool_call_id,
                   allow_span_match=False,
+                  trace_id=trace_id,
               )
               if tool_call_id
               else None
@@ -10701,22 +10774,31 @@ def handle_hook(
           if int(st.get("transcript_offset") or 0) > 0:
             emitted_steps.discard(step_idx)
             emitted_tool_steps.discard(step_idx)
-          if not tool_call_id and step_reused:
-            reuse_ord = 0
-            while True:
-              seed = (
-                  f"agy:{conversation_id}:tool:{inv_id}:step:{step_idx}:{now_ms}"
-                  if reuse_ord == 0
-                  else f"agy:{conversation_id}:tool:{inv_id}:step:{step_idx}:{now_ms}:{reuse_ord}"
+          if existing_pre is not None and existing_pre.get("span_id"):
+            tool_span = str(existing_pre["span_id"])
+            open_entry["span_id"] = tool_span
+          elif (not tool_call_id and step_reused) or (
+              bool(tool_call_id)
+              and existing_pre is None
+              and bool(tool_span)
+              and (
+                  tool_span in existing_spans
+                  or tool_span in emitted_tool_spans
+                  or tool_span in reconciled_tool_spans
               )
-              cand_span = schema_mod.deterministic_span(seed, chars=16)
-              if (
-                  cand_span not in existing_spans
-                  and cand_span not in emitted_tool_spans
-              ):
-                tool_span = cand_span
-                break
-              reuse_ord += 1
+          ):
+            tool_span = _mint_unique_tool_span(
+                schema_mod,
+                conversation_id,
+                inv_id,
+                tool_call_id,
+                has_step_idx,
+                step_idx,
+                now_ms,
+                existing_spans=existing_spans,
+                emitted_tool_spans=emitted_tool_spans,
+                reconciled_tool_spans=reconciled_tool_spans,
+            )
             open_entry["span_id"] = tool_span
           if (
               not tool_call_id
@@ -10757,6 +10839,27 @@ def handle_hook(
               new_meta["reused_step"] = True
             step_tool_meta[s_key_pre] = new_meta
         else:
+          if (
+              bool(tool_call_id)
+              and bool(tool_span)
+              and (
+                  tool_span in emitted_tool_spans
+                  or tool_span in reconciled_tool_spans
+              )
+          ):
+            tool_span = _mint_unique_tool_span(
+                schema_mod,
+                conversation_id,
+                inv_id,
+                tool_call_id,
+                False,
+                None,
+                now_ms,
+                existing_spans=(),
+                emitted_tool_spans=emitted_tool_spans,
+                reconciled_tool_spans=reconciled_tool_spans,
+            )
+            open_entry["span_id"] = tool_span
           open_spans[span_key] = open_entry
           _mark_unnumbered_bleed(
               step_tool_meta,
@@ -10901,6 +11004,7 @@ def handle_hook(
         step_tool_meta.clear()
         step_tool_meta_queue.clear()
         planner_tool_calls.clear()
+        used_planner_slots.clear()
         pending_planner_tool_names.clear()
         st["pre_inv_step_baseline"] = 0
         st["turn_emitted_tx_count"] = 0
@@ -10933,6 +11037,7 @@ def handle_hook(
               tool_span=tool_span,
               tool_call_id=tool_call_id,
               allow_span_match=isinstance(span_entry, Mapping),
+              trace_id=trace_id,
           )
           if has_step_idx
           else None
@@ -10990,6 +11095,7 @@ def handle_hook(
       hook_failed_pt = bool(hook_error)
 
       meta_entry: dict[str, Any] | None = None
+      sm: dict[str, Any] | None = None
       if has_step_idx:
         has_new_disk_tool_step = any(
             isinstance(s.get("step_index"), int)
@@ -11000,6 +11106,10 @@ def handle_hook(
         )
         if same_call and isinstance(existing_pt_meta, dict):
           meta_entry = existing_pt_meta
+          if meta_entry.get("span_id") and span_entry is None:
+            tool_span = str(meta_entry["span_id"])
+            if comp_key_stored and isinstance(completed_spans.get(comp_key_stored), dict):
+              completed_spans[comp_key_stored]["span_id"] = tool_span
           if tool_name and tool_name != "unknown":
             meta_entry["tool_name"] = tool_name
           elif meta_entry.get("tool_name"):
@@ -11062,30 +11172,41 @@ def handle_hook(
             emitted_steps.discard(step_idx)
             emitted_tool_steps.discard(step_idx)
             pre_existing_emitted = False
-          if (
-              span_entry is None
-              and not tool_call_id
-              and (
-                  is_reused_call
-                  or (bool(tool_span) and tool_span in emitted_tool_spans)
+          if span_entry is None and (
+              (
+                  not tool_call_id
+                  and (
+                      is_reused_call
+                      or (bool(tool_span) and tool_span in emitted_tool_spans)
+                  )
+              )
+              or (
+                  bool(tool_call_id)
+                  and bool(tool_span)
+                  and (
+                      tool_span in existing_spans_pt
+                      or tool_span in emitted_tool_spans
+                      or tool_span in reconciled_tool_spans
+                  )
               )
           ):
-            reuse_ord = 0
-            while True:
-              seed = (
-                  f"agy:{conversation_id}:tool:{inv_id}:step:{step_idx}:{now_ms}"
-                  if reuse_ord == 0
-                  else f"agy:{conversation_id}:tool:{inv_id}:step:{step_idx}:{now_ms}:{reuse_ord}"
-              )
-              cand_span = schema_mod.deterministic_span(seed, chars=16)
-              if (
-                  cand_span not in existing_spans_pt
-                  and cand_span not in emitted_tool_spans
-              ):
-                tool_span = cand_span
-                break
-              reuse_ord += 1
-            comp_ref = completed_spans.get(f"step:{step_idx}")
+            tool_span = _mint_unique_tool_span(
+                schema_mod,
+                conversation_id,
+                inv_id,
+                tool_call_id,
+                has_step_idx,
+                step_idx,
+                now_ms,
+                existing_spans=existing_spans_pt,
+                emitted_tool_spans=emitted_tool_spans,
+                reconciled_tool_spans=reconciled_tool_spans,
+            )
+            comp_ref = (
+                completed_spans.get(comp_key_stored)
+                if comp_key_stored
+                else completed_spans.get(f"step:{step_idx}")
+            )
             if isinstance(comp_ref, dict):
               comp_ref["span_id"] = tool_span
           eff_turn_ms = (
@@ -11161,6 +11282,7 @@ def handle_hook(
               tool_span=tool_span,
               tool_call_id=tool_call_id,
               allow_span_match=bool(tool_span),
+              trace_id=trace_id,
           )
           if isinstance(sm, dict):
             prev_meta_failed = prev_meta_failed or bool(
@@ -11192,6 +11314,47 @@ def handle_hook(
             else:
               sm.pop("hook_error", None)
         else:
+          if (
+              span_entry is None
+              and bool(tool_call_id)
+              and bool(tool_span)
+              and (
+                  tool_span in emitted_tool_spans
+                  or tool_span in reconciled_tool_spans
+              )
+          ):
+            has_same_turn_meta = False
+            for s_k_chk in list(step_tool_meta.keys()) + [
+                k for k in step_tool_meta_queue.keys() if k not in step_tool_meta
+            ]:
+              if _find_existing_step_meta(
+                  step_tool_meta,
+                  step_tool_meta_queue,
+                  s_k_chk,
+                  tool_span=tool_span,
+                  tool_call_id=tool_call_id,
+                  allow_span_match=True,
+                  trace_id=trace_id,
+              ) is not None:
+                has_same_turn_meta = True
+                break
+            if not has_same_turn_meta:
+              tool_span = _mint_unique_tool_span(
+                  schema_mod,
+                  conversation_id,
+                  inv_id,
+                  tool_call_id,
+                  False,
+                  None,
+                  now_ms,
+                  existing_spans=(),
+                  emitted_tool_spans=emitted_tool_spans,
+                  reconciled_tool_spans=reconciled_tool_spans,
+              )
+              if comp_key_stored and isinstance(
+                  completed_spans.get(comp_key_stored), dict
+              ):
+                completed_spans[comp_key_stored]["span_id"] = tool_span
           _mark_unnumbered_bleed(
               step_tool_meta,
               tool_call_id,
@@ -11199,6 +11362,7 @@ def handle_hook(
               emitted_tool_spans,
               step_tool_meta_queue=step_tool_meta_queue,
           )
+      resolved_meta: dict[str, Any] | None = meta_entry if has_step_idx else sm
 
       _update_last_assistant_from_steps(
           st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
@@ -11328,14 +11492,64 @@ def handle_hook(
             )
         )
       else:
+        def _preview_batch_planner_state(
+            upto_pos: int,
+        ) -> tuple[dict[str, list[dict[str, str]]], set[int], dict[str, list[int]]]:
+          eff_planner: dict[str, list[dict[str, str]]] = {
+              k: list(v) for k, v in planner_tool_calls.items()
+          }
+          eff_emitted: set[int] = set(emitted_tool_steps)
+          eff_used: dict[str, list[int]] = {
+              k: list(v) for k, v in used_planner_slots.items()
+          }
+          for prev_s in new_steps[:upto_pos]:
+            prev_idx = prev_s.get("step_index")
+            if not (
+                isinstance(prev_idx, int)
+                and not isinstance(prev_idx, bool)
+                and prev_idx >= 0
+            ):
+              continue
+            prev_type = str(prev_s.get("type") or "").upper()
+            if prev_type == "PLANNER_RESPONSE":
+              slots = transcript_mod._extract_planner_slots(prev_s)
+              if slots:
+                eff_planner[str(prev_idx)] = slots
+                eff_used.pop(str(prev_idx), None)
+            elif transcript_mod.step_is_tool_step(prev_s) or (
+                prev_type == "ERROR_MESSAGE"
+                and transcript_mod._is_denied_tool_error(prev_s)
+            ):
+              prev_name, prev_cid = transcript_mod._step_tool_identity(prev_s)
+              p_key, best_c, slot_p = transcript_mod._planner_slot_with_step_key(
+                  prev_idx,
+                  eff_planner,
+                  eff_emitted,
+                  used_planner_slots=eff_used,
+                  call_id=prev_cid,
+                  tool_name=prev_name,
+                  step_type=prev_type,
+              )
+              if p_key and best_c is not None and slot_p < len(best_c):
+                _record_used_planner_slot(eff_used, p_key, slot_p, len(best_c))
+              eff_emitted.add(prev_idx)
+          return eff_planner, eff_emitted, eff_used
+
+        cand_batch_states: dict[
+            int,
+            tuple[dict[str, list[dict[str, str]]], set[int], dict[str, list[int]]],
+        ] = {}
         matching_cands: list[tuple[int, int, str]] = []
         for pos_idx, cand_pos in enumerate(cand_positions):
+          c_planner, c_emitted, c_used = _preview_batch_planner_state(cand_pos)
+          cand_batch_states[cand_pos] = (c_planner, c_emitted, c_used)
           is_match, slot_name_c = transcript_mod.step_matches_tool_meta(
               new_steps[cand_pos],
               meta_entry,
               trace_id=trace_id,
-              planner_tool_calls=planner_tool_calls,
-              emitted_tool_steps=emitted_tool_steps,
+              planner_tool_calls=c_planner,
+              emitted_tool_steps=c_emitted,
+              used_planner_slots=c_used,
           )
           if is_match:
             matching_cands.append((pos_idx, cand_pos, slot_name_c))
@@ -11359,39 +11573,52 @@ def handle_hook(
               break
             older_unrec_pt.append(c)
 
+          ended_older_pt: list[Mapping[str, Any]] = []
+          unended_older_pt: list[Mapping[str, Any]] = []
+          for old_c in older_unrec_pt:
+            if isinstance(old_c.get("ended_ms"), int) and not isinstance(
+                old_c.get("ended_ms"), bool
+            ):
+              ended_older_pt.append(old_c)
+            else:
+              unended_older_pt.append(old_c)
+
           reserved_for_older: set[int] = set()
           soft_reserved_for_unended: set[int] = set()
-          for old_c in older_unrec_pt:
-            old_ended = isinstance(
-                old_c.get("ended_ms"), int
-            ) and not isinstance(old_c.get("ended_ms"), bool)
-            for cand_pos in cand_positions:
-              if (
-                  cand_pos in reserved_for_older
-                  or cand_pos in soft_reserved_for_unended
-              ):
-                continue
-              cand_step_r = new_steps[cand_pos]
-              _, cand_cid_r = transcript_mod._step_tool_identity(cand_step_r)
-              if cand_cid_r and tool_call_id and cand_cid_r == tool_call_id:
-                continue
-              old_ok, _ = transcript_mod.step_matches_tool_meta(
-                  cand_step_r,
-                  old_c,
-                  trace_id=trace_id,
-                  planner_tool_calls=planner_tool_calls,
-                  emitted_tool_steps=emitted_tool_steps,
-              )
-              if old_ok:
-                cand_status_r = str(cand_step_r.get("status") or "").upper()
-                if not old_ended and (
-                    cand_status_r in ("DONE", "ERROR", "INVALID")
-                    or not cand_status_r
+          for old_ended, group_older in (
+              (True, ended_older_pt),
+              (False, unended_older_pt),
+          ):
+            for old_c in group_older:
+              for cand_pos in cand_positions:
+                if (
+                    cand_pos in reserved_for_older
+                    or cand_pos in soft_reserved_for_unended
                 ):
-                  soft_reserved_for_unended.add(cand_pos)
-                else:
-                  reserved_for_older.add(cand_pos)
-                break
+                  continue
+                cand_step_r = new_steps[cand_pos]
+                _, cand_cid_r = transcript_mod._step_tool_identity(cand_step_r)
+                if cand_cid_r and tool_call_id and cand_cid_r == tool_call_id:
+                  continue
+                c_planner_r, c_emitted_r, c_used_r = cand_batch_states[cand_pos]
+                old_ok, _ = transcript_mod.step_matches_tool_meta(
+                    cand_step_r,
+                    old_c,
+                    trace_id=trace_id,
+                    planner_tool_calls=c_planner_r,
+                    emitted_tool_steps=c_emitted_r,
+                    used_planner_slots=c_used_r,
+                )
+                if old_ok:
+                  cand_status_r = str(cand_step_r.get("status") or "").upper()
+                  if not old_ended and (
+                      cand_status_r in ("DONE", "ERROR", "INVALID")
+                      or not cand_status_r
+                  ):
+                    soft_reserved_for_unended.add(cand_pos)
+                  else:
+                    reserved_for_older.add(cand_pos)
+                  break
 
           has_hook_signal = (
               bool(hook_result)
@@ -11480,7 +11707,10 @@ def handle_hook(
                   or (
                       bool(older_unrec_pt)
                       and cand_s[0][0] == 0
-                      and (cand_s[0][1] < 0 or cand_s[0][2] < 0)
+                      and (
+                          cand_s[0][1] < 0
+                          or (cand_s[0][1] == 0 and cand_s[0][2] < 0)
+                      )
                   )
               )
           ]
@@ -11505,27 +11735,28 @@ def handle_hook(
           matched_step = cand_step
           if comp_key_stored == f"step:{step_idx}":
             completed_spans.pop(comp_key_stored, None)
-          if not tool_call_id:
-            _, step_cid = transcript_mod._step_tool_identity(cand_step)
-            if step_cid:
-              tool_call_id = step_cid
-            else:
-              best_c, slot_p = transcript_mod._planner_slot_for_step(
+          _, step_cid = transcript_mod._step_tool_identity(cand_step)
+          if not tool_call_id and step_cid:
+            tool_call_id = step_cid
+          active_p_key, best_c, slot_p = (
+              transcript_mod._planner_slot_with_step_key(
                   step_idx,
                   planner_tool_calls,
                   emitted_tool_steps,
+                  used_planner_slots=used_planner_slots,
                   call_id=tool_call_id,
                   tool_name=tool_name,
                   step_type=str(cand_step.get("type") or ""),
               )
-              if (
-                  best_c is not None
-                  and slot_p < len(best_c)
-                  and best_c[slot_p].get("id")
-              ):
-                tool_call_id = str(best_c[slot_p]["id"])
-            if tool_call_id and isinstance(meta_entry, dict):
-              meta_entry["tool_call_id"] = tool_call_id
+          )
+          if active_p_key and best_c is not None and slot_p < len(best_c):
+            _record_used_planner_slot(
+                used_planner_slots, active_p_key, slot_p, len(best_c)
+            )
+            if not tool_call_id and best_c[slot_p].get("id"):
+              tool_call_id = str(best_c[slot_p]["id"])
+          if tool_call_id and isinstance(meta_entry, dict):
+            meta_entry["tool_call_id"] = tool_call_id
           if pending_planner_tool_names and pending_planner_tool_names[0] in (
               tool_name,
               matched_slot_name,
@@ -11572,8 +11803,14 @@ def handle_hook(
             err_call_floor=_err_call_floor_cap(inv_id),
         )
 
+      if isinstance(resolved_meta, Mapping) and resolved_meta.get(
+          "reconciled_failed"
+      ):
+        prev_meta_failed = True
+
       if (
           not has_step_idx
+          and resolved_meta is None
           and not prev_meta_failed
           and tool_span
           and tool_span in reconciled_tool_spans
@@ -11588,6 +11825,7 @@ def handle_hook(
               tool_span=tool_span,
               tool_call_id=tool_call_id,
               allow_span_match=bool(tool_span),
+              trace_id=trace_id,
           )
           if isinstance(sm_rec, Mapping) and (
               sm_rec.get("failed") or sm_rec.get("reconciled_failed")
@@ -15083,6 +15321,7 @@ def handle_hook(
             step_tool_meta.clear()
             step_tool_meta_queue.clear()
             planner_tool_calls.clear()
+            used_planner_slots.clear()
             pending_planner_tool_names.clear()
             st["pre_inv_step_baseline"] = 0
             _record_prior_transcript_path_hash(
@@ -15242,6 +15481,7 @@ def handle_hook(
             step_tool_meta.clear()
             step_tool_meta_queue.clear()
             planner_tool_calls.clear()
+            used_planner_slots.clear()
             pending_planner_tool_names.clear()
             st["pre_inv_step_baseline"] = 0
             st["turn_emitted_tx_count"] = 0
@@ -15997,6 +16237,7 @@ def handle_hook(
           step_tool_meta.clear()
           step_tool_meta_queue.clear()
           planner_tool_calls.clear()
+          used_planner_slots.clear()
           pending_planner_tool_names.clear()
           st["turn_emitted_tx_count"] = 0
           stop_reconciled_meta = _reconcile_active_cursor_reset_steps(
@@ -16508,6 +16749,7 @@ def handle_hook(
           # A step left on disk can be a tool that a written reply asked for.
           pending_planner_tool_names.clear()
           planner_tool_calls.clear()
+          used_planner_slots.clear()
           emitted_tool_steps.clear()
           unhooked_tool_steps.clear()
           completed_spans.clear()
@@ -16557,6 +16799,10 @@ def handle_hook(
     )
     st["planner_tool_calls"] = state_mod._sanitize_planner_tool_calls(
         planner_tool_calls
+    )
+    st["used_planner_slots"] = state_mod._sanitize_used_planner_slots(
+        used_planner_slots,
+        planner_tool_calls=st["planner_tool_calls"],
     )
     st["pending_planner_tool_names"] = pending_planner_tool_names[-64:]
     st["pending_llm_call_indices"] = pending_llm_call_indices[-64:]

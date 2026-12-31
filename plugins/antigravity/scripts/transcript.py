@@ -633,6 +633,7 @@ def _planner_slot_with_step_key(
     planner_tool_calls: Mapping[str, Sequence[Mapping[str, Any]]] | None,
     emitted_tool_steps: Collection[int] | None,
     *,
+    used_planner_slots: Mapping[str, Collection[int]] | None = None,
     call_id: str = "",
     tool_name: str = "",
     step_type: str = "",
@@ -659,15 +660,31 @@ def _planner_slot_with_step_key(
       best_calls = raw_v
   if best_calls is None:
     return "", None, 0
+  used_set: set[int] = set()
+  if isinstance(used_planner_slots, Mapping):
+    raw_used = used_planner_slots.get(best_key)
+    if isinstance(raw_used, Collection) and not isinstance(
+        raw_used, (str, bytes, bytearray)
+    ):
+      used_set = {
+          int(u)
+          for u in raw_used
+          if isinstance(u, int)
+          and not isinstance(u, bool)
+          and 0 <= u < len(best_calls)
+      }
   if call_id:
     id_matches = [
         i
         for i, slot in enumerate(best_calls)
         if isinstance(slot, Mapping) and str(slot.get("id") or "") == call_id
     ]
+    unused_id_matches = [i for i in id_matches if i not in used_set]
+    if len(unused_id_matches) == 1:
+      return best_key, best_calls, unused_id_matches[0]
     if len(id_matches) == 1:
       return best_key, best_calls, id_matches[0]
-  pos = 0
+  emitted_count = 0
   if emitted_tool_steps:
     for s_idx in emitted_tool_steps:
       if (
@@ -675,7 +692,14 @@ def _planner_slot_with_step_key(
           and not isinstance(s_idx, bool)
           and best_p < s_idx <= step_idx
       ):
-        pos += 1
+        emitted_count += 1
+  unused_indices = [i for i in range(len(best_calls)) if i not in used_set]
+  extra_untracked = max(0, emitted_count - len(used_set))
+  pos = (
+      unused_indices[extra_untracked]
+      if extra_untracked < len(unused_indices)
+      else len(best_calls)
+  )
   has_hint = bool(
       (tool_name and tool_name.strip().lower() != "unknown")
       or (step_type and step_type.strip().upper() not in ("", "GENERIC", "TOOL"))
@@ -691,18 +715,35 @@ def _planner_slot_with_step_key(
         )
     )
     if not pos_matches:
-      hint_matches = [
+      unused_hint_matches = [
           i
-          for i, slot in enumerate(best_calls)
-          if isinstance(slot, Mapping)
+          for i in unused_indices
+          if isinstance(best_calls[i], Mapping)
           and _slot_name_matches_hint(
-              str(slot.get("name") or ""),
+              str(best_calls[i].get("name") or ""),
               tool_name=tool_name,
               step_type=step_type,
           )
       ]
-      if len(hint_matches) == 1:
-        return best_key, best_calls, hint_matches[0]
+      if len(unused_hint_matches) == 1:
+        return best_key, best_calls, unused_hint_matches[0]
+      if len(unused_hint_matches) > 1 and not any(
+          str(best_calls[i].get("id") or "") for i in unused_hint_matches
+      ):
+        return best_key, best_calls, unused_hint_matches[0]
+      if not used_set:
+        hint_matches = [
+            i
+            for i, slot in enumerate(best_calls)
+            if isinstance(slot, Mapping)
+            and _slot_name_matches_hint(
+                str(slot.get("name") or ""),
+                tool_name=tool_name,
+                step_type=step_type,
+            )
+        ]
+        if len(hint_matches) == 1:
+          return best_key, best_calls, hint_matches[0]
   return best_key, best_calls, pos
 
 
@@ -711,6 +752,7 @@ def _planner_slot_for_step(
     planner_tool_calls: Mapping[str, Sequence[Mapping[str, Any]]] | None,
     emitted_tool_steps: Collection[int] | None,
     *,
+    used_planner_slots: Mapping[str, Collection[int]] | None = None,
     call_id: str = "",
     tool_name: str = "",
     step_type: str = "",
@@ -720,6 +762,7 @@ def _planner_slot_for_step(
       step_idx,
       planner_tool_calls,
       emitted_tool_steps,
+      used_planner_slots=used_planner_slots,
       call_id=call_id,
       tool_name=tool_name,
       step_type=step_type,
@@ -834,6 +877,9 @@ def _step_meta_candidates(
   return ordered
 
 
+_UNIQUE_ID_TIMESTAMP_SKEW_MS = 3_000
+
+
 def step_matches_tool_meta(
     step: Mapping[str, Any],
     meta: Mapping[str, Any] | None,
@@ -841,6 +887,7 @@ def step_matches_tool_meta(
     trace_id: str | None = None,
     planner_tool_calls: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     emitted_tool_steps: Collection[int] | None = None,
+    used_planner_slots: Mapping[str, Collection[int]] | None = None,
 ) -> tuple[bool, str]:
   """Returns `(matched, matched_planner_slot_name)` if `meta` belongs to `step`."""
   if (
@@ -888,15 +935,60 @@ def step_matches_tool_meta(
     elif stype.lower() != meta_tool.lower():
       return False, ""
 
+  active_p_key, best_calls, pos = _planner_slot_with_step_key(
+      step_idx,
+      planner_tool_calls,
+      emitted_tool_steps,
+      used_planner_slots=used_planner_slots,
+      call_id=step_call_id or meta_id,
+      tool_name=explicit_name or (meta_tool if meta_tool != "unknown" else ""),
+      step_type=stype,
+  )
+  slot_name = ""
+  slot_id = ""
+  other_declared_ids: set[str] = set()
+  if best_calls is not None and pos < len(best_calls):
+    slot = best_calls[pos]
+    slot_name = str(slot.get("name") or "")
+    slot_id = str(slot.get("id") or "")
+    if meta_id and isinstance(planner_tool_calls, Mapping):
+      for raw_pk, raw_calls in planner_tool_calls.items():
+        if not isinstance(raw_calls, Sequence):
+          continue
+        for idx_c, call_item in enumerate(raw_calls):
+          if raw_pk == active_p_key and idx_c == pos:
+            continue
+          if isinstance(call_item, Mapping):
+            cid = str(call_item.get("id") or "")
+            if cid:
+              other_declared_ids.add(cid)
+
   floor_c, ceil_c = _created_bounds_ms(step.get("created_at"))
   meta_trace = str(meta.get("trace_id") or "")
   same_turn = (not meta_trace) or (not trace_id) or (meta_trace == trace_id)
+  unnumbered_bleed = meta.get("unnumbered_bleed") is True
+  proven_same_turn = bool(meta_trace and trace_id and meta_trace == trace_id)
+
+  slot_id_unique = bool(
+      meta_id
+      and slot_id
+      and slot_id == meta_id
+      and (not step_call_id or step_call_id == meta_id)
+      and meta_id not in other_declared_ids
+  )
+  unique_turn_id = bool(
+      same_turn
+      and not unnumbered_bleed
+      and (id_proven or slot_id_unique)
+  )
+
   turn_ms = _nonneg_int(meta.get("turn_ms"))
   after_ms = _nonneg_int(meta.get("after_ms"))
-  floor_ms = turn_ms if id_proven else max(turn_ms, after_ms)
+  floor_ms = turn_ms if unique_turn_id else max(turn_ms, after_ms)
 
   if floor_ms > 0 and floor_c is not None and ceil_c is not None:
-    if ceil_c < floor_ms:
+    skew_tol = _UNIQUE_ID_TIMESTAMP_SKEW_MS if unique_turn_id else 0
+    if ceil_c + skew_tol < floor_ms:
       return False, ""
 
   if not same_turn:
@@ -933,58 +1025,34 @@ def step_matches_tool_meta(
   raw_meta_failed = meta.get("failed")
   meta_failed = raw_meta_failed if isinstance(raw_meta_failed, bool) else None
 
-  unnumbered_bleed = meta.get("unnumbered_bleed") is True
-  proven_same_turn = bool(meta_trace and trace_id and meta_trace == trace_id)
-  if meta_code is not None:
-    if step_code is not None and step_code != meta_code:
-      return False, ""
-    if meta_code != 0 and not step_failed:
-      return False, ""
-    if meta_code == 0 and step_failed:
-      return False, ""
-  elif meta_failed is True:
-    if not step_failed:
-      # A timeout or hook-only error may occur on a transcript step already
-      # marked DONE with no exit_code; accept when positively identified in
-      # the same turn.
-      if not (
-          step_code is None
-          and not unnumbered_bleed
-          and (id_proven or proven_same_turn)
-      ):
+  if not unique_turn_id:
+    if meta_code is not None:
+      if step_code is not None and step_code != meta_code:
         return False, ""
-  elif meta_failed is False:
-    if step_failed and eff_tool.lower() not in _COMMAND_TOOL_NAMES:
-      return False, ""
+      if meta_code != 0 and not step_failed:
+        return False, ""
+      if meta_code == 0 and step_failed:
+        return False, ""
+    elif meta_failed is True:
+      if not step_failed:
+        # A timeout or hook-only error may occur on a transcript step already
+        # marked DONE with no exit_code; accept when positively identified in
+        # the same turn.
+        if not (
+            step_code is None
+            and not unnumbered_bleed
+            and (id_proven or proven_same_turn)
+        ):
+          return False, ""
+    elif meta_failed is False:
+      if step_failed and eff_tool.lower() not in _COMMAND_TOOL_NAMES:
+        return False, ""
 
-  active_p_key, best_calls, pos = _planner_slot_with_step_key(
-      step_idx,
-      planner_tool_calls,
-      emitted_tool_steps,
-      call_id=step_call_id or meta_id,
-      tool_name=explicit_name or (meta_tool if meta_tool != "unknown" else ""),
-      step_type=stype,
-  )
   structured = _structured_exit_code(step)
   has_cmd_proof = (
       structured is not None and meta_code in (None, structured)
   ) or (meta_code is not None and step_code == meta_code)
   if best_calls is not None and pos < len(best_calls):
-    slot = best_calls[pos]
-    slot_name = str(slot.get("name") or "")
-    slot_id = str(slot.get("id") or "")
-    other_declared_ids: set[str] = set()
-    if meta_id and isinstance(planner_tool_calls, Mapping):
-      for raw_pk, raw_calls in planner_tool_calls.items():
-        if not isinstance(raw_calls, Sequence):
-          continue
-        for idx_c, call_item in enumerate(raw_calls):
-          if raw_pk == active_p_key and idx_c == pos:
-            continue
-          if isinstance(call_item, Mapping):
-            cid = str(call_item.get("id") or "")
-            if cid:
-              other_declared_ids.add(cid)
     if slot_id:
       if step_call_id and slot_id != step_call_id:
         return False, ""
@@ -1201,6 +1269,7 @@ def steps_to_rows(
     step_tool_meta_queue: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     pending_planner_tool_names: list[str] | None = None,
     planner_tool_calls: dict[str, list[dict[str, str]]] | None = None,
+    used_planner_slots: dict[str, list[int]] | None = None,
     emitted_tool_steps: set[int] | None = None,
     emitted_tool_spans: list[str] | None = None,
     reconciled_tool_spans: list[str] | None = None,
@@ -1292,6 +1361,9 @@ def steps_to_rows(
   eff_planner_calls: dict[str, list[dict[str, str]]] = (
       planner_tool_calls if planner_tool_calls is not None else {}
   )
+  eff_used_slots: dict[str, list[int]] = (
+      used_planner_slots if used_planner_slots is not None else {}
+  )
   eff_emitted_tools: set[int] = (
       emitted_tool_steps if emitted_tool_steps is not None else set()
   )
@@ -1350,6 +1422,16 @@ def steps_to_rows(
     if unhooked_tool_steps is not None:
       unhooked_tool_steps.pop(str(step_i), None)
 
+  def _record_used_planner_slot(p_key: str, slot_i: int) -> None:
+    if not p_key or slot_i < 0:
+      return
+    cur = eff_used_slots.get(p_key)
+    if not isinstance(cur, list):
+      eff_used_slots[p_key] = [slot_i]
+    elif slot_i not in cur:
+      cur.append(slot_i)
+      cur.sort()
+
   def _prune_planner_tracking_from(idx: int) -> None:
     reused_epoch = idx in eff_emitted_tools
     for rk in list(eff_planner_calls):
@@ -1361,6 +1443,7 @@ def steps_to_rows(
           and int(rk) >= idx
       ):
         eff_planner_calls.pop(rk, None)
+        eff_used_slots.pop(rk, None)
         reused_epoch = True
     if reused_epoch:
       for k in [ek for ek in eff_emitted_tools if ek >= idx]:
@@ -1368,6 +1451,7 @@ def steps_to_rows(
 
   def _reset_planner_on_user_input(idx: int | None) -> None:
     eff_planner_calls.clear()
+    eff_used_slots.clear()
     if idx is not None and idx >= 0:
       for k in [ek for ek in eff_emitted_tools if ek >= idx]:
         eff_emitted_tools.discard(k)
@@ -1376,9 +1460,11 @@ def steps_to_rows(
     _prune_planner_tracking_from(idx)
     if not slots:
       eff_planner_calls.clear()
+      eff_used_slots.clear()
       eff_emitted_tools.clear()
       return
     eff_planner_calls[str(idx)] = slots
+    eff_used_slots.pop(str(idx), None)
     if len(eff_planner_calls) > _MAX_PLANNER_CALL_HISTORY:
       keep_keys = {
           str(k)
@@ -1394,6 +1480,7 @@ def steps_to_rows(
       for rk in list(eff_planner_calls):
         if rk not in keep_keys:
           eff_planner_calls.pop(rk, None)
+          eff_used_slots.pop(rk, None)
 
   # Offline import derives stable per-turn trace/invocation IDs when none supplied.
   turn_num = 0
@@ -1472,6 +1559,7 @@ def steps_to_rows(
                 trace_id=t_id_peek,
                 planner_tool_calls=eff_planner_calls,
                 emitted_tool_steps=eff_emitted_tools,
+                used_planner_slots=eff_used_slots,
             )
             if c_ok:
               allow_tool_reuse = True
@@ -1502,6 +1590,7 @@ def steps_to_rows(
               trace_id=t_id_peek,
               planner_tool_calls=eff_planner_calls,
               emitted_tool_steps=eff_emitted_tools,
+              used_planner_slots=eff_used_slots,
           )
           if c_ok:
             allow_tool_reuse = True
@@ -1784,6 +1873,14 @@ def steps_to_rows(
       if has_int_idx and step_idx >= 0:
         _do(_clear_unhooked_tool_step, step_idx)
       if denied and has_int_idx and step_idx >= 0:
+        d_pkey, d_calls, d_pos = _planner_slot_with_step_key(
+            step_idx,
+            eff_planner_calls,
+            eff_emitted_tools,
+            used_planner_slots=eff_used_slots,
+        )
+        if d_pkey and d_calls is not None and 0 <= d_pos < len(d_calls):
+          _do(_record_used_planner_slot, d_pkey, d_pos)
         _do(eff_emitted_tools.add, step_idx)
       if not denied:
         if has_int_idx and emitted_planner_steps is not None:
@@ -1818,6 +1915,7 @@ def steps_to_rows(
               trace_id=t_id,
               planner_tool_calls=eff_planner_calls,
               emitted_tool_steps=eff_emitted_tools,
+              used_planner_slots=eff_used_slots,
           )
           if c_ok:
             meta = cand
@@ -1840,6 +1938,7 @@ def steps_to_rows(
               trace_id=t_id,
               planner_tool_calls=eff_planner_calls,
               emitted_tool_steps=eff_emitted_tools,
+              used_planner_slots=eff_used_slots,
           )
           if not c_ok:
             continue
@@ -1909,17 +2008,18 @@ def steps_to_rows(
       meta_call_id = (
           str(meta.get("tool_call_id") or "") if meta is not None else ""
       )
-      best_calls, slot_pos = (
-          _planner_slot_for_step(
+      active_p_key, best_calls, slot_pos = (
+          _planner_slot_with_step_key(
               step_idx,
               eff_planner_calls,
               eff_emitted_tools,
+              used_planner_slots=eff_used_slots,
               call_id=step_call_id or meta_call_id,
               tool_name=explicit_name or meta_tool_name,
               step_type=stype,
           )
           if has_int_idx and step_idx >= 0
-          else (None, 0)
+          else ("", None, 0)
       )
       active_slot_name = (
           str(best_calls[slot_pos].get("name") or "")
@@ -2012,17 +2112,34 @@ def steps_to_rows(
         _pop_queue_for(tool_name)
 
       exit_code = extract_tool_exit_code(step, tool_name=tool_name)
+      raw_meta_ec = meta.get("exit_code") if meta is not None else None
+      meta_ec = (
+          raw_meta_ec
+          if isinstance(raw_meta_ec, int) and not isinstance(raw_meta_ec, bool)
+          else None
+      )
+      meta_failed_flag = bool(meta is not None and meta.get("failed") is True)
+      if meta_ec is not None and (
+          exit_code is None or (exit_code == 0 and meta_ec != 0)
+      ):
+        exit_code = meta_ec
       err_str = str(step.get("error") or "")
       meta_hook_err = (
           str(meta.get("hook_error") or "") if meta is not None else ""
       )
       if not err_str and meta_hook_err:
         err_str = meta_hook_err
+      if exit_code == 0 and (
+          bool(err_str)
+          or sstatus in ("ERROR", "INVALID")
+          or meta_failed_flag
+      ):
+        exit_code = None
       is_err = (
           sstatus in ("ERROR", "INVALID")
           or bool(err_str)
           or (exit_code is not None and exit_code != 0)
-          or (meta is not None and meta.get("failed") is True)
+          or meta_failed_flag
       )
       if not err_str and exit_code is not None and exit_code != 0:
         err_str = f"Command exited with code {exit_code}"
@@ -2128,8 +2245,25 @@ def steps_to_rows(
       if has_int_idx and step_idx >= 0:
         _do(_record_emitted_tool_sig, step_idx, step_sig_val)
         _do(eff_emitted_tools.add, step_idx)
+        if (
+            active_p_key
+            and best_calls is not None
+            and 0 <= slot_pos < len(best_calls)
+            and (
+                not active_slot_name
+                or _tool_names_compatible(active_slot_name, tool_name)
+                or (
+                    row_tool_call_id
+                    and str(best_calls[slot_pos].get("id") or "")
+                    == row_tool_call_id
+                )
+                or (matched_slot_name and active_slot_name == matched_slot_name)
+            )
+        ):
+          _do(_record_used_planner_slot, active_p_key, slot_pos)
         if str(step_idx) in eff_planner_calls:
           _do(eff_planner_calls.pop, str(step_idx), None)
+          _do(eff_used_slots.pop, str(step_idx), None)
         if meta is None:
           _do(_record_unhooked_tool_step, step_idx, tool_name)
         else:

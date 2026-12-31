@@ -1222,12 +1222,12 @@ def _call_matches_tx_step(
                 and (call.prev_turn_at <= 0.0 or step_at > call.prev_turn_at)
             ):
                 return False
+    if id_match or span_match:
+        return True
     if call.earlier_end_at > 0.0:
         bound = call.earlier_end_at if has_subsec else math.floor(call.earlier_end_at)
         if step_at + 1e-9 < bound:
             return False
-    if id_match:
-        return True
     if call.start_key is not None and not same_inv:
         start_at = float(call.start_key[0])
         start_bound = start_at if has_subsec else math.floor(start_at)
@@ -1250,27 +1250,97 @@ def _call_matches_tx_step(
     return True
 
 
+def _is_concurrent_sibling(earlier: _HookCall, later: _HookCall) -> bool:
+    """True when two same-invocation calls at the same step overlap in flight."""
+    if not (earlier.inv and later.inv and earlier.inv == later.inv):
+        return False
+    if earlier.end_key is None:
+        return True
+    earlier_end = float(earlier.end_key[0])
+    if later.start_key is not None:
+        return float(later.start_key[0]) <= earlier_end + 1e-9
+    if later.end_key is not None and float(later.end_key[0]) <= earlier_end + 1e-9:
+        return True
+    if (
+        earlier.tool_call_id
+        and later.tool_call_id
+        and earlier.tool_call_id != later.tool_call_id
+    ):
+        return True
+    if (
+        earlier.tool_name
+        and later.tool_name
+        and earlier.tool_name != "unknown"
+        and later.tool_name != "unknown"
+        and not _tools_compatible(earlier.tool_name, later.tool_name)
+    ):
+        return True
+    return False
+
+
 class _StepCallIndex:
     """Sublinear O(1)/O(log K) matcher over `_HookCall` candidates for one step."""
 
     def __init__(self, calls: list[_HookCall]) -> None:
         self.calls = calls
         n = len(calls)
-        self.next_ats: list[float | None] = [
-            calls[i + 1].max_at if i + 1 < n else None for i in range(n)
-        ]
-        req = [
-            max(
-                _turn_start_min_sec(c),
-                math.floor(c.earlier_end_at) if c.earlier_end_at > 0.0 else 0.0,
-            )
+        next_diff_inv = [n] * n
+        for i in range(n - 2, -1, -1):
+            if calls[i].inv and calls[i + 1].inv and calls[i].inv == calls[i + 1].inv:
+                next_diff_inv[i] = next_diff_inv[i + 1]
+            else:
+                next_diff_inv[i] = i + 1
+        first_ts = [
+            float(c.start_key[0])
+            if c.start_key is not None
+            else (float(c.end_key[0]) if c.end_key is not None else 0.0)
             for c in calls
         ]
+        next_ats: list[float | None] = [None] * n
+        for i in range(n):
+            c_i = calls[i]
+            stop_j = next_diff_inv[i]
+            if not c_i.inv:
+                next_ats[i] = calls[i + 1].max_at if i + 1 < n else None
+                continue
+            if c_i.end_key is None:
+                next_ats[i] = calls[stop_j].max_at if stop_j < n else None
+                continue
+            e_end = float(c_i.end_key[0])
+            j_start = bisect.bisect_right(first_ts, e_end + 1e-9, i + 1, stop_j)
+            found_at: float | None = None
+            for j in range(j_start, stop_j):
+                if not _is_concurrent_sibling(c_i, calls[j]):
+                    found_at = calls[j].max_at
+                    break
+            if found_at is None and stop_j < n:
+                found_at = calls[stop_j].max_at
+            next_ats[i] = found_at
+        self.next_ats = next_ats
+
+        turn_req = [_turn_start_min_sec(c) for c in calls]
+        req = [
+            max(
+                turn_req[i],
+                math.floor(c.earlier_end_at) if c.earlier_end_at > 0.0 else 0.0,
+            )
+            for i, c in enumerate(calls)
+        ]
+        turn_suffix_min = [0.0] * (n + 1)
         suffix_min = [0.0] * (n + 1)
         if n:
+            turn_suffix_min[n - 1] = turn_req[n - 1]
             suffix_min[n - 1] = req[n - 1]
             for i in range(n - 2, -1, -1):
-                suffix_min[i] = req[i] if req[i] < suffix_min[i + 1] else suffix_min[i + 1]
+                turn_suffix_min[i] = (
+                    turn_req[i]
+                    if turn_req[i] < turn_suffix_min[i + 1]
+                    else turn_suffix_min[i + 1]
+                )
+                suffix_min[i] = (
+                    req[i] if req[i] < suffix_min[i + 1] else suffix_min[i + 1]
+                )
+        self.turn_suffix_min_req = turn_suffix_min
         self.suffix_min_req = suffix_min
 
         self.by_span: dict[str, list[int]] = {}
@@ -1281,7 +1351,9 @@ class _StepCallIndex:
         self.inv_pos: dict[str, int] = {}
         self.open_indices: list[int] = []
         self.open_pos = 0
-        closed_pairs: list[tuple[float, int]] = []
+        self.closed_indices: list[int] = []
+        self.closed_pos_by_idx: dict[int, int] = {}
+        closed_end_ats: list[float] = []
 
         for idx, c in enumerate(calls):
             if c.span_id:
@@ -1293,27 +1365,79 @@ class _StepCallIndex:
             if c.end_key is None:
                 self.open_indices.append(idx)
             else:
-                closed_pairs.append((float(c.end_key[0]), idx))
+                self.closed_pos_by_idx[idx] = len(self.closed_indices)
+                self.closed_indices.append(idx)
+                closed_end_ats.append(float(c.end_key[0]))
 
-        closed_pairs.sort()
-        self.closed_indices: list[int] = [idx for _, idx in closed_pairs]
-        self.closed_end_ats: list[float] = [end_at for end_at, _ in closed_pairs]
         m = len(self.closed_indices)
-        closed_smin_req = [0.0] * (m + 1)
-        closed_smin_idx = [n] * (m + 1)
-        if m:
-            closed_smin_req[m - 1] = req[self.closed_indices[m - 1]]
-            closed_smin_idx[m - 1] = self.closed_indices[m - 1]
-            for j in range(m - 2, -1, -1):
-                c_i = self.closed_indices[j]
-                closed_smin_req[j] = (
-                    req[c_i] if req[c_i] < closed_smin_req[j + 1] else closed_smin_req[j + 1]
-                )
-                closed_smin_idx[j] = (
-                    c_i if c_i < closed_smin_idx[j + 1] else closed_smin_idx[j + 1]
-                )
-        self.closed_suffix_min_req = closed_smin_req
-        self.closed_suffix_min_idx = closed_smin_idx
+        seg_size = 1
+        while seg_size < m:
+            seg_size <<= 1
+        seg = [-1.0] * (2 * seg_size)
+        for pos, end_at in enumerate(closed_end_ats):
+            seg[seg_size + pos] = end_at
+        for node in range(seg_size - 1, 0, -1):
+            left = seg[2 * node]
+            right = seg[2 * node + 1]
+            seg[node] = left if left >= right else right
+        self._closed_seg_size = seg_size
+        self._closed_seg = seg
+
+    def _mark_matched(self, idx_c: int) -> _HookCall:
+        chosen = self.calls[idx_c]
+        chosen.matched = True
+        pos = self.closed_pos_by_idx.get(idx_c)
+        if pos is not None:
+            seg = self._closed_seg
+            node = self._closed_seg_size + pos
+            seg[node] = -1.0
+            node >>= 1
+            while node:
+                left = seg[2 * node]
+                right = seg[2 * node + 1]
+                new_val = left if left >= right else right
+                if seg[node] == new_val:
+                    break
+                seg[node] = new_val
+                node >>= 1
+        return chosen
+
+    def _next_closed_ge(
+        self, start_pos: int, threshold: float, stop_pos: int
+    ) -> int | None:
+        if start_pos >= stop_pos:
+            return None
+        seg = self._closed_seg
+        seg_size = self._closed_seg_size
+        l_idx = seg_size + start_pos
+        r_idx = seg_size + stop_pos
+        left_nodes: list[int] = []
+        right_nodes: list[int] = []
+        while l_idx < r_idx:
+            if l_idx & 1:
+                left_nodes.append(l_idx)
+                l_idx += 1
+            if r_idx & 1:
+                r_idx -= 1
+                right_nodes.append(r_idx)
+            l_idx >>= 1
+            r_idx >>= 1
+        node: int | None = None
+        for cand_n in left_nodes:
+            if seg[cand_n] >= threshold:
+                node = cand_n
+                break
+        if node is None:
+            for cand_n in reversed(right_nodes):
+                if seg[cand_n] >= threshold:
+                    node = cand_n
+                    break
+        if node is None:
+            return None
+        while node < seg_size:
+            left_child = 2 * node
+            node = left_child if seg[left_child] >= threshold else left_child + 1
+        return node - seg_size
 
     def _first_in_bucket(
         self,
@@ -1328,6 +1452,7 @@ class _StepCallIndex:
         s_id: str,
         s_code: int | None,
         s_failed: bool,
+        suffix_min: list[float] | None = None,
     ) -> int | None:
         if not lookup_key:
             return None
@@ -1336,14 +1461,14 @@ class _StepCallIndex:
             return None
         calls = self.calls
         next_ats = self.next_ats
-        suffix_min = self.suffix_min_req
+        eff_suffix_min = self.suffix_min_req if suffix_min is None else suffix_min
         pos = cursors.get(lookup_key, 0)
         while pos < len(lst) and calls[lst[pos]].matched:
             pos += 1
         cursors[lookup_key] = pos
         for k in range(pos, len(lst)):
             idx_c = lst[k]
-            if step_at + 1e-9 < suffix_min[idx_c]:
+            if step_at + 1e-9 < eff_suffix_min[idx_c]:
                 break
             cand = calls[idx_c]
             if _call_matches_tx_step(
@@ -1384,6 +1509,7 @@ class _StepCallIndex:
             s_id=s_id,
             s_code=s_code,
             s_failed=s_failed,
+            suffix_min=self.turn_suffix_min_req,
         )
         r0_id = self._first_in_bucket(
             self.by_id,
@@ -1396,6 +1522,7 @@ class _StepCallIndex:
             s_id=s_id,
             s_code=s_code,
             s_failed=s_failed,
+            suffix_min=self.turn_suffix_min_req,
         )
         best_r0: int | None = None
         if r0_span is not None and r0_id is not None:
@@ -1405,9 +1532,7 @@ class _StepCallIndex:
         elif r0_id is not None:
             best_r0 = r0_id
         if best_r0 is not None:
-            chosen = calls[best_r0]
-            chosen.matched = True
-            return chosen
+            return self._mark_matched(best_r0)
 
         # Rank 1: same-invocation compatible call.
         if s_inv:
@@ -1424,9 +1549,7 @@ class _StepCallIndex:
                 s_failed=s_failed,
             )
             if r1 is not None:
-                chosen = calls[r1]
-                chosen.matched = True
-                return chosen
+                return self._mark_matched(r1)
 
         # Rank 2: cross-inv or unattributed call (`same_inv` is always False here).
         next_ats = self.next_ats
@@ -1458,15 +1581,20 @@ class _StepCallIndex:
 
         closed_lst = self.closed_indices
         if closed_lst:
-            lo = bisect.bisect_left(self.closed_end_ats, step_at - 1e-9)
-            for k in range(lo, len(closed_lst)):
-                if best_r2 is not None and self.closed_suffix_min_idx[k] >= best_r2:
+            stop_pos = (
+                bisect.bisect_left(closed_lst, best_r2)
+                if best_r2 is not None
+                else len(closed_lst)
+            )
+            threshold = step_at - 1e-9
+            c_pos = 0
+            while c_pos < stop_pos:
+                nxt = self._next_closed_ge(c_pos, threshold, stop_pos)
+                if nxt is None:
                     break
-                if step_at + 1e-9 < self.closed_suffix_min_req[k]:
+                idx_c = closed_lst[nxt]
+                if step_at + 1e-9 < suffix_min[idx_c]:
                     break
-                idx_c = closed_lst[k]
-                if best_r2 is not None and idx_c >= best_r2:
-                    continue
                 if _call_matches_tx_step(
                     calls[idx_c],
                     step_at=step_at,
@@ -1479,11 +1607,11 @@ class _StepCallIndex:
                     next_call_at=next_ats[idx_c],
                 ):
                     best_r2 = idx_c
+                    break
+                c_pos = nxt + 1
 
         if best_r2 is not None:
-            chosen = calls[best_r2]
-            chosen.matched = True
-            return chosen
+            return self._mark_matched(best_r2)
         return None
 
 
@@ -1609,13 +1737,126 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     inv_prev_hook: dict[str, float] = {}
     turn_rank: dict[str, int] = {}
     calls_by_step: dict[int, list[_HookCall]] = {}
-    active_calls: dict[int, list[_HookCall]] = {}
+    active_pool: dict[tuple[int, bool], list[_HookCall]] = {}
+    active_by_span: dict[tuple[int, bool, str], list[_HookCall]] = {}
+    active_by_cid: dict[tuple[int, bool, str], list[_HookCall]] = {}
+    active_by_inv: dict[tuple[int, bool, str], list[_HookCall]] = {}
+    active_order: dict[int, int] = {}
+    active_popped: set[int] = set()
+    active_seq = 0
+    unpassed_by_step_inv: dict[int, dict[str, list[_HookCall]]] = {}
+    step_last_other_inv: dict[int, list[tuple[str, float]]] = {}
+    step_last_closed_inv: dict[tuple[int, str], float] = {}
     hook_llms_by_inv: dict[str, list[tuple[int, tuple[Any, ...], int]]] = {}
     placed: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     tx_steps: list[tuple[tuple[Any, ...], int, str, bool, bool, dict[str, Any], _HookCall | None]] = []
     provisional_calls: list[_HookCall] = []
-    failure_overrides_by_span: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+    failure_overrides: list[tuple[tuple[Any, ...], str, str, str, dict[str, Any]]] = []
     last_hook_at = 0.0
+
+    def _note_step_inv_max(step_num: int, call_inv: str, max_at: float) -> None:
+        rec = step_last_other_inv.setdefault(step_num, [])
+        for idx_r, (r_inv, r_at) in enumerate(rec):
+            if r_inv == call_inv:
+                if max_at > r_at:
+                    rec[idx_r] = (r_inv, max_at)
+                return
+        rec.append((call_inv, max_at))
+        if len(rec) > 2:
+            rec.sort(key=lambda pair: pair[1], reverse=True)
+            del rec[2:]
+
+    def _mark_non_concurrent_passed(
+        step_num: int,
+        cur_inv: str,
+        *,
+        has_start: bool,
+        cur_at: float,
+    ) -> None:
+        by_inv = unpassed_by_step_inv.get(step_num)
+        if not by_inv:
+            return
+        for other_inv in list(by_inv.keys()):
+            if cur_inv and other_inv == cur_inv:
+                if has_start:
+                    kept: list[_HookCall] = []
+                    for old_c in by_inv[other_inv]:
+                        if (
+                            old_c.end_key is not None
+                            and float(old_c.end_key[0]) + 1e-9 < cur_at
+                        ):
+                            old_c.passed = True
+                        else:
+                            kept.append(old_c)
+                    if kept:
+                        by_inv[other_inv] = kept
+                    else:
+                        del by_inv[other_inv]
+                continue
+            for old_c in by_inv.pop(other_inv):
+                old_c.passed = True
+
+    def _earlier_non_concurrent_end(
+        step_num: int,
+        cur_inv: str,
+        *,
+        has_start: bool,
+        cur_at: float,
+        cur_tool: str,
+        cur_cid: str,
+    ) -> float:
+        other_end = 0.0
+        for r_inv, r_at in step_last_other_inv.get(step_num, ()):
+            if not (cur_inv and r_inv == cur_inv):
+                if r_at > other_end:
+                    other_end = r_at
+        same_end = 0.0
+        if cur_inv:
+            if has_start:
+                closed_at = step_last_closed_inv.get((step_num, cur_inv), 0.0)
+                if closed_at > 0.0 and closed_at + 1e-9 < cur_at:
+                    same_end = closed_at
+            else:
+                step_calls_e = calls_by_step.get(step_num, ())
+                for prev_c in reversed(step_calls_e):
+                    if prev_c.inv != cur_inv:
+                        break
+                    if prev_c.end_key is None:
+                        continue
+                    prev_end = float(prev_c.end_key[0])
+                    if prev_end + 1e-9 >= cur_at:
+                        continue
+                    if cur_cid and prev_c.tool_call_id and cur_cid != prev_c.tool_call_id:
+                        continue
+                    if (
+                        cur_tool
+                        and cur_tool != "unknown"
+                        and prev_c.tool_name
+                        and prev_c.tool_name != "unknown"
+                        and not _tools_compatible(prev_c.tool_name, cur_tool)
+                    ):
+                        continue
+                    same_end = prev_c.max_at
+                    break
+        return other_end if other_end >= same_end else same_end
+
+    def _push_active(step_num: int, call: _HookCall, is_started: bool) -> None:
+        nonlocal active_seq
+        active_seq += 1
+        active_order[id(call)] = active_seq
+        active_pool.setdefault((step_num, is_started), []).append(call)
+        if call.span_id:
+            active_by_span.setdefault((step_num, is_started, call.span_id), []).append(call)
+        if call.tool_call_id:
+            active_by_cid.setdefault((step_num, is_started, call.tool_call_id), []).append(call)
+        active_by_inv.setdefault((step_num, is_started, call.inv), []).append(call)
+
+    def _prune_head(lst: list[_HookCall]) -> None:
+        idx = 0
+        while idx < len(lst) and id(lst[idx]) in active_popped:
+            idx += 1
+        if idx:
+            del lst[:idx]
 
     def _pop_active_match(
         step_num: int,
@@ -1627,36 +1868,72 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         tool_call_id: str,
         allow_partial_id: bool,
     ) -> _HookCall | None:
-        pool = active_calls.get(step_num)
+        pool = active_pool.get((step_num, want_started))
         if not pool:
             return None
-        fallback_idx: int | None = None
-        for idx_p, cand in enumerate(pool):
+        _prune_head(pool)
+        if not pool:
+            return None
+
+        def _is_valid(cand: _HookCall) -> bool:
+            if id(cand) in active_popped:
+                return False
             if want_started:
                 if not (cand.started and cand.end_key is None):
-                    continue
+                    return False
             else:
                 if not (not cand.started and cand.end_key is not None):
-                    continue
-            if not _hook_pair_matches(
+                    return False
+            return _hook_pair_matches(
                 cand,
                 inv=inv,
                 span_id=span_id,
                 tool_name=tool_name,
                 tool_call_id=tool_call_id,
                 allow_partial_id=allow_partial_id,
-            ):
-                continue
-            exact = (
-                (bool(tool_call_id) and cand.tool_call_id == tool_call_id)
-                or (bool(span_id) and cand.span_id == span_id)
             )
-            if exact:
-                return pool.pop(idx_p)
-            if fallback_idx is None:
-                fallback_idx = idx_p
-        if fallback_idx is not None:
-            return pool.pop(fallback_idx)
+
+        best_exact: _HookCall | None = None
+        for bucket, b_key in (
+            (active_by_cid, (step_num, want_started, tool_call_id)) if tool_call_id else (None, None),
+            (active_by_span, (step_num, want_started, span_id)) if span_id else (None, None),
+        ):
+            if bucket is None or b_key is None:
+                continue
+            lst = bucket.get(b_key)
+            if not lst:
+                continue
+            _prune_head(lst)
+            for cand in lst:
+                if _is_valid(cand):
+                    if best_exact is None or active_order[id(cand)] < active_order[id(best_exact)]:
+                        best_exact = cand
+                    break
+        if best_exact is not None:
+            active_popped.add(id(best_exact))
+            return best_exact
+
+        cand_lists: list[list[_HookCall]] = []
+        if inv:
+            for inv_k in (inv, ""):
+                lst = active_by_inv.get((step_num, want_started, inv_k))
+                if lst:
+                    _prune_head(lst)
+                    if lst:
+                        cand_lists.append(lst)
+        else:
+            cand_lists.append(pool)
+
+        best_fb: _HookCall | None = None
+        for lst in cand_lists:
+            for cand in lst:
+                if _is_valid(cand):
+                    if best_fb is None or active_order[id(cand)] < active_order[id(best_fb)]:
+                        best_fb = cand
+                    break
+        if best_fb is not None:
+            active_popped.add(id(best_fb))
+            return best_fb
         return None
 
     def _note_inv(inv_id: str, cur_prev: float) -> None:
@@ -1737,12 +2014,20 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     cur.tool_name = tool_name
                 if tool_call_id and not cur.tool_call_id:
                     cur.tool_call_id = tool_call_id
+                _note_step_inv_max(step, cur.inv or inv, cur.max_at)
             else:
-                pool = active_calls.setdefault(step, [])
-                for old_c in pool:
-                    old_c.passed = True
+                _mark_non_concurrent_passed(
+                    step, inv, has_start=True, cur_at=float(key[0])
+                )
                 step_calls = calls_by_step.setdefault(step, [])
-                earlier_end = step_calls[-1].max_at if step_calls else 0.0
+                earlier_end = _earlier_non_concurrent_end(
+                    step,
+                    inv,
+                    has_start=True,
+                    cur_at=float(key[0]),
+                    cur_tool=tool_name,
+                    cur_cid=tool_call_id,
+                )
                 b_entry = begun.get(inv)
                 t_start = float(b_entry[0][0]) if b_entry is not None else 0.0
                 f_step = b_entry[1] if b_entry is not None else 0
@@ -1761,15 +2046,17 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     start_key=key,
                 )
                 step_calls.append(new_c)
-                pool.append(new_c)
+                _push_active(step, new_c, True)
+                unpassed_by_step_inv.setdefault(step, {}).setdefault(inv, []).append(new_c)
+                _note_step_inv_max(step, inv, new_c.max_at)
             last_hook_at = max(last_hook_at, float(key[0]))
             placed.append((key, row))
             continue
 
-        if ended and attrs.get("hook_failure_override") is True and span_id:
+        if ended and attrs.get("hook_failure_override") is True and (span_id or tool_call_id):
             _note_inv(inv, last_hook_at)
             last_hook_at = max(last_hook_at, float(key[0]))
-            failure_overrides_by_span[span_id] = (key, row)
+            failure_overrides.append((key, inv, span_id, tool_call_id, row))
             continue
 
         if provisional and step is not None:
@@ -1796,12 +2083,25 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 if inv and not cur.inv:
                     cur.inv = inv
                 provisional_calls.append(cur)
+                eff_inv_c = cur.inv or inv
+                if eff_inv_c:
+                    prev_cl = step_last_closed_inv.get((step, eff_inv_c), 0.0)
+                    if float(key[0]) > prev_cl:
+                        step_last_closed_inv[(step, eff_inv_c)] = float(key[0])
+                _note_step_inv_max(step, eff_inv_c, cur.max_at)
             else:
-                pool = active_calls.setdefault(step, [])
-                for old_c in pool:
-                    old_c.passed = True
+                _mark_non_concurrent_passed(
+                    step, inv, has_start=False, cur_at=float(key[0])
+                )
                 step_calls = calls_by_step.setdefault(step, [])
-                earlier_end = step_calls[-1].max_at if step_calls else 0.0
+                earlier_end = _earlier_non_concurrent_end(
+                    step,
+                    inv,
+                    has_start=False,
+                    cur_at=float(key[0]),
+                    cur_tool=tool_name,
+                    cur_cid=tool_call_id,
+                )
                 b_entry = begun.get(inv)
                 t_start = float(b_entry[0][0]) if b_entry is not None else 0.0
                 f_step = b_entry[1] if b_entry is not None else 0
@@ -1824,7 +2124,13 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 )
                 step_calls.append(new_c)
                 provisional_calls.append(new_c)
-                pool.append(new_c)
+                _push_active(step, new_c, False)
+                unpassed_by_step_inv.setdefault(step, {}).setdefault(inv, []).append(new_c)
+                if inv:
+                    prev_cl = step_last_closed_inv.get((step, inv), 0.0)
+                    if float(key[0]) > prev_cl:
+                        step_last_closed_inv[(step, inv)] = float(key[0])
+                _note_step_inv_max(step, inv, new_c.max_at)
             last_hook_at = max(last_hook_at, float(key[0]))
             continue
 
@@ -1838,26 +2144,71 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         _note_inv(inv, last_hook_at)
         tx_steps.append((key, step, inv, ended, denied, row, None))
 
-    if failure_overrides_by_span:
-        merged_override_spans: set[str] = set()
+    if failure_overrides:
+        ov_by_inv_span: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+        ov_by_inv_cid: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+        ov_legacy_span: dict[str, tuple[int, dict[str, Any]]] = {}
+        ov_legacy_cid: dict[str, tuple[int, dict[str, Any]]] = {}
+        for ov_idx, (_, ov_inv, ov_span, ov_cid, ov_row) in enumerate(failure_overrides):
+            if ov_inv:
+                if ov_span:
+                    ov_by_inv_span[(ov_inv, ov_span)] = (ov_idx, ov_row)
+                if ov_cid:
+                    ov_by_inv_cid[(ov_inv, ov_cid)] = (ov_idx, ov_row)
+            else:
+                if ov_span:
+                    ov_legacy_span[ov_span] = (ov_idx, ov_row)
+                if ov_cid:
+                    ov_legacy_cid[ov_cid] = (ov_idx, ov_row)
+        merged_override_idxs: set[int] = set()
         for idx_tx, (key, step, inv, ended, denied, row, _) in enumerate(tx_steps):
-            if ended and not denied:
-                s_span = row.get("span_id") if isinstance(row.get("span_id"), str) else ""
-                if s_span and s_span in failure_overrides_by_span:
-                    tx_steps[idx_tx] = (
-                        key,
-                        step,
-                        inv,
-                        ended,
-                        denied,
-                        _merge_hook_failure_override(
-                            row, failure_overrides_by_span[s_span][1]
-                        ),
-                        None,
-                    )
-                    merged_override_spans.add(s_span)
-        for ov_span, (ov_key, ov_row) in failure_overrides_by_span.items():
-            if ov_span not in merged_override_spans:
+            if not (ended and not denied):
+                continue
+            s_span = row.get("span_id") if isinstance(row.get("span_id"), str) else ""
+            raw_tx_attrs = _parse_json_col(row.get("attributes"))
+            tx_attrs = raw_tx_attrs if isinstance(raw_tx_attrs, dict) else {}
+            raw_tx_content = _parse_json_col(row.get("content"))
+            tx_content = raw_tx_content if isinstance(raw_tx_content, dict) else {}
+            raw_s_cid = tx_attrs.get("tool_call_id") or tx_content.get("tool_call_id")
+            s_cid = raw_s_cid if isinstance(raw_s_cid, str) else ""
+            ov_match: tuple[int, dict[str, Any]] | None = None
+            if inv:
+                if s_span and (inv, s_span) in ov_by_inv_span:
+                    ov_match = ov_by_inv_span[(inv, s_span)]
+                elif s_cid and (inv, s_cid) in ov_by_inv_cid:
+                    ov_match = ov_by_inv_cid[(inv, s_cid)]
+                elif s_span and s_span in ov_legacy_span:
+                    ov_match = ov_legacy_span[s_span]
+                elif s_cid and s_cid in ov_legacy_cid:
+                    ov_match = ov_legacy_cid[s_cid]
+            else:
+                if s_span and s_span in ov_legacy_span:
+                    ov_match = ov_legacy_span[s_span]
+                elif s_cid and s_cid in ov_legacy_cid:
+                    ov_match = ov_legacy_cid[s_cid]
+                else:
+                    for cand_ov_idx, (_, _, ov_span, ov_cid, ov_row) in enumerate(
+                        failure_overrides
+                    ):
+                        if (s_span and ov_span == s_span) or (
+                            s_cid and ov_cid == s_cid
+                        ):
+                            ov_match = (cand_ov_idx, ov_row)
+                            break
+            if ov_match is not None:
+                ov_idx_m, ov_row_m = ov_match
+                tx_steps[idx_tx] = (
+                    key,
+                    step,
+                    inv,
+                    ended,
+                    denied,
+                    _merge_hook_failure_override(row, ov_row_m),
+                    None,
+                )
+                merged_override_idxs.add(ov_idx_m)
+        for ov_idx, (ov_key, _, _, _, ov_row) in enumerate(failure_overrides):
+            if ov_idx not in merged_override_idxs:
                 placed.append((ov_key, ov_row))
 
     # Match authoritative non-denied transcript TOOL_COMPLETED rows to compatible _HookCalls.
