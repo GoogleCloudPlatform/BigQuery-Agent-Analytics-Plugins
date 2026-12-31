@@ -333,14 +333,22 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
 _HEX_RE = re.compile(r"^[0-9a-f]*\Z", re.ASCII)
 _COUNT_RE = re.compile(r"^[0-9]{1,19}\Z", re.ASCII)
 _LABEL_BAD_CHAR_RE = re.compile(r"[^a-z0-9_-]", re.ASCII)
-_CLAIM_RE = re.compile(r"^\.load_claim-[0-9a-f]{16}-(.+)\Z", re.DOTALL)
+_CLAIM_RE = re.compile(r"^\.load_claim-[0-9a-f]{4,16}-(.+)\Z", re.DOTALL)
+_OUTBOX_CLAIM_RE = re.compile(r"^\.load_claim-b-([0-9a-f]{4,16})-(.+)\Z", re.DOTALL)
 _CLEANUP_PREFIX = "cleanup-"
 _CLEANUP_CLAIM_RE = re.compile(
-    r"^\.load_claim-c-([0-9a-f]{16})-[0-9a-f]{16}-(.*)\Z", re.DOTALL
+    r"^\.load_claim-c-([0-9a-f]{16})-[0-9a-f]{4,16}-(.*)\Z", re.DOTALL
 )
-_CLEANUP_FILE_RE = re.compile(r"^cleanup-([0-9a-f]{16})-[0-9a-f]{16}\.json\Z", re.ASCII)
+_CLEANUP_FILE_RE = re.compile(r"^cleanup-([0-9a-f]{16})-[0-9a-f]{4,16}\.json\Z", re.ASCII)
 _OUTBOX_BATCH_SUFFIX_RE = re.compile(r"^(.*)-b[0-9]+-[0-9a-f]{16}\.json\Z", re.DOTALL)
-_OUTBOX_RECOVERED_SUFFIX_RE = re.compile(r"^(.*)-r[0-9a-f]{16}\.json\Z", re.DOTALL)
+_OUTBOX_RECOVERED_SUFFIX_RE = re.compile(r"^(.*)-r[0-9a-f]{4,16}\.json\Z", re.DOTALL)
+_OUTBOX_SPLIT_SUFFIX_RE = re.compile(r"^(.*)-s[0-9a-f]{4,16}\.json\Z", re.DOTALL)
+# Error text that metadata_only already reduced to codes and a byte count.
+_FILTERED_ERROR_RE = re.compile(
+    r"(?:(?:error_code|exit_code)=-?[0-9]+ )*\[REDACTED: [0-9]+ bytes\]"
+)
+# metadata_only rows that fit_row_bytes() shrank keep this in their preview.
+_META_MARKER_RE = re.compile(r'"privacy_mode"\s*:\s*"metadata_only"')
 _LINK_UNSUPPORTED_ERRNOS = frozenset(
     code
     for code in (
@@ -378,6 +386,7 @@ _UNREAD_KEY = "\0unread"  # no path has a NUL in it
 _LEFT_ALONE = object()
 _UNREADABLE = object()  # a listed file could not be read, for a reason that may pass
 _DELEGATED = object()  # a batch was not sealed: its files were left to insertAll
+_DEFERRED = object()  # a file belongs to another destination: wait for its batch
 
 # ``spool.replay_dead_letters`` names the pending file of a replay like this.
 _REPLAY_PREFIX = "replay-"
@@ -470,6 +479,7 @@ class _Item:
     part: bytes
     row_ids: str  # the id of each row, one after the other
     row_digests: str  # the content digest of each row, one after the other
+    metadata_only_ids: str = ""  # row ids sealed with attributes.privacy_mode == "metadata_only"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -487,10 +497,14 @@ class _Aside:
 
         It is when its content is the same, or when it comes from the same
         outbox batch: the hook writes a row of it again in another form after
-        the privacy mode changed. An entry without digests knows ids alone.
+        the privacy mode changed. An entry without digests knows ids alone for
+        non-outbox files; a legacy outbox entry requires matching the same
+        outbox batch prefix so unrelated files cannot claim its slot.
         """
-        if self.digests is None or self.shares_batch(pending_prefix):
+        if self.shares_batch(pending_prefix):
             return True
+        if self.digests is None:
+            return self.prefix is None
         return line is not None and _row_digest(line) in self.digests
 
     def has_place_for(self, line: bytes | None, pending_prefix: str | None) -> bool:
@@ -498,11 +512,14 @@ class _Aside:
 
         It may when it is that row (see ``lists``). A row no load job carries
         has no digest to compare, and can be the sealed one in another form:
-        it may as well, unless the sealed file has an outbox batch. The hook
-        writes the rows of that one again in files of the same batch, and
-        a row of any other file must leave the place to them.
+        it may as well, unless either the sealed file or the pending file has
+        an outbox batch prefix. The hook writes the rows of an outbox batch
+        again in files of the same batch, and an outbox row must not steal a
+        non-outbox sealed slot (nor vice versa).
         """
-        return self.lists(line, pending_prefix) or (line is None and self.prefix is None)
+        return self.lists(line, pending_prefix) or (
+            line is None and self.prefix is None and pending_prefix is None
+        )
 
     def shares_batch(self, pending_prefix: str | None) -> bool:
         """Whether a pending file of this outbox batch prefix is of the same outbox batch."""
@@ -533,6 +550,12 @@ class _ListedRows:
     loaded_digests: dict[str, set[str]]  # row_id -> set of 16-hex NDJSON digests
     loaded_prefixes: dict[str, set[str]]  # row_id -> set of outbox batch prefixes
     aside: dict[str, list[_Aside]]  # row_id -> where it was set aside, oldest first
+    loaded_metadata_only: set[str] = dataclasses.field(default_factory=set)
+    loaded_outbox_ids: set[str] = dataclasses.field(default_factory=set)
+    blocked_prefixes: dict[str, set[str]] = dataclasses.field(default_factory=dict)
+    loaded_metadata_only_at: dict[str, float] = dataclasses.field(default_factory=dict)
+    loaded_non_metadata_only_at: dict[str, float] = dataclasses.field(default_factory=dict)
+    loaded_non_metadata_only_outbox_ids: set[str] = dataclasses.field(default_factory=set)
 
 
 def _is_int(value: Any) -> bool:
@@ -704,6 +727,12 @@ def _dead_letter_envelope(
     }
     if envelope.get("dry_run"):
         out["dry_run"] = True
+    origins = _spool._replay_origins(envelope)
+    if origins:
+        out["replayed_origins"] = origins
+    job_ids = _spool._replayed_job_ids(envelope)
+    if job_ids:
+        out["replayed_job_ids"] = job_ids
     return out
 
 
@@ -763,6 +792,12 @@ def _uncertain_envelope(
     or the rows of it that were found in other files.
     """
     out = _dead_letter_envelope(envelope, rows, reason, now)
+    if "replayed_job_ids" in out:
+        prior_jobs = [job_id for job_id in out["replayed_job_ids"] if job_id != m["job_id"]]
+        if prior_jobs:
+            out["replayed_job_ids"] = prior_jobs
+        else:
+            out.pop("replayed_job_ids", None)
     out.update(
         job_id=m["job_id"],
         job_project=m["job_project"],
@@ -840,6 +875,39 @@ def _split_digests(joined: str) -> list[str]:
     return [joined[at : at + ROW_DIGEST_HEX] for at in range(0, len(joined), ROW_DIGEST_HEX)]
 
 
+def _row_privacy_mode(row: Any) -> str | None:
+    """Return ``attributes.privacy_mode`` for a spooled row when present, else None.
+
+    Mirrors ``trace_inspector._stored_metadata_only`` so ``metadata_only`` rows
+    whose ``attributes`` were shrunk by ``sanitize.fit_row_bytes()`` (keeping the
+    marker only inside ``preview`` or leaving ``"{}"`` with a redacted
+    ``error_message``) are still recognized as ``"metadata_only"``.
+    """
+    if not isinstance(row, dict):
+        return None
+    attrs = row.get("attributes")
+    if isinstance(attrs, str):
+        try:
+            attrs = json.loads(attrs)
+        except (ValueError, RecursionError):
+            attrs = None
+    if isinstance(attrs, dict) and "privacy_mode" in attrs:
+        mode = attrs.get("privacy_mode")
+        return mode if isinstance(mode, str) and mode else None
+    error = row.get("error_message")
+    if isinstance(error, str) and error and _FILTERED_ERROR_RE.fullmatch(error):
+        return "metadata_only"
+    if isinstance(attrs, dict):
+        preview = attrs.get("preview")
+        if (
+            attrs.get("truncated") is True
+            and isinstance(preview, str)
+            and _META_MARKER_RE.search(preview) is not None
+        ):
+            return "metadata_only"
+    return None
+
+
 def _asides(batch: dict[str, Any], entry: dict[str, Any]) -> dict[str, _Aside]:
     """What a file of a batch that loaded nothing, or may have, lists: by row id."""
     need = collections.Counter(_split_ids(entry["row_ids"]))
@@ -866,9 +934,10 @@ def _asides(batch: dict[str, Any], entry: dict[str, Any]) -> dict[str, _Aside]:
 def _outbox_batch_prefix(name: str) -> str | None:
     """The outbox batch prefix of a deterministic spool filename, or None.
 
-    Matches ``spool.enqueue_rows`` filenames ``<clean_bid>-b<idx>-<16hex>.json``
-    (and collision-recovered ``<clean_bid>-r<16hex>.json`` copies), accepting
-    the same Unicode alphanumeric / ``-`` / ``_`` alphabet up to 48 characters.
+    Matches ``spool.enqueue_rows`` filenames ``<clean_bid>-b<idx>-<16hex>.json``,
+    collision-recovered ``<clean_bid>-r<hex>.json`` copies, and split overflow
+    ``<clean_bid>-s<hex>.json`` siblings, accepting the same Unicode alphanumeric /
+    ``-`` / ``_`` alphabet up to 48 characters.
     A cleanup claim that came back (``cleanup-<tag>-<token>.json``) is the file
     of no outbox batch, also when its tag reads as ``b<idx>``.
     """
@@ -877,6 +946,8 @@ def _outbox_batch_prefix(name: str) -> str | None:
     match = _OUTBOX_BATCH_SUFFIX_RE.match(name)
     if match is None:
         match = _OUTBOX_RECOVERED_SUFFIX_RE.match(name)
+    if match is None:
+        match = _OUTBOX_SPLIT_SUFFIX_RE.match(name)
     if match is None:
         return None
     prefix = match.group(1)
@@ -999,21 +1070,34 @@ def _claim_name(filename: str, *, cleanup_tag: str | None = None) -> str:
     return f"{CLAIM_PREFIX}{token}-{short}"
 
 
-def _fresh_recovered_name(target_name: str, *, cleanup_tag: str | None = None) -> str:
+def _fresh_recovered_name(
+    target_name: str,
+    *,
+    cleanup_tag: str | None = None,
+    compact: int | bool = False,
+) -> str:
     """A unique safe pending filename preserving replay or outbox origin where possible.
 
     With ``cleanup_tag``, the name of a cleanup claim that came back: it has that
-    tag, and nothing of ``target_name`` (see ``_Run._cleanup_files``).
+    tag, and nothing of ``target_name`` (see ``_Run._cleanup_files``). Pass
+    ``compact=1`` (or ``True``) when retrying under a tight ``MAX_PATH`` limit so
+    recovered names stay shorter (``cleanup-<tag>-<4hex>.json`` = 34 chars;
+    ``<prefix>-r<4hex>.json``, ``replay-r-<4hex>.json``, or ``r-<4hex>.json`` = 11
+    chars), and ``compact=2`` (untagged only) to drop even a long prefix down to
+    ``r-<4hex>.json``.
     """
-    token = secrets.token_hex(8)
+    level = int(compact)
     if cleanup_tag is not None:
+        token = secrets.token_hex(2 if level else 8)
         return f"{_CLEANUP_PREFIX}{cleanup_tag}-{token}.json"
-    prefix = _outbox_batch_prefix(target_name)
-    if prefix is not None and _encodes(prefix) and len(prefix.encode("utf-8")) <= 192:
-        return f"{prefix}-r{token}.json"
-    if target_name.startswith(_REPLAY_PREFIX):
-        return f"{_REPLAY_PREFIX}r-{token}.json"
-    return f"recovered-{token}.json"
+    token = secrets.token_hex(2 if level else 8)
+    if level < 2:
+        prefix = _outbox_batch_prefix(target_name)
+        if prefix is not None and _encodes(prefix) and len(prefix.encode("utf-8")) <= 192:
+            return f"{prefix}-r{token}.json"
+        if target_name.startswith(_REPLAY_PREFIX):
+            return f"{_REPLAY_PREFIX}r-{token}.json"
+    return f"r-{token}.json" if level else f"recovered-{token}.json"
 
 
 def _parse_claim_name(claim_name: str) -> tuple[str, str | None]:
@@ -1022,10 +1106,16 @@ def _parse_claim_name(claim_name: str) -> tuple[str, str | None]:
     if match is not None:
         tag, rest = match.group(1), match.group(2)
         return (rest if rest and _safe_name(rest) else ""), tag
+    match = _OUTBOX_CLAIM_RE.match(claim_name)
+    if match is not None:
+        token, prefix = match.group(1), match.group(2)
+        candidate = f"{prefix}-r{token}.json"
+        if _outbox_batch_prefix(candidate) == prefix and _safe_name(candidate):
+            return candidate, None
     match = _CLAIM_RE.match(claim_name)
     if match is not None and _safe_name(match.group(1)):
         return match.group(1), None
-    return _fresh_recovered_name(""), None
+    return "", None
 
 
 def _same_inode(a: Path, b: Path) -> bool:
@@ -1464,6 +1554,16 @@ def _rows_listed(entry: Mapping[str, Any]) -> bool:
             and _HEX_RE.match(row_digests) is not None
         ):
             return False
+    if "metadata_only_ids" in entry:
+        meta_ids = entry["metadata_only_ids"]
+        if not (
+            isinstance(meta_ids, str)
+            and bool(meta_ids)
+            and len(meta_ids) % ROW_ID_HEX == 0
+            and _HEX_RE.match(meta_ids) is not None
+            and _holds(entry, {"row_ids": meta_ids})
+        ):
+            return False
     return True
 
 
@@ -1682,7 +1782,38 @@ def _move_aside(
     try:
         os.replace(str(src), str(dst))
     except FileNotFoundError:
-        return None
+        if not os.path.lexists(src):
+            return None
+        if cleanup_tag is not None:
+            fallback_names: list[str] = [
+                f"{CLAIM_PREFIX}c-{cleanup_tag}-{secrets.token_hex(8)}-",
+                f"{CLAIM_PREFIX}c-{cleanup_tag}-{secrets.token_hex(2)}-",
+            ]
+        else:
+            fallback_names = []
+            if _safe_name(filename) and len(filename.encode("utf-8", "surrogatepass")) <= 180:
+                fallback_names.append(f"{CLAIM_PREFIX}{secrets.token_hex(2)}-{filename}")
+            prefix = _outbox_batch_prefix(filename)
+            if prefix is not None and _encodes(prefix):
+                fallback_names.append(f"{CLAIM_PREFIX}b-{secrets.token_hex(2)}-{prefix}")
+            elif filename.startswith(_REPLAY_PREFIX):
+                fallback_names.append(
+                    f"{CLAIM_PREFIX}{secrets.token_hex(2)}-"
+                    f"{_REPLAY_PREFIX}r-{secrets.token_hex(2)}.json"
+                )
+            fallback_names.append(f"{CLAIM_PREFIX}{secrets.token_hex(4)}")
+        for fallback_name in fallback_names:
+            if len(fallback_name) >= len(dst.name):
+                continue
+            fallback_dst = dest_dir / fallback_name
+            try:
+                os.replace(str(src), str(fallback_dst))
+            except FileNotFoundError:
+                if not os.path.lexists(src):
+                    return None
+                continue
+            return fallback_dst
+        raise
     return dst
 
 
@@ -1690,11 +1821,11 @@ def _shed_published(claim: Path, published: Path) -> bool:
     """Take the rows the pending file ``published`` holds as well out of ``claim``.
 
     The hook wrote the file again while its former content was claimed: both
-    would be sent. Only a row with the very same content is taken out, and
-    only when both files are sent the same way: for one destination, neither
-    a dry run, and both or neither on purpose, for the same job. Rows that
-    wait for dead-letter stay in the claim. Returns whether nothing was left
-    in the claim, which is then removed.
+    would be sent. Only a row with the very same content is taken out (counting
+    duplicates as a multiset), and only when both files are sent the same way:
+    for one destination, neither a dry run, and both or neither on purpose, for
+    the same job. Rows that wait for dead-letter stay in the claim. Returns
+    whether nothing was left in the claim, which is then removed.
     """
     try:
         mine = _parse_object(_spool._open_regular_nofollow_read(claim))
@@ -1708,8 +1839,14 @@ def _shed_published(claim: Path, published: Path) -> bool:
     rows, live = mine.get("rows"), theirs.get("rows")
     if not isinstance(rows, list) or not isinstance(live, list):
         return False
-    there = {json.dumps(row, sort_keys=True) for row in live}
-    left = [row for row in rows if json.dumps(row, sort_keys=True) not in there]
+    there = collections.Counter(json.dumps(row, sort_keys=True) for row in live)
+    left = []
+    for row in rows:
+        key = json.dumps(row, sort_keys=True)
+        if there[key] > 0:
+            there[key] -= 1
+        else:
+            left.append(row)
     if len(left) == len(rows):
         return False
     if not left and not mine.get("pending_dead_letters"):
@@ -1719,6 +1856,24 @@ def _shed_published(claim: Path, published: Path) -> bool:
     return False
 
 
+def _shed_outbox_siblings(claim: Path, dest: Path, target_name: str) -> Path | None:
+    """Shed rows already present in same-outbox-batch pending sibling files."""
+    prefix = _outbox_batch_prefix(target_name)
+    if prefix is None:
+        return None
+    for sibling_name in sorted(os.listdir(dest)):
+        if (
+            _spool._is_pending_filename(sibling_name)
+            and sibling_name != target_name
+            and _outbox_batch_prefix(sibling_name) == prefix
+        ):
+            sibling = dest / sibling_name
+            if _shed_published(claim, sibling):
+                _spool._fsync_dir(dest)
+                return sibling
+    return None
+
+
 def _give_back(claim: Path, target_name: str, *, cleanup_tag: str | None = None) -> Path:
     """Return a claimed file to pending without ever overwriting an existing file.
 
@@ -1726,10 +1881,15 @@ def _give_back(claim: Path, target_name: str, *, cleanup_tag: str | None = None)
     followed by unlinking ``claim``. When ``target_name`` is occupied by a
     different file or hard links are unsupported, publishes under a fresh
     unique pending filename instead of clobbering ``target_name``, without
-    the rows the file of that name holds already (see ``_shed_published``):
-    when it holds them all, that file is the one returned.
+    the rows the file of that name (or same-batch split siblings) holds
+    already (see ``_shed_published``): when they hold them all, that file is
+    the one returned.
     """
     dest = claim.parent
+    if cleanup_tag is None and _OUTBOX_RECOVERED_SUFFIX_RE.match(target_name) is not None:
+        shed_sibling = _shed_outbox_siblings(claim, dest, target_name)
+        if shed_sibling is not None:
+            return shed_sibling
     preferred = dest / target_name if _safe_name(target_name) else None
     if preferred is not None:
         try:
@@ -1742,6 +1902,9 @@ def _give_back(claim: Path, target_name: str, *, cleanup_tag: str | None = None)
                     pass
                 _spool._fsync_dir(dest)
                 return preferred
+        except FileNotFoundError:
+            if not os.path.lexists(claim):
+                raise
         except OSError as exc:
             if exc.errno not in _LINK_UNSUPPORTED_ERRNOS and os.name != "nt":
                 raise
@@ -1750,6 +1913,9 @@ def _give_back(claim: Path, target_name: str, *, cleanup_tag: str | None = None)
                     os.rename(str(claim), str(preferred))
                 except FileExistsError:
                     pass
+                except FileNotFoundError:
+                    if not os.path.lexists(claim):
+                        raise
                 else:
                     _spool._fsync_dir(dest)
                     return preferred
@@ -1760,19 +1926,35 @@ def _give_back(claim: Path, target_name: str, *, cleanup_tag: str | None = None)
                 pass
             _spool._fsync_dir(dest)
             return preferred
-        if cleanup_tag is None and _shed_published(claim, preferred):
+        if cleanup_tag is None and os.path.lexists(preferred) and _shed_published(claim, preferred):
             _spool._fsync_dir(dest)
             return preferred
-    for _ in range(8):
+        if cleanup_tag is None:
+            shed_sibling = _shed_outbox_siblings(claim, dest, target_name)
+            if shed_sibling is not None:
+                return shed_sibling
+    compact = 0
+    for _ in range(12):
         # In one step: a call stopped between a link and an unlink would leave the
         # claim and a file that nothing shows to be the same one.
-        fresh = dest / _fresh_recovered_name(target_name, cleanup_tag=cleanup_tag)
+        fresh = dest / _fresh_recovered_name(
+            target_name, cleanup_tag=cleanup_tag, compact=compact
+        )
         if os.path.lexists(fresh):
             continue
         try:
             os.rename(str(claim), str(fresh))
         except FileExistsError:
             continue
+        except FileNotFoundError:
+            if os.path.lexists(claim):
+                if cleanup_tag is not None and compact == 0:
+                    compact = 1
+                    continue
+                if cleanup_tag is None and compact < 2:
+                    compact += 1
+                    continue
+            raise
         _spool._fsync_dir(dest)
         return fresh
     raise OSError(errno.EEXIST, f"Could not restore claimed file: {claim}")
@@ -1806,7 +1988,12 @@ def _taken_again(claim: Path, final: Path) -> bool:
 
 
 def _rewrite_pending(
-    dest_dir: Path, filename: str, envelope: Mapping[str, Any], seen: bytes
+    dest_dir: Path,
+    filename: str,
+    envelope: Mapping[str, Any],
+    seen: bytes,
+    *,
+    before_replace: Callable[[], tuple[Path, bool]] | None = None,
 ) -> Path | None:
     """Write a pending file again under its name, if it still holds the bytes ``seen``.
 
@@ -1847,10 +2034,24 @@ def _rewrite_pending(
         if claimed_raw != seen or _taken_again(claim, final):
             _give_back(claim, filename)
             return None
+        split_created: Path | None = None
+        if before_replace is not None:
+            try:
+                split_path, created = before_replace()
+                if created:
+                    split_created = split_path
+            except BaseException:
+                _try_give_back(claim, filename)
+                raise
         assert staged is not None
         try:
             os.replace(str(staged), str(claim))
         except OSError:
+            if split_created is not None:
+                try:
+                    _unlink(split_created)
+                except OSError:
+                    pass
             _try_give_back(claim, filename)
             raise
         staged = None
@@ -1861,7 +2062,12 @@ def _rewrite_pending(
             except OSError:
                 pass
     published = _give_back(claim, filename)
-    if _spool._open_regular_nofollow_read(published) != content:
+    try:
+        if _spool._open_regular_nofollow_read(published) != content:
+            return None
+    except OSError as exc:
+        if _read_failure(exc) == "unreadable":
+            raise
         return None
     return published
 
@@ -2353,6 +2559,7 @@ class _Run:
                         if self.wake_at is not None
                         else self.monotonic() + HELD_RETRY_WAIT_S
                     ),
+                    did_work=self.did_work,
                 )
             record = self._read_state(
                 COMPLETED_FILENAME, "completed", COMPLETED_VERSION, _completed_problem
@@ -2365,6 +2572,7 @@ class _Run:
                         if self.wake_at is not None
                         else self.monotonic() + HELD_RETRY_WAIT_S
                     ),
+                    did_work=self.did_work,
                 )
             if record is not None:
                 self._index(record["batches"])
@@ -2737,57 +2945,159 @@ class _Run:
             loaded_any: set[str] = set()
             loaded_digests: dict[str, set[str]] = {}
             loaded_prefixes: dict[str, set[str]] = {}
+            loaded_non_meta_prefixes: dict[str, set[str]] = {}
+            loaded_metadata_only: set[str] = set()
+            loaded_metadata_only_at: dict[str, float] = {}
+            loaded_non_metadata_only_at: dict[str, float] = {}
+            loaded_file_hashes: set[tuple[str, str]] = set()
             seen_digest_prefixes: dict[tuple[str, str], set[str]] = {}
-            seen_legacy_prefixes: dict[str, set[str]] = {}
+            seen_legacy_file_prefixes: dict[tuple[str, str], set[str]] = {}
             aside: dict[str, list[_Aside]] = {}
             for batch in self.ended:  # oldest first
+                completed_at = float(batch["completed_at"])
                 for entry in batch["files"]:
                     ids = _split_ids(entry["row_ids"])
                     entry_digests = (
                         _split_digests(entry["row_digests"]) if "row_digests" in entry else None
                     )
                     entry_prefix = _outbox_batch_prefix(entry["name"])
+                    file_key = (entry["rows_sha256"], entry["row_ids"])
                     if entry_prefix is not None:
                         if entry_digests is None:
-                            for row_id in ids:
-                                seen_legacy_prefixes.setdefault(row_id, set()).add(entry_prefix)
+                            if batch["outcome"] != "uncertain":
+                                seen_legacy_file_prefixes.setdefault(file_key, set()).add(
+                                    entry_prefix
+                                )
                         else:
                             for row_id, digest in zip(ids, entry_digests):
                                 seen_digest_prefixes.setdefault((row_id, digest), set()).add(
                                     entry_prefix
                                 )
                     if batch["outcome"] == "loaded":
+                        loaded_file_hashes.add(file_key)
+                        legacy_prefixes = seen_legacy_file_prefixes.get(file_key)
+                        entry_meta_ids = (
+                            set(_split_ids(entry["metadata_only_ids"]))
+                            if "metadata_only_ids" in entry
+                            else set()
+                        )
+                        if entry_meta_ids:
+                            loaded_metadata_only.update(entry_meta_ids)
+                            for mid in entry_meta_ids:
+                                prev_at = loaded_metadata_only_at.get(mid)
+                                loaded_metadata_only_at[mid] = (
+                                    completed_at if prev_at is None else min(prev_at, completed_at)
+                                )
                         for idx, row_id in enumerate(ids):
                             if entry_digests is None:
                                 loaded_any.add(row_id)
                             else:
                                 digest = entry_digests[idx]
                                 loaded_digests.setdefault(row_id, set()).add(digest)
+                                row_prefixes = loaded_prefixes.setdefault(row_id, set())
                                 if entry_prefix is not None:
-                                    loaded_prefixes.setdefault(row_id, set()).add(entry_prefix)
+                                    row_prefixes.add(entry_prefix)
                                 prior = seen_digest_prefixes.get((row_id, digest))
                                 if prior:
-                                    loaded_prefixes.setdefault(row_id, set()).update(prior)
-                                legacy = seen_legacy_prefixes.get(row_id)
-                                if legacy:
-                                    loaded_prefixes.setdefault(row_id, set()).update(legacy)
+                                    row_prefixes.update(prior)
+                                if legacy_prefixes:
+                                    row_prefixes.update(legacy_prefixes)
+                                if row_id not in entry_meta_ids:
+                                    prev_at = loaded_non_metadata_only_at.get(row_id)
+                                    loaded_non_metadata_only_at[row_id] = (
+                                        completed_at
+                                        if prev_at is None
+                                        else min(prev_at, completed_at)
+                                    )
+                                    non_meta_prefixes = loaded_non_meta_prefixes.setdefault(
+                                        row_id, set()
+                                    )
+                                    if entry_prefix is not None:
+                                        non_meta_prefixes.add(entry_prefix)
+                                    if prior:
+                                        non_meta_prefixes.update(prior)
+                                    if legacy_prefixes:
+                                        non_meta_prefixes.update(legacy_prefixes)
                         continue
                     for row_id, found in _asides(batch, entry).items():
                         aside.setdefault(row_id, []).append(found)
 
             def is_over(row_id: str, found: _Aside) -> bool:
-                if row_id in loaded_any or (
-                    found.prefix is not None and found.prefix in loaded_prefixes.get(row_id, ())
-                ):
+                if row_id in loaded_any:
                     return True
                 if found.digests is None:
                     return row_id in loaded_digests and found.batch["outcome"] != "uncertain"
                 return found.digests <= loaded_digests.get(row_id, set())
 
+            blocked_prefixes: dict[str, set[str]] = {}
+            for row_id, founds in aside.items():
+                for found in founds:
+                    if found.prefix is None or row_id in loaded_any:
+                        continue
+                    if found.digests is None:
+                        file_key = (found.entry["rows_sha256"], found.entry["row_ids"])
+                        if found.batch["outcome"] == "uncertain" or (
+                            file_key not in loaded_file_hashes
+                        ):
+                            blocked_prefixes.setdefault(row_id, set()).add(found.prefix)
+                    elif not (found.digests <= loaded_digests.get(row_id, set())):
+                        blocked_prefixes.setdefault(row_id, set()).add(found.prefix)
+            for row_id, blocked in blocked_prefixes.items():
+                prefixes = loaded_prefixes.get(row_id)
+                if prefixes:
+                    prefixes.difference_update(blocked)
+                non_meta_prefixes = loaded_non_meta_prefixes.get(row_id)
+                if non_meta_prefixes:
+                    non_meta_prefixes.difference_update(blocked)
+
+            loaded_outbox_ids = {
+                row_id for row_id, prefixes in loaded_prefixes.items() if prefixes
+            }
+            loaded_non_metadata_only_outbox_ids = {
+                row_id for row_id, prefixes in loaded_non_meta_prefixes.items() if prefixes
+            }
             for row_id, founds in list(aside.items()):
                 aside[row_id] = [found for found in founds if not is_over(row_id, found)]
-            self.ended_rows = _ListedRows(loaded_any, loaded_digests, loaded_prefixes, aside)
+            self.ended_rows = _ListedRows(
+                loaded_any,
+                loaded_digests,
+                loaded_prefixes,
+                aside,
+                loaded_metadata_only=loaded_metadata_only,
+                loaded_outbox_ids=loaded_outbox_ids,
+                blocked_prefixes=blocked_prefixes,
+                loaded_metadata_only_at=loaded_metadata_only_at,
+                loaded_non_metadata_only_at=loaded_non_metadata_only_at,
+                loaded_non_metadata_only_outbox_ids=loaded_non_metadata_only_outbox_ids,
+            )
         return self.ended_rows
+
+    @staticmethod
+    def _matches_unresolved_aside(
+        row_id: str,
+        line: bytes | None,
+        pending_prefix: str | None,
+        envelope: Mapping[str, Any] | None,
+        listed: _ListedRows,
+    ) -> bool:
+        """Whether a pending row matches or authorizes any unresolved aside entry for ``row_id``."""
+        founds = listed.aside.get(row_id)
+        if not founds:
+            return False
+        digest = _row_digest(line) if line is not None else None
+        sources = _envelope_replay_sources(envelope) if envelope is not None else ()
+        for found in founds:
+            if digest is not None and found.digests is not None and digest in found.digests:
+                return True
+            if found.digests is None and found.lists(line, pending_prefix):
+                return True
+            if envelope is not None:
+                if found.batch["outcome"] == "uncertain":
+                    if _authorizes_uncertain(envelope, found.batch, found.entry):
+                        return True
+                elif any(_is_dead_letter_copy_name(source, found.entry) for source in sources):
+                    return True
+        return False
 
     @staticmethod
     def _is_loaded(
@@ -2795,6 +3105,10 @@ class _Run:
         line: bytes | None,
         pending_prefix: str | None,
         listed: _ListedRows,
+        *,
+        row: Any = None,
+        on_purpose: bool = False,
+        envelope: Mapping[str, Any] | None = None,
     ) -> bool:
         """Whether ``row_id`` from a pending file is already loaded under B-stem rules."""
         if not row_id:
@@ -2803,8 +3117,41 @@ class _Run:
             return True
         if line is not None and _row_digest(line) in listed.loaded_digests.get(row_id, ()):
             return True
-        if pending_prefix is not None and pending_prefix in listed.loaded_prefixes.get(row_id, ()):
+        if (
+            line is None
+            and pending_prefix is not None
+            and pending_prefix in listed.loaded_prefixes.get(row_id, ())
+        ):
             return True
+        if _Run._matches_unresolved_aside(row_id, line, pending_prefix, envelope, listed):
+            return False
+        pm = _row_privacy_mode(row)
+        outbox_allowed = (
+            pending_prefix is not None
+            and pending_prefix not in listed.blocked_prefixes.get(row_id, ())
+        )
+        quarantined_at = envelope.get("quarantined_at") if envelope is not None else None
+        has_quarantined_at = _is_finite(quarantined_at)
+        if row_id in listed.loaded_metadata_only and pm != "metadata_only":
+            loaded_at = listed.loaded_metadata_only_at.get(row_id)
+            on_purpose_allowed = on_purpose and not (
+                has_quarantined_at and loaded_at is not None and quarantined_at > loaded_at
+            )
+            if on_purpose_allowed or outbox_allowed:
+                return True
+        if pm == "metadata_only":
+            loaded_at = listed.loaded_non_metadata_only_at.get(row_id)
+            on_purpose_allowed = (
+                on_purpose
+                and row_id in listed.loaded_non_metadata_only_at
+                and not (
+                    has_quarantined_at and loaded_at is not None and quarantined_at > loaded_at
+                )
+            )
+            if on_purpose_allowed or (
+                outbox_allowed and row_id in listed.loaded_non_metadata_only_outbox_ids
+            ):
+                return True
         return False
 
     def _set_aside_by(
@@ -3019,7 +3366,15 @@ class _Run:
         places: dict[tuple[int, bool], dict[str, set[bytes]]] = {}  # see _places
         skipped_loaded = 0
         for at, row_id in enumerate(ids):
-            if self._is_loaded(row_id, lines[at], pending_prefix, listed):
+            if self._is_loaded(
+                row_id,
+                lines[at],
+                pending_prefix,
+                listed,
+                row=rows[at],
+                on_purpose=on_purpose,
+                envelope=envelope,
+            ):
                 skipped_loaded += 1
                 continue
             by = self._set_aside_by(row_id, lines[at], pending_prefix)
@@ -3027,8 +3382,38 @@ class _Run:
                 keep.append(at)  # in no batch, or another version of a row that failed
                 continue
             found, same = by
+
+            def _unauthorized_uncertain_blocker(
+                row_text: bytes,
+            ) -> tuple[bool, _Aside | None]:
+                blocking_cand: _Aside | None = None
+                for cand in reversed(listed.aside.get(row_id, ())):
+                    if cand.batch["outcome"] != "uncertain":
+                        continue
+                    if _authorizes_uncertain(envelope, cand.batch, cand.entry):
+                        continue
+                    where_cand = (id(cand.entry), False)
+                    if where_cand not in places:
+                        places[where_cand] = self._places(
+                            cand.batch, cand.entry, destination, pending=False
+                        )
+                    held_cand = places[where_cand].get(row_id, set())
+                    if row_text in held_cand:
+                        return True, None
+                    if blocking_cand is None and (held_cand or cand.late):
+                        blocking_cand = cand
+                return False, blocking_cand
+
             if found.batch["outcome"] != "uncertain":
                 if on_purpose:
+                    already_held, blocking = _unauthorized_uncertain_blocker(
+                        _row_text(rows[at], lines[at])
+                    )
+                    if already_held:
+                        continue
+                    if blocking is not None:
+                        follow.append(_Turned(row_id, rows[at], lines[at], blocking, joins=False))
+                        continue
                     keep.append(at)
                 continue
             if any(
@@ -3036,6 +3421,14 @@ class _Run:
                 for each in ([found] if same else listed.aside[row_id])
                 if each.batch["outcome"] == "uncertain"
             ):
+                already_held, blocking = _unauthorized_uncertain_blocker(
+                    _row_text(rows[at], lines[at])
+                )
+                if already_held:
+                    continue
+                if blocking is not None:
+                    follow.append(_Turned(row_id, rows[at], lines[at], blocking, joins=False))
+                    continue
                 keep.append(at)
                 continue
             turned = _Turned(row_id, rows[at], lines[at], found)
@@ -3056,28 +3449,89 @@ class _Run:
                 # dealt with, but one that another version has the place of is kept.
                 if on_purpose or (held and not found.shares_batch(pending_prefix)):
                     follow.append(dataclasses.replace(turned, again=not held, joins=not held))
-            elif held or found.late or lines[at] is None:
-                follow.append(dataclasses.replace(turned, joins=False))
             else:
-                keep.append(at)  # the uncertain row was dealt with: this version is a new row
+                blocking_cand: _Aside | None = None
+                already_held = False
+                for cand in reversed(listed.aside.get(row_id, ())):
+                    if cand.batch["outcome"] != "uncertain":
+                        continue
+                    where_cand = (id(cand.entry), True)
+                    if where_cand not in places:
+                        places[where_cand] = self._places(
+                            cand.batch, cand.entry, destination, pending=True
+                        )
+                    held_cand = places[where_cand].get(row_id, set())
+                    if turned.text in held_cand:
+                        already_held = True
+                        break
+                    if blocking_cand is None and (held_cand or cand.late or lines[at] is None):
+                        blocking_cand = cand
+                if already_held:
+                    continue
+                if blocking_cand is not None:
+                    follow.append(dataclasses.replace(turned, found=blocking_cand, joins=False))
+                else:
+                    keep.append(at)  # every uncertain row was dealt with: this version is a new row
+        overflow: list[int] = []
         if sealing and _loadable([lines[at] for at in keep]):
-            seen: set[str] = set()  # the ids of the rows kept so far
+            seen_ids: set[str] = set()  # the ids of the rows kept so far
+            seen_keys: set[tuple[str, str]] = set()
             once: list[int] = []
             for at in keep:
-                if ids[at] not in seen:
-                    seen.add(ids[at])
+                row_id = ids[at]
+                line = lines[at]
+                assert line is not None
+                key = (row_id, _row_digest(line))
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                if not row_id or row_id not in seen_ids:
+                    if row_id:
+                        seen_ids.add(row_id)
                     once.append(at)
+                else:
+                    overflow.append(at)
             keep = once
         if len(keep) == len(rows):
             return path, rows, lines, ids
         followed = 0
         if follow:
             followed = self._follow(envelope, destination, follow)
+        split_written: list[Path] = []
+        create_split: Callable[[], tuple[Path, bool]] | None = None
+        if overflow:
+            try:
+                src_st = os.lstat(path)
+            except FileNotFoundError:
+                return self._changed()
+            except OSError:
+                src_st = None
+            overflow_rows = [rows[at] for at in overflow]
+
+            def _create_split() -> tuple[Path, bool]:
+                split_path, created = self._write_split_pending(
+                    path, envelope, overflow_rows, src_st
+                )
+                split_written.append(split_path)
+                return split_path, created
+
+            create_split = _create_split
         stays = bool(envelope.get("pending_dead_letters"))
         left = [rows[at] for at in keep]
         published_path = path
         if keep or stays:
-            published = _rewrite_pending(self.dest, path.name, dict(envelope, rows=left), raw)
+            if create_split is not None:
+                published = _rewrite_pending(
+                    self.dest,
+                    path.name,
+                    dict(envelope, rows=left),
+                    raw,
+                    before_replace=create_split,
+                )
+            else:
+                published = _rewrite_pending(self.dest, path.name, dict(envelope, rows=left), raw)
+            if split_written:
+                self._note_restored(split_written[0])
             if published is None:
                 return self._changed()
             published_path = published
@@ -3124,7 +3578,9 @@ class _Run:
             self.gone.add(path.name)
             self._count("files_already_handled", 1)
         # ``followed`` can be more than the rows of this file: see _follow.
-        self._count("rows_already_handled", max(0, len(rows) - len(keep) - followed))
+        self._count(
+            "rows_already_handled", max(0, len(rows) - len(keep) - followed - len(overflow))
+        )
         if skipped_loaded:
             self._count("rows_already_loaded", skipped_loaded)
             self.rows_already_loaded += skipped_loaded
@@ -3134,6 +3590,102 @@ class _Run:
         if not keep and not stays:
             return None
         return published_path, left, [lines[at] for at in keep], [ids[at] for at in keep]
+
+    def _write_split_pending(
+        self,
+        path: Path,
+        envelope: Mapping[str, Any],
+        overflow_rows: list[Any],
+        st: os.stat_result | None,
+    ) -> tuple[Path, bool]:
+        """Write distinct-digest overflow rows into a deterministic pending sibling file.
+
+        Returns ``(split_path, created)`` where ``created`` is ``False`` if an
+        identical file already existed at ``split_path``.
+        """
+        _spool.ensure_secure_dir(self.dest, root_boundary=self.dest)
+        split_env = {k: v for k, v in envelope.items() if k != "pending_dead_letters"}
+        split_env["rows"] = overflow_rows
+        payload = _envelope_bytes(split_env)
+        digest = hashlib.sha256(payload).hexdigest()
+        on_purpose = "replayed_from" in envelope or "quarantined_at" in envelope
+        outbox_prefix = _outbox_batch_prefix(path.name)
+        is_replay = on_purpose or (outbox_prefix is None and path.name.startswith(_REPLAY_PREFIX))
+        if is_replay:
+            candidates = [
+                f"{_REPLAY_PREFIX}s-{digest[:16]}.json",
+                f"{_REPLAY_PREFIX}s-{digest[:8]}.json",
+                f"{_REPLAY_PREFIX}s-{digest[:4]}.json",
+            ]
+        elif outbox_prefix is not None:
+            candidates = [
+                f"{outbox_prefix}-s{digest[:16]}.json",
+                f"{outbox_prefix}-s{digest[:8]}.json",
+                f"{outbox_prefix}-s{digest[:4]}.json",
+                f"s-{digest[:8]}.json",
+                f"s-{digest[:4]}.json",
+            ]
+        else:
+            candidates = [
+                f"s-{digest[:16]}.json",
+                f"s-{digest[:8]}.json",
+                f"s-{digest[:4]}.json",
+            ]
+        for name in candidates:
+            target = self.dest / name
+            if os.path.lexists(target):
+                try:
+                    if _spool._open_regular_nofollow_read(target) == payload:
+                        return target, False
+                except OSError:
+                    pass
+                continue
+            try:
+                _spool._write_bytes_atomic(self.dest, name, payload)
+            except FileNotFoundError:
+                if os.path.lexists(self.dest):
+                    continue
+                raise
+            if st is not None:
+                try:
+                    os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+                except OSError:
+                    pass
+            return target, True
+        for _ in range(8):
+            if is_replay:
+                random_names: tuple[str, ...] = (
+                    f"{_REPLAY_PREFIX}s-{secrets.token_hex(4)}.json",
+                    f"{_REPLAY_PREFIX}s-{secrets.token_hex(2)}.json",
+                )
+            elif outbox_prefix is not None:
+                random_names = (
+                    f"{outbox_prefix}-s{secrets.token_hex(4)}.json",
+                    f"s-{secrets.token_hex(4)}.json",
+                    f"s-{secrets.token_hex(2)}.json",
+                )
+            else:
+                random_names = (
+                    f"s-{secrets.token_hex(4)}.json",
+                    f"s-{secrets.token_hex(2)}.json",
+                )
+            for name in random_names:
+                target = self.dest / name
+                if os.path.lexists(target):
+                    continue
+                try:
+                    _spool._write_bytes_atomic(self.dest, name, payload)
+                except FileNotFoundError:
+                    if os.path.lexists(self.dest):
+                        continue
+                    raise
+                if st is not None:
+                    try:
+                        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    except OSError:
+                        pass
+                return target, True
+        raise OSError(errno.EEXIST, f"Could not write split pending file for {path}")
 
     def _follow(
         self,
@@ -3236,30 +3788,48 @@ class _Run:
         ``OSError`` as ``_places`` does, or when the file cannot be written.
         """
         held = self._places(batch, entry, destination)
-        rest = {
-            turned.text: turned.row
-            for turned in rows
-            if turned.text not in held.get(turned.row_id, ())
-        }
-        if not rest:
+        layers: list[list[tuple[str, bytes, Any]]] = []
+        layer_ids: list[set[str]] = []
+        seen_texts: set[bytes] = set()
+        for turned in rows:
+            text = turned.text
+            if text in held.get(turned.row_id, ()) or text in seen_texts:
+                continue
+            seen_texts.add(text)
+            placed = False
+            for idx, used_ids in enumerate(layer_ids):
+                if not turned.row_id or turned.row_id not in used_ids:
+                    layers[idx].append((turned.row_id, text, turned.row))
+                    if turned.row_id:
+                        used_ids.add(turned.row_id)
+                    placed = True
+                    break
+            if not placed:
+                layers.append([(turned.row_id, text, turned.row)])
+                layer_ids.append({turned.row_id} if turned.row_id else set())
+        if not layers:
             return 0
-        part = {
-            "name": entry["name"], "rows_sha256": hashlib.sha256(b"".join(rest)).hexdigest()
-        }
         reason = (
             f"load_job_outcome_unknown: job {m['job_id']} may have loaded another version of "
             "these rows; check the job before a replay"
         )
         folder = uncertain_dir(self.dest)
         _spool.ensure_secure_dir(folder, root_boundary=self.dest)
-        _write_uncertain(
-            folder,
-            # No listed file has a NUL in its name: this is the name of no copy of one.
-            _uncertain_name(dict(part, name=entry["name"] + "\0other"), m["job_id"]),
-            _uncertain_envelope(envelope, list(rest.values()), reason, self.now(), m, part),
-        )
+        for layer in layers:
+            part = {
+                "name": entry["name"],
+                "rows_sha256": hashlib.sha256(b"".join(text for _, text, _ in layer)).hexdigest(),
+            }
+            _write_uncertain(
+                folder,
+                # No listed file has a NUL in its name: this is the name of no copy of one.
+                _uncertain_name(dict(part, name=entry["name"] + "\0other"), m["job_id"]),
+                _uncertain_envelope(
+                    envelope, [row for _, _, row in layer], reason, self.now(), m, part
+                ),
+            )
         self.did_work = True
-        return len(rest)
+        return len(seen_texts)
 
     def _list_copied(self, entry: Mapping[str, Any], copied: str) -> int:
         """List rows of a file of an ended uncertain batch as copied; returns how many more.
@@ -3554,6 +4124,8 @@ class _Run:
             listed = {key: e[key] for key in ("name", "rows_sha256", "rows", "row_ids")}
             if "row_digests" in e:
                 listed["row_digests"] = e["row_digests"]
+            if "metadata_only_ids" in e:
+                listed["metadata_only_ids"] = e["metadata_only_ids"]
             if "copied" in e:
                 listed["copied"] = e["copied"]
             batch["files"].append(listed)
@@ -3661,13 +4233,14 @@ class _Run:
         size = 0
         taken: set[str] = set()  # the ids of the rows in ``batch``
         for index, path in enumerate(todo):
-            item = self._inspect(path)
+            expected_destination = batch[0].destination if batch else None
+            item = self._inspect(path, expected_destination=expected_destination)
             if self.stop_sealing:
                 return [], False, []
-            if item is None:
+            if item is _DEFERRED:
+                rest.append(path)
                 continue
-            if batch and item.destination != batch[0].destination:
-                rest.append(item.path)
+            if item is None:
                 continue
             ids = _split_ids(item.row_ids)
             if any(row_id in taken for row_id in ids):
@@ -3686,7 +4259,12 @@ class _Run:
     def _delegate(self, path: Path) -> None:
         self.delegated[path.name] = path
 
-    def _inspect(self, path: Path) -> _Item | None:
+    def _inspect(
+        self,
+        path: Path,
+        *,
+        expected_destination: tuple[str, str, str, bool, int | None] | None = None,
+    ) -> Any:
         """Read one candidate; delegate it if a load job should not carry it.
 
         The rows the record of ended batches lists are taken out of it first,
@@ -3733,6 +4311,8 @@ class _Run:
         if destination is None:
             self._delegate(path)
             return None
+        if expected_destination is not None and destination != expected_destination:
+            return _DEFERRED
         kept = self._screen(path, raw, envelope, destination, sealing=True)
         if kept is None:
             return None  # no row is left to send, or the next call reads the file again
@@ -3743,7 +4323,14 @@ class _Run:
         part = b"".join(lines)
         digest = hashlib.sha256(part).hexdigest()
         row_digests = "".join(_row_digest(line) for line in lines if line is not None)
-        return _Item(actual_path, destination, digest, len(rows), part, "".join(ids), row_digests)
+        meta_ids = "".join(
+            row_id
+            for row, row_id in zip(rows, ids)
+            if row_id and _row_privacy_mode(row) == "metadata_only"
+        )
+        return _Item(
+            actual_path, destination, digest, len(rows), part, "".join(ids), row_digests, meta_ids
+        )
 
     def _write_seal(self, batch: list[_Item]) -> Any:
         """Write the manifest of ``batch`` and return it.
@@ -3788,6 +4375,11 @@ class _Run:
                     "rows": item.rows,
                     "row_ids": item.row_ids,
                     "row_digests": item.row_digests,
+                    **(
+                        {"metadata_only_ids": item.metadata_only_ids}
+                        if item.metadata_only_ids
+                        else {}
+                    ),
                 }
                 for item in batch
             ],
@@ -4761,7 +5353,9 @@ class _Run:
             for row, line, row_id in zip(rows, lines, _row_ids(destination, rows, lines)):
                 if row_id not in wanted:
                     continue
-                if self._is_loaded(row_id, line, pending_prefix, listed):
+                if self._is_loaded(
+                    row_id, line, pending_prefix, listed, row=row, envelope=envelope
+                ):
                     continue
                 if not any(found.has_place_for(line, pending_prefix) for found in wanted[row_id]):
                     continue  # another version: not the row this batch was sealed with

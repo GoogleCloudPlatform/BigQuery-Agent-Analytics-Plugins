@@ -22,6 +22,7 @@ injected fakes: no test sleeps, and none asserts on elapsed time.
 
 from __future__ import annotations
 
+import atexit
 import collections
 import contextlib
 import dataclasses
@@ -54,6 +55,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 import batch_exporter  # noqa: E402
 import bigquery_rest  # noqa: E402
 import drainer  # noqa: E402
+import sanitize  # noqa: E402
 import schema  # noqa: E402
 import spool  # noqa: E402
 import state  # noqa: E402
@@ -280,6 +282,8 @@ class _FakeJobs:
         fake = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            disable_nagle_algorithm = True
+
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 pass
 
@@ -301,7 +305,7 @@ class _FakeJobs:
         self.port = self.httpd.server_address[1]
         self.origin = f"http://127.0.0.1:{self.port}"
         self.thread = threading.Thread(
-            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
         )
         self.thread.start()
 
@@ -374,6 +378,67 @@ class _FakeJobs:
             handler.end_headers()
             return
         self._reply(handler, status, payload)
+
+    def dispatch(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Any = None,
+        body: bytes | None = None,
+    ) -> bigquery_rest.HttpResponse:
+        """In-process equivalent of ``_serve`` avoiding loopback sockets and threads."""
+        split = urlsplit(url)
+        raw_body = body or b""
+        hdrs: dict[str, list[str]] = {}
+        for name, value in (headers or {}).items():
+            hdrs.setdefault(name.lower(), []).append(value)
+        route, match = "other", None
+        for route_method, name, pattern in _ROUTES:
+            found = pattern.fullmatch(split.path)
+            if found and route_method == method.upper():
+                route, match = name, found
+                break
+        record: dict[str, Any] = {
+            "method": method.upper(),
+            "path": split.path,
+            "query": parse_qs(split.query),
+            "headers": hdrs,
+            "body": raw_body,
+            "route": route,
+        }
+        if route == "upload":
+            record["upload"] = _parse_upload((hdrs.get("content-type") or [""])[0], raw_body)
+        with self.lock:
+            self.requests.append(record)
+            queue = self.faults.get(route)
+            fault = queue.pop(0) if queue else None
+            if fault is None or fault[0] == "drop":
+                status, payload = self._process(route, match, record)
+            elif fault[0] == "status":
+                status, payload = fault[1], fault[2]
+            else:
+                status, payload = 302, fault[1]
+        if fault is not None and fault[0] == "drop":
+            raise bigquery_rest.TransportError("Remote end closed connection without response")
+        if fault is not None and fault[0] == "redirect":
+            return bigquery_rest.HttpResponse(
+                status=302, text="", headers={"location": str(payload), "content-length": "0"}
+            )
+        if isinstance(payload, (dict, list)):
+            text = json.dumps(payload)
+            content_type = "application/json; charset=UTF-8"
+        else:
+            text = str(payload)
+            content_type = "text/html; charset=UTF-8"
+        return bigquery_rest.HttpResponse(
+            status=status,
+            text=text,
+            headers={
+                "content-type": content_type,
+                "content-length": str(len(text.encode("utf-8"))),
+            },
+        )
 
     @staticmethod
     def _reply(handler: Any, status: int, payload: Any) -> None:
@@ -512,22 +577,83 @@ class _IoTap:
         self.target = None
 
 
+_MODULE_SERVER: _FakeJobs | None = None
+
+
+def _get_module_server() -> _FakeJobs:
+    global _MODULE_SERVER
+    if _MODULE_SERVER is None:
+        _MODULE_SERVER = _FakeJobs()
+    return _MODULE_SERVER
+
+
+def _close_module_server() -> None:
+    global _MODULE_SERVER
+    server = _MODULE_SERVER
+    _MODULE_SERVER = None
+    if server is not None:
+        server.close()
+
+
+atexit.register(_close_module_server)
+
+
+def tearDownModule() -> None:  # noqa: N802
+    _close_module_server()
+
+
 class _ExporterTestBase(unittest.TestCase):
     """A destination directory, a fake BigQuery, a fake clock and a client."""
 
     _shared_server: _FakeJobs | None = None
+    _use_real_http: bool = False
 
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
-        cls._shared_server = _FakeJobs()
+        server = _get_module_server()
+        cls._shared_server = server
+        # Throwaway tempdirs in unit tests do not need hardware disk barriers; skipping
+        # per-write fsync keeps CI well within runner time limits on virtualized disks.
+        for target, attr in ((os, "fsync"), (spool, "_fsync_dir")):
+            patcher = mock.patch.object(target, attr, lambda *_args, **_kwargs: None)
+            patcher.start()
+            cls.addClassCleanup(patcher.stop)
+        if not cls._use_real_http:
+            real_http_request = bigquery_rest.http_request
+            origin_prefix = server.origin + "/"
+
+            def fast_http_request(
+                method: str,
+                url: str,
+                *,
+                headers: Any = None,
+                body: bytes | None = None,
+                timeout_s: float = bigquery_rest.DEFAULT_HTTP_TIMEOUT_S,
+                per_op_timeout_s: float | None = None,
+                ssl_context: Any = None,
+                max_response_bytes: int = bigquery_rest.MAX_RESPONSE_BYTES,
+            ) -> bigquery_rest.HttpResponse:
+                if url.startswith(origin_prefix):
+                    return server.dispatch(method, url, headers=headers, body=body)
+                return real_http_request(
+                    method,
+                    url,
+                    headers=headers,
+                    body=body,
+                    timeout_s=timeout_s,
+                    per_op_timeout_s=per_op_timeout_s,
+                    ssl_context=ssl_context,
+                    max_response_bytes=max_response_bytes,
+                )
+
+            http_patcher = mock.patch.object(bigquery_rest, "http_request", fast_http_request)
+            http_patcher.start()
+            cls.addClassCleanup(http_patcher.stop)
 
     @classmethod
     def tearDownClass(cls) -> None:
-        server = cls._shared_server
         cls._shared_server = None
-        if server is not None:
-            server.close()
         super().tearDownClass()
 
     def setUp(self) -> None:
@@ -1357,6 +1483,8 @@ class PureHelperTest(unittest.TestCase):
 
 class WireTest(_ExporterTestBase):
     """T1: the requests on the wire, byte for byte."""
+
+    _use_real_http = True
 
     def test_t1_upload_request_line_headers_and_body(self) -> None:
         self._envelope("a.json", [_row("a-0")])
@@ -2414,6 +2542,8 @@ class FailureTest(_ExporterTestBase):
 
 class OriginTest(_ExporterTestBase):
     """T15: where requests go, redirects and the job project."""
+
+    _use_real_http = True
 
     def _assert_refused(self, result: Any) -> None:
         self.assertEqual(self.server.requests, [])
@@ -4350,6 +4480,8 @@ class SeenJobTest(_ExporterTestBase):
 
 class DeadlineTest(_ExporterTestBase):
     """T30: no request, poll sleep or table create goes past the caller's deadline."""
+
+    _use_real_http = True
 
     def _http_calls(self) -> list[dict[str, Any]]:
         """Records the method and the keyword arguments of every HTTP request."""
@@ -6749,7 +6881,7 @@ class UncertainTest(_ExporterTestBase):
         as it was sealed: the manifest and the file are written here as that
         version left them.
         """
-        self._envelope("a.json", rows)
+        self._envelope("a.json", rows[:1])
         self._until_the_last_call()
         manifest = self._manifest()
         manifest["files"] = self._listed(rows)
@@ -8796,7 +8928,11 @@ class ScreeningTest(_ExporterTestBase):
         self.assertEqual(self._run(force=True), _DONE)
         # Written again from the same outbox batch after the privacy mode changed:
         # the same event, other content.
-        redacted = _row("a-0", content=json.dumps({"text": "[redacted]"}))
+        redacted = _row(
+            "a-0",
+            content=json.dumps({"text": "[redacted]"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
         self._envelope(f"{bid}-b001-{'1' * 16}.json", [redacted, _row("n-0")])
         self.assertEqual(self._run(force=True), _DONE)
         self.assertEqual(self._handled(), (1, 0))
@@ -9659,8 +9795,8 @@ class RowTwiceTest(_ExporterTestBase):
             return [row["span_id"][0] for row in self.server.table]
 
     def test_t43_a_row_that_a_file_holds_twice_is_sealed_and_loaded_once(self) -> None:
-        first, second = self._twice()
-        rows = [first, second, _row("a-1"), first]
+        first = _row("a-0")
+        rows = [first, first, _row("a-1"), first]
         x = self._envelope("a.json", rows, attempts=0, note="kept")
         before = json.loads(x.read_bytes())
         result = self._run(deadline_in=10)  # sealed, with too little time left to upload
@@ -9698,7 +9834,7 @@ class RowTwiceTest(_ExporterTestBase):
         self.assertEqual(self._spans(), ["1", "2"])
 
     def test_t43_a_file_that_is_sent_on_purpose_holds_a_row_once_as_well(self) -> None:
-        first, second = self._twice()
+        second = _row("a-0", span_id="2" * 16)
         cases = {
             "a replay": {"replayed_from": "dl-0.json"},
             "a dead-letter file put back by hand": {"quarantined_at": 5.0},
@@ -9706,11 +9842,86 @@ class RowTwiceTest(_ExporterTestBase):
         for name, extra in cases.items():
             with self.subTest(name):
                 self._fresh()
-                self._envelope("a.json", [second, first], **extra)
+                self._envelope("a.json", [second, second], **extra)
                 self.server.reply_done = True
                 self.assertEqual(self._run(force=True), _DONE)
                 self.assertEqual(self._handled(), (1, 0))
                 self.assertEqual(self._spans(), ["2"])
+
+    def test_t43_distinct_digest_versions_in_same_pending_file_split_and_both_load(self) -> None:
+        first, second = self._twice()
+        third = _row("a-0", span_id="3" * 16)
+
+        with self.subTest("ordinary_file_two_versions_and_exact_dup"):
+            self._fresh()
+            x = self._envelope("a.json", [first, second, _row("a-1"), first], attempts=0, note="k")
+            before = json.loads(x.read_bytes())
+            res = self._run(deadline_in=10)
+            self.assertEqual(res.held, frozenset({"a.json"}))
+            # Only the identical duplicate of first was dropped; second was split out.
+            self.assertEqual(self._handled(), (1, 0))
+            kept = [first, _row("a-1")]
+            self.assertEqual(json.loads(x.read_bytes()), dict(before, rows=kept))
+            self.assertEqual(len(self._pending_names()), 2)
+            self.server.reply_done = True
+            self._until_quiet()
+            self.assertEqual(self._upload_rows(), [["a-0", "a-1"], ["a-0"]])
+            self.assertEqual(self._spans(), ["b", "b", "2"])
+            self.assertEqual(self._pending_names(), [])
+
+        with self.subTest("three_distinct_versions_all_load_in_order"):
+            self._fresh()
+            self._envelope("a.json", [first, second, third])
+            self.server.reply_done = True
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(self._handled(), (0, 0))
+            self.assertEqual(self._upload_rows(), [["a-0"], ["a-0"], ["a-0"]])
+            self.assertEqual(self._spans(), ["b", "2", "3"])
+            self.assertEqual(self._pending_names(), [])
+
+        with self.subTest("replay_with_two_distinct_versions_loads_both"):
+            self._fresh()
+            self._envelope(
+                "replay-0.json",
+                [second, first],
+                replayed_from="dl-0.json",
+            )
+            self.server.reply_done = True
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(self._handled(), (0, 0))
+            self.assertEqual(self._upload_rows(), [["a-0"], ["a-0"]])
+            self.assertEqual(self._spans(), ["2", "b"])
+            self.assertEqual(self._pending_names(), [])
+
+        with self.subTest("crash_between_split_write_and_rewrite_is_idempotent"):
+            self._fresh()
+            self._envelope("a.json", [first, second])
+            real_rewrite = batch_exporter._rewrite_pending
+            crashed = {"count": 0}
+
+            def crash_twice(*args: Any, **kwargs: Any) -> Any:
+                if crashed["count"] < 2:
+                    crashed["count"] += 1
+                    before_replace = kwargs.get("before_replace")
+                    if before_replace is not None:
+                        before_replace()
+                    raise _Crash("crash after split write")
+                return real_rewrite(*args, **kwargs)
+
+            with mock.patch.object(batch_exporter, "_rewrite_pending", side_effect=crash_twice):
+                with self.assertRaises(_Crash):
+                    self._run(force=True)
+                after_first = self._pending_names()
+                self.assertEqual(len(after_first), 2)
+                with self.assertRaises(_Crash):
+                    self._run(force=True)
+                self.assertEqual(self._pending_names(), after_first)
+            self.assertEqual(crashed["count"], 2)
+            self.server.reply_done = True
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(self._upload_rows(), [["a-0"], ["a-0"]])
+            self.assertEqual(self._spans(), ["b", "2"])
+            self.assertEqual(self._pending_names(), [])
 
     def test_t43_a_file_that_insert_all_takes_is_left_as_it_is(self) -> None:
         first, second = self._twice()
@@ -9770,8 +9981,8 @@ class RowTwiceTest(_ExporterTestBase):
                 self.assertEqual(self.server.requests, [])
 
     def test_t45_a_file_too_large_for_one_load_job_keeps_each_row(self) -> None:
-        first, second = self._twice()
-        size = sum(len(batch_exporter.ndjson_line(row)) for row in (first, second))
+        first = _row("a-0")
+        size = sum(len(batch_exporter.ndjson_line(row)) for row in (first, first))
         cases = {
             # the most bytes one load job takes, and whether it carries the file
             "one byte too large": (size - 1, False),
@@ -9780,13 +9991,13 @@ class RowTwiceTest(_ExporterTestBase):
         for name, (limit, carried) in cases.items():
             with self.subTest(name):
                 self._fresh()
-                x = self._envelope("a.json", [first, second])
+                x = self._envelope("a.json", [first, first])
                 before = x.read_bytes()
                 self.server.reply_done = True
                 with mock.patch.object(batch_exporter, "HARD_MAX_BYTES", limit):
                     result = self._run(force=True)
                 if carried:
-                    # One job carries both rows, and must not load the event twice.
+                    # One job carries both rows, and must not load the identical event twice.
                     self.assertEqual(result, _DONE)
                     self.assertEqual(self._handled(), (1, 0))
                     self.assertEqual(self._spans(), ["b"])
@@ -9800,17 +10011,17 @@ class RowTwiceTest(_ExporterTestBase):
     def test_t45_a_listed_row_no_load_job_carries_leaves_before_the_rows_are_counted(
         self,
     ) -> None:
-        first, second = self._twice()
+        first = _row("a-0")
         bid = "20261230T050000Z-twice"
         self._envelope(f"{bid}-b000-{'0' * 16}.json", [_row("p-0")])
         self.server.reply_done = True
         self.assertEqual(self._run(), _DONE)
         # The record lists p-0 from the same outbox batch as loaded: it is taken out in
-        # any form. One load job carries what is left, so the second row of the event is
+        # any form. One load job carries what is left, so the identical second row is
         # taken out as well.
         self._envelope(
             f"{bid}-b001-{'1' * 16}.json",
-            [_row("p-0", content_parts=[{"text": "part"}]), first, second],
+            [_row("p-0", content_parts=[{"text": "part"}]), first, first],
         )
         self.assertEqual(self._run(force=True), _DONE)
         self.assertEqual(self._handled(), (2, 0))
@@ -11558,8 +11769,10 @@ class Issue297Step2Test(_ExporterTestBase):
         self.assertEqual(len(self._uploads()), 1)
         cfg.privacy_mode = "metadata_only"
         cfg.batch_size = 10
+        meta_attrs = json.dumps({"model": "test-model", "privacy_mode": "metadata_only"})
         redacted = [
-            _row(r["event_id"], content=json.dumps({"text": "[redacted]"})) for r in rows
+            _row(r["event_id"], content=json.dumps({"text": "[redacted]"}), attributes=meta_attrs)
+            for r in rows
         ]
         for path in spool.enqueue_rows(cfg, redacted, batch_id=bid):
             self._age(path, 400)
@@ -12120,8 +12333,14 @@ class Issue297Step2Test(_ExporterTestBase):
                     )
                 uploads_before = len(self._uploads())
                 cfg.privacy_mode = "metadata_only"
+                meta_attrs = json.dumps({"model": "test-model", "privacy_mode": "metadata_only"})
                 redacted = [
-                    _row(r["event_id"], content=json.dumps({"text": "[redacted]"})) for r in rows
+                    _row(
+                        r["event_id"],
+                        content=json.dumps({"text": "[redacted]"}),
+                        attributes=meta_attrs,
+                    )
+                    for r in rows
                 ]
                 for path in spool.enqueue_rows(cfg, redacted, batch_id=bid):
                     self._age(path, 400)
@@ -12474,9 +12693,15 @@ class Issue297Step2Test(_ExporterTestBase):
                     bid = "1798620000000-0a1b2c3d"
 
                     def publish(event_ids: list[str], text: str) -> list[Path]:
+                        attrs = json.dumps(
+                            {"model": "test-model", "privacy_mode": self.cfg.privacy_mode}
+                        )
                         envelopes = spool.enqueue_rows(
                             self.cfg,
-                            [_row(eid, content=json.dumps({"text": text})) for eid in event_ids],
+                            [
+                                _row(eid, content=json.dumps({"text": text}), attributes=attrs)
+                                for eid in event_ids
+                            ],
                             batch_id=bid,
                         )
                         for path in envelopes:
@@ -13258,8 +13483,16 @@ class Issue297Step2Test(_ExporterTestBase):
         # subsequently loads, in BOTH full->metadata_only and metadata_only->full
         # directions.
         batch_id = "1700000000000-deadbeef01234567"
-        full_row = _row("ev-0", content=json.dumps({"prompt": "secret user prompt"}))
-        meta_row = _row("ev-0", content=None)
+        full_row = _row(
+            "ev-0",
+            content=json.dumps({"prompt": "secret user prompt"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        meta_row = _row(
+            "ev-0",
+            content=None,
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
 
         for label, first_row, recovery_row, via_uncertain in (
             ("full_dl_then_meta", full_row, meta_row, False),
@@ -14023,6 +14256,9 @@ class ChangedContentTest(_ExporterTestBase):
                     self._run(enabled=enabled, force=True)
                     self.assertEqual(self._texts(*self._uncertain_files()), sorted(texts))
                     self.assertEqual(self._pending_names(), [])
+                    self.assertEqual(len(self._released()), 2)
+                    self._until_quiet(force=True)
+                    self.assertEqual(self._in_table(), sorted(texts))
 
     def test_a_file_with_the_sealed_row_and_another_version_loses_neither(self) -> None:
         # One load job would take the first row of an event in a file. Neither of these
@@ -14253,9 +14489,7 @@ class ChangedContentTest(_ExporterTestBase):
 
     def _to_rewrite(self) -> Path:
         """A file with a loaded row, which the next call takes out, and one to send."""
-        self._envelope("seed.json", [_row("a-0")])
-        self.server.reply_done = True
-        self.assertEqual(self._run(force=True), _DONE)
+        self._write_record(("loaded", self._entry(_row("a-0"), name="seed.json")))
         return self._envelope("a.json", [_row("a-0"), _row("n-0")])
 
     def _delegated_ids(self) -> list[str]:
@@ -14392,6 +14626,1255 @@ class ChangedContentTest(_ExporterTestBase):
                     self.assertEqual(self._run(enabled=enabled, force=True), _DONE)
                     self.assertEqual(self._pending_names(), [])
                     self.assertEqual(self._texts(*self._uncertain_files()), ["first"])
+
+    def test_legacy_outbox_uncertain_entry_survives_unrelated_loaded_batch(self) -> None:
+        outbox_prefix = "20261230T050000Z-leg123"
+        sealed_name = f"{outbox_prefix}-b000-{'0' * 16}.json"
+        recovery_name = f"{outbox_prefix}-b001-{'1' * 16}.json"
+        v1 = self._version("legacy-v1")
+        v2 = self._version("unrelated-v2")
+        for copied in (True, False):
+            with self.subTest(copied=copied):
+                self._fresh()
+                more = {} if copied else {"copied": ""}
+                legacy_entry = self._entry(v1, name=sealed_name, legacy=True, **more)
+                loaded_entry = self._entry(v2, name="other-origin.json", legacy=False)
+                self._write_record(("uncertain", legacy_entry), ("loaded", loaded_entry))
+                if copied:
+                    self._put_copy(legacy_entry, v1, n=1)
+                self._envelope(recovery_name, [v1])
+                self.assertEqual(self._run(enabled=False), _DONE)
+                self.assertEqual(self._pending_names(), [])
+                self.assertEqual(self.stats.get("rows_already_loaded", 0), 0)
+                self.assertEqual(self._texts(*self._uncertain_files()), ["legacy-v1"])
+
+    def test_legacy_outbox_dead_letter_not_contaminated_by_unrelated_v3_load(self) -> None:
+        outbox_prefix = "20261230T060000Z-dl123"
+        dl_name = f"{outbox_prefix}-b000-{'0' * 16}.json"
+        chunk2_name = f"{outbox_prefix}-b001-{'1' * 16}.json"
+        chunk3_name = f"{outbox_prefix}-b002-{'2' * 16}.json"
+        v1 = self._version("unrelated-v1")
+        v2 = self._version("failed-v2")
+        v2_repub = self._version("failed-v2-meta")
+        for pending_name, loaded_name, pending_rows in (
+            (chunk2_name, "other-origin.json", [v2]),
+            (dl_name, "other-origin.json", [v2_repub]),
+            (chunk3_name, chunk2_name, [v2]),
+        ):
+            with self.subTest(pending_name=pending_name, loaded_name=loaded_name):
+                self._fresh()
+                legacy_dl = self._entry(v2, name=dl_name, legacy=True)
+                loaded_other = self._entry(v1, name=loaded_name, legacy=False)
+                self._write_record(("dead_letter", legacy_dl), ("loaded", loaded_other))
+                pending = self._envelope(pending_name, pending_rows)
+                res = self._run(enabled=False)
+                self.assertTrue((self.dest / batch_exporter.COMPLETED_FILENAME).exists())
+                self.assertEqual(res.delegate, (pending,))
+                self.assertEqual(res.rows_already_loaded, 0)
+                self.assertEqual(self.stats.get("rows_already_loaded", 0), 0)
+                self.assertTrue(pending.exists())
+
+    def test_multichunk_outbox_loaded_chunk_does_not_wipe_uncertain_chunk_with_distinct_digest(
+        self,
+    ) -> None:
+        outbox_prefix = "20261230T061000Z-mc123"
+        b0_name = f"{outbox_prefix}-b000-{'0' * 16}.json"
+        b1_name = f"{outbox_prefix}-b001-{'1' * 16}.json"
+        v1 = self._version("chunk-v1")
+        v2 = self._version("chunk-v2")
+
+        with self.subTest(case="reimport_v2_blocked_while_uncertain_copy_held"):
+            self._fresh()
+            unc_b0 = self._entry(v2, name=b0_name, legacy=False)
+            loaded_b1 = self._entry(v1, name=b1_name, legacy=False)
+            self._write_record(("uncertain", unc_b0), ("loaded", loaded_b1))
+            self._put_copy(unc_b0, v2, n=1)
+            self._envelope("reimport-v2.json", [v2])
+            res = self._run(enabled=False)
+            self.assertEqual(res.delegate, ())
+            self.assertEqual(res.rows_already_loaded, 0)
+            self.assertEqual(self._pending_names(), [])
+            self.assertEqual(self._texts(*self._uncertain_files()), ["chunk-v2"])
+
+        with self.subTest(case="late_republished_b000_saved_not_deleted"):
+            self._fresh()
+            unc_b0 = self._entry(v2, name=b0_name, legacy=False, copied="")
+            loaded_b1 = self._entry(v1, name=b1_name, legacy=False)
+            self._write_record(("uncertain", unc_b0), ("loaded", loaded_b1))
+            self._envelope(b0_name, [v2])
+            res = self._run(enabled=False)
+            self.assertEqual(res.delegate, ())
+            self.assertEqual(res.rows_already_loaded, 0)
+            self.assertEqual(self._pending_names(), [])
+            self.assertEqual(self._texts(*self._uncertain_files()), ["chunk-v2"])
+
+    def test_older_uncertain_copy_still_holds_new_version_after_newer_uncertain_resolved(
+        self,
+    ) -> None:
+        v1, v2, v3, v4 = (
+            self._version("v1"),
+            self._version("v2"),
+            self._version("v3"),
+            self._version("v4"),
+        )
+        for older_mode in ("held_copy", "late_uncopied"):
+            with self.subTest(older_mode=older_mode):
+                self._fresh()
+                older_entry = self._entry(
+                    v1,
+                    name="older.json",
+                    **({"copied": ""} if older_mode == "late_uncopied" else {}),
+                )
+                newer_entry = self._entry(v2, name="newer.json")
+                self._write_record(("uncertain", older_entry), ("uncertain", newer_entry))
+                older_copy = (
+                    self._put_copy(older_entry, v1, n=1) if older_mode == "held_copy" else None
+                )
+                # Newer uncertain batch has already been resolved (no copy on disk),
+                # while older uncertain batch still holds an unchecked copy / late row.
+                self._envelope("new-v3.json", [v3])
+                self.assertEqual(self._run(enabled=False), _DONE)
+                self.assertEqual(self._pending_names(), [])
+                expected = ["v1", "v3"] if older_mode == "held_copy" else ["v3"]
+                self.assertEqual(self._texts(*self._uncertain_files()), expected)
+                # Repeating v3 while parked does not create a duplicate or release it.
+                self._envelope("new-v3-again.json", [v3])
+                self.assertEqual(self._run(enabled=False), _DONE)
+                self.assertEqual(self._pending_names(), [])
+                self.assertEqual(self._texts(*self._uncertain_files()), expected)
+                if older_copy is not None:
+                    # Once every unchecked copy for the older job is cleared, a new version sends.
+                    for p in self._uncertain_files():
+                        os.unlink(p)
+                    v4_path = self._envelope("new-v4.json", [v4])
+                    self.assertEqual(self._run(enabled=False).delegate, (v4_path,))
+
+    def test_replay_dead_letter_does_not_bypass_active_uncertain_hold(self) -> None:
+        v1 = self._version("v1")
+        v2 = self._version("v2")
+        for case, unc_row, dl_row, expected in (
+            ("same_content_already_held", v1, v1, ["v1"]),
+            ("distinct_content_parked_not_delegated", v2, v1, ["v1", "v2"]),
+        ):
+            with self.subTest(case=case):
+                self._fresh()
+                unc_entry = self._entry(unc_row, name="unc.json")
+                dl_entry = self._entry(dl_row, name="dl-src.json")
+                self._write_record(("uncertain", unc_entry), ("dead_letter", dl_entry))
+                self._put_copy(unc_entry, unc_row, n=1)
+                spool.quarantine_rows(self.dest, self._envelope_dict([dl_row]), [dl_row], "rejected")
+                self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+                res = self._run(enabled=False)
+                self.assertEqual(res.delegate, ())
+                self.assertEqual(self._pending_names(), [])
+                self.assertEqual(sorted(self._texts(*self._uncertain_files())), expected)
+
+    def test_authorizing_one_uncertain_job_does_not_bypass_another_unchecked_uncertain_job(
+        self,
+    ) -> None:
+        v1 = self._version("v1")
+        v2 = self._version("v2")
+        for case, u0_row, u1_row, expected in (
+            ("distinct_versions", v1, v2, ["v1", "v2"]),
+            ("same_version", v1, v1, ["v1"]),
+        ):
+            with self.subTest(case=case):
+                self._fresh()
+                u0 = self._entry(u0_row, name="u0.json")
+                u1 = self._entry(u1_row, name="u1.json")
+                self._write_record(("uncertain", u0), ("uncertain", u1))
+                self._put_copy(u0, u0_row, n=1)
+                lu1 = self._put_copy(u1, u1_row, n=2)
+                dl_dir = spool.dead_letter_dir(self.dest)
+                spool.ensure_secure_dir(dl_dir, root_boundary=self.dest)
+                os.replace(lu1, dl_dir / lu1.name)
+                self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+                res = self._run(enabled=False)
+                self.assertEqual(res.delegate, ())
+                self.assertEqual(self._pending_names(), [])
+                self.assertEqual(sorted(self._texts(*self._uncertain_files())), expected)
+
+        with self.subTest(case="both_checked_replayed_together_no_deadlock"):
+            self._fresh()
+            u0 = self._entry(v1, name="u0.json")
+            u1 = self._entry(v2, name="u1.json")
+            self._write_record(("uncertain", u0), ("uncertain", u1))
+            lu0 = self._put_copy(u0, v1, n=1)
+            lu1 = self._put_copy(u1, v2, n=2)
+            dl_dir = spool.dead_letter_dir(self.dest)
+            spool.ensure_secure_dir(dl_dir, root_boundary=self.dest)
+            os.replace(lu0, dl_dir / lu0.name)
+            os.replace(lu1, dl_dir / lu1.name)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 2)
+            res = self._run(enabled=False)
+            self.assertEqual(len(res.delegate), 2)
+            self.assertEqual(self._uncertain_files(), [])
+
+    def test_dead_letter_envelope_preserves_replay_provenance(self) -> None:
+        self._fresh()
+        row = self._version("v1")
+        src_env = dict(
+            self._envelope_dict([row]),
+            replayed_from="lu-copy.json",
+            replayed_origins=["lu-older.json"],
+            replayed_job_ids=[_JOB0],
+        )
+        dl_env = batch_exporter._dead_letter_envelope(src_env, [row], "permanent", self.clock.wall)
+        self.assertEqual(dl_env.get("replayed_origins"), ["lu-older.json", "lu-copy.json"])
+        self.assertEqual(dl_env.get("replayed_job_ids"), [_JOB0])
+
+        # End-to-end: replaying an uncertain copy that fails into dead-letter keeps provenance,
+        # so replaying the resulting dead-letter still authorizes the original uncertain job.
+        self._fresh()
+        u0 = self._entry(row, name="u0.json")
+        self._write_record(("uncertain", u0))
+        lu0 = self._put_copy(u0, row, n=1)
+        dl_dir = spool.dead_letter_dir(self.dest)
+        spool.ensure_secure_dir(dl_dir, root_boundary=self.dest)
+        os.replace(lu0, dl_dir / lu0.name)
+        self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+        self.server.next_job_errors = [_ACCESS_DENIED, _ACCESS_DENIED]
+        self.server.reply_done = True
+        self.assertEqual(self._run(force=True), _DONE)
+        (dl_body,) = self._dead_letters()
+        self.assertIn(lu0.name, dl_body.get("replayed_origins", []))
+        self.assertIn(_seal_job(1), dl_body.get("replayed_job_ids", []))
+        self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+        res = self._run(enabled=False)
+        self.assertEqual(len(res.delegate), 1)
+        self.assertEqual(self._uncertain_files(), [])
+
+    def test_legacy_outbox_uncertain_slot_not_stolen_by_unrelated_file(self) -> None:
+        outbox_prefix = "20261230T050000Z-legslot"
+        sealed_name = f"{outbox_prefix}-b000-{'0' * 16}.json"
+        recovery_name = f"{outbox_prefix}-b001-{'1' * 16}.json"
+        first = self._version("sealed-first")
+        other_loadable = self._version("unrelated-other")
+        other_parts = _row(
+            "step-7",
+            content=json.dumps({"text": "unrelated-parts"}),
+            content_parts=[{"text": "part"}],
+        )
+        for label, unrelated_row, expected_other_text in (
+            ("loadable", other_loadable, "unrelated-other"),
+            ("content_parts", other_parts, "unrelated-parts"),
+        ):
+            with self.subTest(kind=label):
+                self._fresh()
+                legacy_entry = self._entry(first, name=sealed_name, legacy=True, copied="")
+                self._write_record(("uncertain", legacy_entry))
+                self._envelope("other.json", [unrelated_row])
+                self.assertEqual(self._run(enabled=False), _DONE)
+                self.assertEqual(self._pending_names(), [])
+                # Unrelated file must park separately, leaving legacy outbox copied="" intact.
+                self.assertEqual(self._record()["batches"][0]["files"][0].get("copied"), "")
+                self.assertEqual(len(self._uncertain_files()), 1)
+                # Real outbox recovery arrives and fills the batch's copy without loss.
+                self._envelope(recovery_name, [first])
+                self.assertEqual(self._run(enabled=False), _DONE)
+                self.assertEqual(self._pending_names(), [])
+                self.assertNotIn("copied", self._record()["batches"][0]["files"][0])
+                self.assertEqual(
+                    self._texts(*self._uncertain_files()),
+                    sorted(["sealed-first", expected_other_text]),
+                )
+
+    def test_outbox_content_parts_row_does_not_steal_non_outbox_uncertain_slot(self) -> None:
+        outbox_prefix = "20261230T050000Z-otherbox"
+        outbox_name = f"{outbox_prefix}-b000-{'0' * 16}.json"
+        first = self._version("sealed-plain")
+        other_parts = _row(
+            "step-7",
+            content=json.dumps({"text": "outbox-parts"}),
+            content_parts=[{"text": "part"}],
+        )
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self._fresh()
+                entry = self._entry(first, name="plain.json", copied="")
+                self._write_record(("uncertain", entry))
+                self._envelope(outbox_name, [other_parts])
+                self.assertEqual(self._run(enabled=enabled, force=True), _DONE)
+                self.assertEqual(self._pending_names(), [])
+                # Outbox content_parts row parks separately and leaves plain.json's slot open.
+                self.assertEqual(self._record()["batches"][0]["files"][0].get("copied"), "")
+                self._envelope("plain-retry.json", [first])
+                self.assertEqual(self._run(enabled=enabled, force=True), _DONE)
+                self.assertNotIn("copied", self._record()["batches"][0]["files"][0])
+                self.assertEqual(
+                    self._texts(*self._uncertain_files()), ["outbox-parts", "sealed-plain"]
+                )
+
+    def test_shed_published_uses_multiset_counts_for_duplicate_rows(self) -> None:
+        dup = self._version("dup")
+        # Claim holds two identical rows, published holds only one -> keep one copy.
+        with self.subTest(case="keep_extra_copy"):
+            self._fresh()
+            live = self._envelope("a.json", [dup])
+            claim = self.dest / f"{batch_exporter.CLAIM_PREFIX}{'0' * 16}-a.json"
+            claim.write_bytes(json.dumps(self._envelope_dict([dup, dup])).encode("ascii"))
+            self.assertFalse(batch_exporter._shed_published(claim, live))
+            self.assertTrue(claim.exists())
+            remaining = json.loads(claim.read_bytes())["rows"]
+            self.assertEqual(remaining, [dup])
+        # Claim holds two identical rows, published holds two -> shed all and unlink claim.
+        with self.subTest(case="shed_all_when_counts_match"):
+            self._fresh()
+            live = self._envelope("a.json", [dup, dup])
+            claim = self.dest / f"{batch_exporter.CLAIM_PREFIX}{'1' * 16}-a.json"
+            claim.write_bytes(json.dumps(self._envelope_dict([dup, dup])).encode("ascii"))
+            self.assertTrue(batch_exporter._shed_published(claim, live))
+            self.assertFalse(claim.exists())
+
+    def test_give_back_sheds_across_split_outbox_siblings(self) -> None:
+        bid = "20261230T062500Z-split"
+        b0 = f"{bid}-b000-{'0' * 16}.json"
+        b1 = f"{bid}-b001-{'1' * 16}.json"
+        rows = _rows("s", 4)
+        self._fresh()
+        p0 = self._envelope(b0, rows[:2])
+        p1 = self._envelope(b1, rows[2:])
+        claim = self.dest / f"{batch_exporter.CLAIM_PREFIX}{'0' * 16}-{b0}"
+        claim.write_bytes(json.dumps(self._envelope_dict(rows)).encode("ascii"))
+        restored = batch_exporter._give_back(claim, b0)
+        self.assertFalse(os.path.lexists(claim))
+        self.assertIn(restored, (p0, p1))
+        self.assertEqual(self._pending_names(), sorted([b0, b1]))
+
+    def test_split_outbox_recovery_with_different_batch_id_after_privacy_downgrade_skips_duplicate(
+        self,
+    ) -> None:
+        bid0 = "20261230T063000Z-chunk0"
+        bid1 = "20261230T063001Z-chunk1"
+        full_row = _row(
+            "ev-split",
+            content=json.dumps({"text": "secret prompt"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        meta_row = _row(
+            "ev-split",
+            content=None,
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+        with self.subTest(direction="full_then_metadata_only"):
+            self._fresh()
+            self._envelope(f"{bid0}-b000-{'0' * 16}.json", [full_row])
+            self.server.reply_done = True
+            self.assertEqual(self._run(force=True), _DONE)
+            # Recovery of a split outbox chunk arrives under a different batch_id in metadata_only.
+            self._envelope(f"{bid1}-b000-{'1' * 16}.json", [meta_row])
+            res = self._run(force=True)
+            self.assertEqual(res.rows_already_loaded, 1)
+            self.assertEqual(self._pending_names(), [])
+            self.assertEqual(len(self._uploads()), 1)
+
+        with self.subTest(direction="metadata_only_then_full_outbox"):
+            self._fresh()
+            self._envelope(f"{bid0}-b000-{'0' * 16}.json", [meta_row])
+            self.server.reply_done = True
+            self.assertEqual(self._run(force=True), _DONE)
+            self._envelope(f"{bid1}-b000-{'1' * 16}.json", [full_row])
+            res = self._run(force=True)
+            self.assertEqual(res.rows_already_loaded, 1)
+            self.assertEqual(self._pending_names(), [])
+            self.assertEqual(len(self._uploads()), 1)
+
+    def test_replay_after_privacy_mode_change_does_not_load_duplicate_row(self) -> None:
+        full_row = _row(
+            "ev-priv",
+            content=json.dumps({"text": "full secret text"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        full_no_attr = _row("ev-priv", content=json.dumps({"text": "legacy full text"}))
+        full_parts = _row(
+            "ev-priv",
+            content=json.dumps({"text": "parts text"}),
+            content_parts=[{"text": "part"}],
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        meta_row = _row(
+            "ev-priv",
+            content=None,
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+
+        # Core scenario: insertAll rejects full row -> outbox republishes as metadata_only
+        # -> load job loads metadata_only -> dead-letter replay of full row skips cleanly.
+        for label, dl_row in (
+            ("full_with_attr", full_row),
+            ("full_without_attr", full_no_attr),
+            ("full_content_parts", full_parts),
+        ):
+            with self.subTest(case=label):
+                self._fresh()
+                spool.quarantine_rows(
+                    self.dest, self._envelope_dict([dl_row]), [dl_row], "insertAll_rejected"
+                )
+                self._envelope(f"20261230T070000Z-priv-b000-{'0' * 16}.json", [meta_row])
+                self.server.reply_done = True
+                self.assertEqual(self._run(force=True), _DONE)
+                self.assertEqual(len(self._uploads()), 1)
+                self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+                res = self._run(force=True)
+                self.assertEqual(res.delegate, ())
+                self.assertEqual(res.rows_already_loaded, 1)
+                self.assertEqual(self._pending_names(), [])
+                self.assertEqual(len(self._uploads()), 1)
+                self._assert_loaded_once(["ev-priv"])
+
+        # Reverse direction: full row loaded -> dead-letter metadata_only replay skips cleanly.
+        with self.subTest(case="full_loaded_then_meta_replay_skips"):
+            self._fresh()
+            spool.quarantine_rows(
+                self.dest, self._envelope_dict([meta_row]), [meta_row], "insertAll_rejected"
+            )
+            self._envelope("full.json", [full_row])
+            self.server.reply_done = True
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            res = self._run(force=True)
+            self.assertEqual(res.delegate, ())
+            self.assertEqual(res.rows_already_loaded, 1)
+            self.assertEqual(self._pending_names(), [])
+            self.assertEqual(len(self._uploads()), 1)
+
+        # Negative check: deliberate manual CLI re-import (non-outbox, non-replay) with full
+        # content after a metadata_only load still loads the richer version.
+        with self.subTest(case="manual_cli_import_still_loads_richer_full_row"):
+            self._fresh()
+            self._envelope(f"20261230T070000Z-priv-b000-{'0' * 16}.json", [meta_row])
+            self.server.reply_done = True
+            self.assertEqual(self._run(force=True), _DONE)
+            self._envelope("1735536000000000000-9-ab12cd34.json", [full_row])
+            res = self._run(force=True)
+            self.assertEqual(res.rows_already_loaded, 0)
+            self.assertEqual(len(self._uploads()), 2)
+
+        # Validation check: invalid metadata_only_ids in completed record is rejected.
+        with self.subTest(case="invalid_metadata_only_ids_rejected"):
+            bad = {
+                "version": batch_exporter.COMPLETED_VERSION,
+                "batches": [{
+                    "job_id": _JOB0,
+                    "outcome": "loaded",
+                    "completed_at": self.clock.wall - 10,
+                    "files": [{
+                        "name": "a.json",
+                        "rows_sha256": _rows_sha256([meta_row]),
+                        "rows": 1,
+                        "row_ids": _row_ids([meta_row]),
+                        "row_digests": _row_digests([meta_row]),
+                        "metadata_only_ids": "0" * 24,  # not in row_ids
+                    }],
+                }],
+            }
+            self.assertNotEqual(batch_exporter._completed_problem(bad), "")
+
+    def test_rewrite_pending_returns_none_when_published_file_differs_from_staged(self) -> None:
+        self._fresh()
+        orig_rows = [_row("a-0"), _row("n-0")]
+        path = self._envelope("a.json", orig_rows)
+        seen = path.read_bytes()
+        rewritten_env = self._envelope_dict([_row("n-0")])
+        superset_rows = [_row("n-0"), _row("n-1")]
+        real_link = os.link
+        raced = {"done": False}
+
+        def link_after_outbox_republishes(src: str, dst: str) -> None:
+            if not raced["done"] and os.path.basename(dst) == "a.json":
+                raced["done"] = True
+                self._envelope("a.json", superset_rows)
+            real_link(src, dst)
+
+        with mock.patch.object(os, "link", side_effect=link_after_outbox_republishes):
+            published = batch_exporter._rewrite_pending(self.dest, "a.json", rewritten_env, seen)
+        self.assertTrue(raced["done"])
+        self.assertIsNone(published)
+        self.assertEqual(self._pending_names(), ["a.json"])
+        self.assertEqual(self._rows_of("a.json"), ["n-0", "n-1"])
+
+    def test_rewrite_pending_returns_none_on_post_publish_vanish_or_security_error(self) -> None:
+        real_read = spool._open_regular_nofollow_read
+        for label, exc_to_raise, expect_raise in (
+            ("vanished", FileNotFoundError(errno.ENOENT, "gone"), False),
+            ("security_error", spool.SpoolSecurityError("replaced by symlink"), False),
+            ("unreadable_eacces", PermissionError(errno.EACCES, "denied"), True),
+        ):
+            with self.subTest(case=label):
+                self._fresh()
+                path = self._envelope("a.json", [_row("a-0"), _row("n-0")])
+                seen = path.read_bytes()
+                rewritten_env = self._envelope_dict([_row("n-0")])
+                calls = {"n": 0}
+
+                def flaky_read(target: Path) -> bytes:
+                    calls["n"] += 1
+                    if calls["n"] == 2:
+                        raise exc_to_raise
+                    return real_read(target)
+
+                with mock.patch.object(spool, "_open_regular_nofollow_read", side_effect=flaky_read):
+                    if expect_raise:
+                        with self.assertRaises(PermissionError):
+                            batch_exporter._rewrite_pending(self.dest, "a.json", rewritten_env, seen)
+                    else:
+                        published = batch_exporter._rewrite_pending(
+                            self.dest, "a.json", rewritten_env, seen
+                        )
+                        self.assertIsNone(published)
+                self.assertEqual(calls["n"], 2)
+
+    def test_move_aside_retries_short_claim_name_on_path_too_long_fnf(self) -> None:
+        self._fresh()
+        real_replace = os.replace
+        long_name = f"20261230T050000Z-{'x' * 80}.json"
+
+        with self.subTest(mode="untagged"):
+            src = self._envelope(long_name, [_row("a-0")])
+            attempted: list[str] = []
+
+            def fake_replace(a: str, b: str) -> None:
+                attempted.append(os.path.basename(b))
+                if len(attempted) == 1:
+                    raise FileNotFoundError(errno.ENOENT, "path too long")
+                real_replace(a, b)
+
+            with mock.patch.object(os, "replace", side_effect=fake_replace):
+                claim = batch_exporter._move_aside(self.dest, long_name)
+            self.assertIsNotNone(claim)
+            assert claim is not None
+            self.assertEqual(len(attempted), 2)
+            self.assertLess(len(attempted[1]), len(attempted[0]))
+            self.assertTrue(claim.exists())
+            self.assertFalse(src.exists())
+
+        tag = "0123456789abcdef"
+        for cleanup_fail_count in (1, 2):
+            with self.subTest(mode="cleanup_tag", cleanup_fail_count=cleanup_fail_count):
+                self._fresh()
+                self._envelope(long_name, [_row("a-0")])
+                attempted = []
+
+                def fake_replace_cleanup(a: str, b: str) -> None:
+                    attempted.append(os.path.basename(b))
+                    if len(attempted) <= cleanup_fail_count:
+                        raise FileNotFoundError(errno.ENOENT, "path too long")
+                    real_replace(a, b)
+
+                with mock.patch.object(os, "replace", side_effect=fake_replace_cleanup):
+                    claim = batch_exporter._move_aside(self.dest, long_name, cleanup_tag=tag)
+                self.assertIsNotNone(claim)
+                assert claim is not None
+                self.assertEqual(len(attempted), cleanup_fail_count + 1)
+                _target, parsed_tag = batch_exporter._parse_claim_name(claim.name)
+                self.assertEqual(parsed_tag, tag)
+
+        with self.subTest(mode="cleanup_tag_never_drops_tag"):
+            self._fresh()
+            src = self._envelope(long_name, [_row("a-0")])
+            with mock.patch.object(
+                os, "replace", side_effect=FileNotFoundError(errno.ENOENT, "path too long")
+            ):
+                with self.assertRaises(FileNotFoundError):
+                    batch_exporter._move_aside(self.dest, long_name, cleanup_tag=tag)
+            self.assertTrue(src.exists())
+
+    def test_cleanup_claim_preserves_tag_under_short_path_limit_and_recovers_without_redelegate(
+        self,
+    ) -> None:
+        self._fresh()
+        replay_name = f"replay-{'a' * 32}.json"
+        max_name_len = len(replay_name)  # 44 chars, simulating tight MAX_PATH headroom
+        self._envelope(replay_name, [_row("a-0")], replayed_from="dl-earlier.json")
+        self.server.running_gets = 100
+        self.server.next_job_errors = [_ACCESS_DENIED]
+        self._run(deadline_in=40)
+        manifest = self._manifest()
+        self.assertEqual(manifest["state"], "submitted")
+        tag = batch_exporter._cleanup_tag(manifest["job_id"], replay_name)
+        self.server.running_gets = 0
+
+        real_replace = os.replace
+        real_rename = os.rename
+        real_unlink = batch_exporter._unlink
+        crashed = {"done": False}
+        fnf_seen = {"count": 0}
+
+        def capped_replace(src: str, dst: str) -> None:
+            if os.path.basename(dst).startswith(batch_exporter.CLAIM_PREFIX) and len(
+                os.path.basename(dst)
+            ) > max_name_len:
+                raise FileNotFoundError(errno.ENOENT, "path too long")
+            real_replace(src, dst)
+
+        def capped_rename(src: str, dst: str) -> None:
+            if os.path.basename(dst).startswith(batch_exporter._CLEANUP_PREFIX) and len(
+                os.path.basename(dst)
+            ) > max_name_len:
+                fnf_seen["count"] += 1
+                raise FileNotFoundError(errno.ENOENT, "path too long")
+            real_rename(src, dst)
+
+        def crash_on_cleanup_unlink(path: Path) -> None:
+            if not crashed["done"] and path.name.startswith(batch_exporter.CLAIM_PREFIX):
+                crashed["done"] = True
+                raise _Crash("simulated crash before unlink")
+            real_unlink(path)
+
+        with mock.patch.object(os, "replace", side_effect=capped_replace), mock.patch.object(
+            batch_exporter, "_unlink", side_effect=crash_on_cleanup_unlink
+        ):
+            with self.assertRaises(_Crash):
+                self._run(force=True)
+        self.assertTrue(crashed["done"])
+        claims = [n for n in os.listdir(self.dest) if n.startswith(batch_exporter.CLAIM_PREFIX)]
+        self.assertEqual(len(claims), 1)
+        self.assertLessEqual(len(claims[0]), max_name_len)
+        _parsed_target, parsed_tag = batch_exporter._parse_claim_name(claims[0])
+        self.assertEqual(parsed_tag, tag)
+
+        # Next pass under the same cap restores compact cleanup-<tag>-<4hex>.json, finishes
+        # cleanup cleanly, drops the manifest, and never re-delegates the dead-lettered row.
+        with mock.patch.object(os, "replace", side_effect=capped_replace), mock.patch.object(
+            os, "rename", side_effect=capped_rename
+        ):
+            res = self._run(enabled=False, force=True)
+        self.assertGreaterEqual(fnf_seen["count"], 1)
+        self.assertEqual(res, _DONE)
+        self.assertIsNone(self._manifest())
+        self.assertEqual(
+            [n for n in os.listdir(self.dest) if n.startswith(batch_exporter.CLAIM_PREFIX)], []
+        )
+        self.assertEqual(self._pending_names(), [])
+        self.assertEqual(len(self._dead_letters()), 1)
+
+    def test_untagged_outbox_claim_under_tight_max_path_preserves_prefix_and_sheds_republished(
+        self,
+    ) -> None:
+        bid = "20261230T062000Z-abc123"
+        outbox_name = f"{bid}-b000-{'0' * 16}.json"
+        self.assertEqual(len(outbox_name), 50)
+        max_name_len = 50
+        row = self._version("outbox-v1")
+
+        real_replace = os.replace
+        real_rename = os.rename
+        real_link = os.link
+
+        def capped_replace(src: str, dst: str) -> None:
+            if len(os.path.basename(dst)) > max_name_len:
+                raise FileNotFoundError(errno.ENOENT, "path too long")
+            real_replace(src, dst)
+
+        def capped_rename(src: str, dst: str) -> None:
+            if len(os.path.basename(dst)) > max_name_len:
+                raise FileNotFoundError(errno.ENOENT, "path too long")
+            real_rename(src, dst)
+
+        def capped_link(src: str, dst: str) -> None:
+            if len(os.path.basename(dst)) > max_name_len:
+                raise FileNotFoundError(errno.ENOENT, "path too long")
+            real_link(src, dst)
+
+        with self.subTest(case="republished_after_crash_sheds_duplicate"):
+            self._fresh()
+            self._envelope(outbox_name, [row])
+            with mock.patch.object(os, "replace", side_effect=capped_replace):
+                claim = batch_exporter._move_aside(self.dest, outbox_name)
+            self.assertIsNotNone(claim)
+            assert claim is not None
+            self.assertLessEqual(len(claim.name), max_name_len)
+            parsed_target, parsed_tag = batch_exporter._parse_claim_name(claim.name)
+            self.assertIsNone(parsed_tag)
+            self.assertEqual(batch_exporter._outbox_batch_prefix(parsed_target), bid)
+
+            # Outbox republishes the exact file while the claim sits on disk after a crash.
+            republished = self._envelope(outbox_name, [row])
+            with mock.patch.object(os, "replace", side_effect=capped_replace), mock.patch.object(
+                os, "rename", side_effect=capped_rename
+            ), mock.patch.object(os, "link", side_effect=capped_link):
+                res = self._run(enabled=False)
+            self.assertEqual(res.delegate, (republished,))
+            self.assertEqual(self._pending_names(), [outbox_name])
+            self.assertEqual(
+                [n for n in os.listdir(self.dest) if n.startswith(batch_exporter.CLAIM_PREFIX)], []
+            )
+
+        with self.subTest(case="crash_without_republish_restores_prefix"):
+            self._fresh()
+            self._envelope(outbox_name, [row])
+            with mock.patch.object(os, "replace", side_effect=capped_replace):
+                claim = batch_exporter._move_aside(self.dest, outbox_name)
+            self.assertIsNotNone(claim)
+            with mock.patch.object(os, "replace", side_effect=capped_replace), mock.patch.object(
+                os, "rename", side_effect=capped_rename
+            ), mock.patch.object(os, "link", side_effect=capped_link):
+                res = self._run(enabled=False)
+            self.assertEqual(len(res.delegate), 1)
+            self.assertEqual(batch_exporter._outbox_batch_prefix(res.delegate[0].name), bid)
+            self.assertLessEqual(len(res.delegate[0].name), max_name_len)
+
+    def test_untagged_short_headroom_claim_recovers_without_brick(self) -> None:
+        self._fresh()
+        max_name_len = 24
+        row = self._version("short-headroom")
+        self._envelope("batch-0001.json", [row])
+
+        real_replace = os.replace
+        real_rename = os.rename
+        real_link = os.link
+
+        def capped_replace(src: str, dst: str) -> None:
+            if len(os.path.basename(dst)) > max_name_len:
+                raise FileNotFoundError(errno.ENOENT, "path too long")
+            real_replace(src, dst)
+
+        def capped_rename(src: str, dst: str) -> None:
+            if len(os.path.basename(dst)) > max_name_len:
+                raise FileNotFoundError(errno.ENOENT, "path too long")
+            real_rename(src, dst)
+
+        def capped_link(src: str, dst: str) -> None:
+            if len(os.path.basename(dst)) > max_name_len:
+                raise FileNotFoundError(errno.ENOENT, "path too long")
+            real_link(src, dst)
+
+        with mock.patch.object(os, "replace", side_effect=capped_replace):
+            claim = batch_exporter._move_aside(self.dest, "batch-0001.json")
+        self.assertIsNotNone(claim)
+        assert claim is not None
+        self.assertLessEqual(len(claim.name), max_name_len)
+        self.assertEqual(batch_exporter._parse_claim_name(claim.name), ("", None))
+
+        with mock.patch.object(os, "replace", side_effect=capped_replace), mock.patch.object(
+            os, "rename", side_effect=capped_rename
+        ), mock.patch.object(os, "link", side_effect=capped_link):
+            res = self._run(enabled=False)
+        self.assertEqual(len(res.delegate), 1)
+        self.assertLessEqual(len(res.delegate[0].name), max_name_len)
+        self.assertEqual(self.stats.get("load_job_io_error", 0), 0)
+        self.assertEqual(
+            [n for n in os.listdir(self.dest) if n.startswith(batch_exporter.CLAIM_PREFIX)], []
+        )
+
+        # Also verify _give_back falls back through compact=1 to compact=2 (r-<4hex>.json)
+        # when even a prefix-preserving compact name exceeds MAX_PATH.
+        for target_name in (
+            "too-long-preferred-target-name.json",
+            f"20261230T071000Z-longprefix-b000-{'0' * 16}.json",
+        ):
+            with self.subTest(target_name=target_name):
+                self._fresh()
+                long_claim = self.dest / f"{batch_exporter.CLAIM_PREFIX}{'0' * 8}"
+                long_claim.write_bytes(json.dumps(self._envelope_dict([row])).encode("ascii"))
+                with mock.patch.object(
+                    os, "rename", side_effect=capped_rename
+                ), mock.patch.object(os, "link", side_effect=capped_link):
+                    restored = batch_exporter._give_back(long_claim, target_name)
+                self.assertLessEqual(len(restored.name), max_name_len)
+                self.assertTrue(restored.exists())
+
+    def test_screen_for_streaming_preserves_did_work_on_left_alone_holds(self) -> None:
+        for state_file in (batch_exporter.MANIFEST_FILENAME, batch_exporter.COMPLETED_FILENAME):
+            with self.subTest(state_file=state_file):
+                self._fresh()
+                target = self._envelope("live.json", [_row("a-0")])
+                leftover = self.dest / f"{batch_exporter.CLAIM_PREFIX}{'a' * 16}-leftover.json"
+                leftover.write_bytes(json.dumps(self._envelope_dict([_row("b-0")])).encode("ascii"))
+                # Newer-version state file makes _read_manifest / _read_state return _LEFT_ALONE.
+                (self.dest / state_file).write_bytes(b'{"version": 999}')
+                snap = batch_exporter.screen_envelope_for_streaming(
+                    target,
+                    self.dest,
+                    self.cfg,
+                    extract_destination=_extract,
+                    stats=self.stats,
+                    now=self.clock.now,
+                    monotonic=self.clock.monotonic,
+                )
+                self.assertEqual(snap.action, "hold")
+                self.assertIsNotNone(snap.wake_at)
+                self.assertTrue(snap.did_work)
+                self.assertTrue((self.dest / "leftover.json").exists())
+
+    def test_cross_privacy_replay_keeps_unresolved_aside_and_post_load_reimports(self) -> None:
+        full_row = _row(
+            "ev-cross",
+            content=json.dumps({"text": "full secret payload"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        meta_row = _row(
+            "ev-cross",
+            content=None,
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+
+        # Trigger A: uncertain full batch + parked metadata_only copy replayed together.
+        # If the metadata_only replay loads first, the full replay must still upload and
+        # resolve the unresolved uncertain batch instead of being silently unlinked.
+        with self.subTest(case="uncertain_full_and_parked_meta_replayed_together"):
+            self._fresh()
+            self._end_uncertain(self._envelope("a.json", [full_row]))
+            self._envelope("b.json", [meta_row])
+            self.assertEqual(self._run(enabled=False), _DONE)
+            self.assertEqual(len(self._uncertain_files()), 2)
+            released = self._released()
+            self.assertEqual(len(released), 2)
+            # Ensure the metadata_only replay sorts alphabetically before the full replay.
+            meta_replay = next(
+                p for p in released if json.loads(p.read_bytes())["rows"][0]["content"] is None
+            )
+            full_replay = next(p for p in released if p != meta_replay)
+            first_path = self.dest / f"replay-{'0' * 32}.json"
+            second_path = self.dest / f"replay-{'f' * 32}.json"
+            os.replace(meta_replay, first_path)
+            os.replace(full_replay, second_path)
+            self._age(first_path, 400)
+            self._age(second_path, 400)
+            self.server.reply_done = True
+            uploads_before = len(self._uploads())
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 0)
+            self.assertEqual(self._pending_names(), [])
+            self.assertEqual(len(self._uploads()), uploads_before + 2)
+            with self.server.lock:
+                contents = [row.get("content") for row in self.server.table]
+            self.assertIn({"text": "full secret payload"}, contents)
+
+        # Trigger B1: post-load deliberate CLI re-import that fails to dead-letter
+        # must upload when replayed via spool.replay_dead_letters.
+        with self.subTest(case="post_load_cli_reimport_dead_letter_replay_uploads"):
+            self._fresh()
+            self._envelope(f"20261230T080000Z-priv-b000-{'0' * 16}.json", [meta_row])
+            self.server.reply_done = True
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(len(self._uploads()), 1)
+            # Deliberate CLI re-import fails permanently into dead-letter/.
+            self._envelope("1735536000000000000-9-ab12cd34.json", [full_row])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(len(self._dead_letters()), 1)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 0)
+            self.assertEqual(self._pending_names(), [])
+            self.assertEqual(len(self._uploads()), 3)
+            with self.server.lock:
+                contents = [row.get("content") for row in self.server.table]
+            self.assertIn({"text": "full secret payload"}, contents)
+
+        # Trigger B2: post-load deliberate CLI re-import that ends uncertain must
+        # upload when moved to dead-letter/ and replayed.
+        with self.subTest(case="post_load_cli_reimport_uncertain_replay_uploads"):
+            self._fresh()
+            self._envelope(f"20261230T080001Z-priv-b000-{'0' * 16}.json", [meta_row])
+            self.server.reply_done = True
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(len(self._uploads()), 1)
+            self._end_uncertain(self._envelope("1735536000000000001-9-ab12cd34.json", [full_row]))
+            self.assertEqual(len(self._released()), 1)
+            uploads_before = len(self._uploads())
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 0)
+            self.assertEqual(self._pending_names(), [])
+            self.assertEqual(len(self._uploads()), uploads_before + 1)
+            with self.server.lock:
+                contents = [row.get("content") for row in self.server.table]
+            self.assertIn({"text": "full secret payload"}, contents)
+
+        # Trigger B3: hand-restored dead-letter whose quarantined_at postdates the
+        # cross-mode load must upload (both directions), whereas pre-load quarantined_at
+        # still deduplicates cleanly.
+        for label, first_row, second_row in (
+            ("meta_loaded_then_full_hand_restored", meta_row, full_row),
+            ("full_loaded_then_meta_hand_restored", full_row, meta_row),
+        ):
+            with self.subTest(case=f"{label}_post_load_uploads"):
+                self._fresh()
+                self._envelope("seed.json", [first_row])
+                self.server.reply_done = True
+                self.assertEqual(self._run(force=True), _DONE)
+                self.clock.advance(120)
+                self._envelope("restored.json", [second_row], quarantined_at=self.clock.wall)
+                res = self._run(force=True)
+                self.assertEqual(res, _DONE)
+                self.assertEqual(res.rows_already_loaded, 0)
+                self.assertEqual(len(self._uploads()), 2)
+
+            with self.subTest(case=f"{label}_pre_load_skips"):
+                self._fresh()
+                pre_quarantined_at = self.clock.wall - 50
+                self._envelope("seed.json", [first_row])
+                self.server.reply_done = True
+                self.assertEqual(self._run(force=True), _DONE)
+                self._envelope("restored.json", [second_row], quarantined_at=pre_quarantined_at)
+                res = self._run(force=True)
+                self.assertEqual(res, _DONE)
+                self.assertEqual(res.rows_already_loaded, 1)
+                self.assertEqual(len(self._uploads()), 1)
+
+        # Sub-case: distinct-digest metadata_only replay after a metadata_only load is NOT
+        # cross-privacy and must upload (not match loaded_non_metadata_only_at).
+        with self.subTest(case="same_mode_distinct_meta_replay_uploads"):
+            self._fresh()
+            meta_v2 = _row(
+                "ev-cross",
+                content=None,
+                attributes=json.dumps({"model": "other-model", "privacy_mode": "metadata_only"}),
+            )
+            self._envelope("seed.json", [meta_row])
+            self.server.reply_done = True
+            self.assertEqual(self._run(force=True), _DONE)
+            self._envelope("replay-meta2.json", [meta_v2], replayed_from="dl-other.json")
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 0)
+            self.assertEqual(len(self._uploads()), 2)
+
+        # Sub-case: replay whose digest matches an unresolved dead_letter aside entry under
+        # a different replayed_from filename is still protected by digest matching.
+        with self.subTest(case="unresolved_aside_digest_match_without_copy_name"):
+            self._fresh()
+            self._envelope("seed-meta.json", [meta_row])
+            self.server.reply_done = True
+            self.assertEqual(self._run(force=True), _DONE)
+            self._envelope("cli-reimport.json", [full_row])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            self._envelope("replay-manual.json", [full_row], replayed_from="dl-unrelated.json")
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 0)
+            self.assertEqual(len(self._uploads()), 3)
+
+    def test_multichunk_outbox_distinct_digests_and_split_outbox_prefix_preserved(self) -> None:
+        # Trigger A: multi-chunk outbox publish with distinct digests for the same event_id
+        # in the same privacy mode must load both chunks instead of dropping chunk 2 by prefix.
+        for mode_label, attrs in (
+            ("full", json.dumps({"model": "test-model", "privacy_mode": "full"})),
+            ("metadata_only", json.dumps({"model": "test-model", "privacy_mode": "metadata_only"})),
+        ):
+            with self.subTest(case=f"multichunk_distinct_digests_{mode_label}"):
+                self._fresh()
+                bid = "20261230T081000Z-mc"
+                v1 = _row("ev-mc", content=json.dumps({"text": "chunk-1"}), attributes=attrs)
+                v2 = _row("ev-mc", content=json.dumps({"text": "chunk-2"}), attributes=attrs)
+                self._envelope(f"{bid}-b000-{'0' * 16}.json", [v1])
+                self._envelope(f"{bid}-b001-{'1' * 16}.json", [v2])
+                self.server.reply_done = True
+                res = self._run(force=True)
+                self.assertEqual(res, _DONE)
+                self.assertEqual(res.rows_already_loaded, 0)
+                self.assertEqual(self._pending_names(), [])
+                self.assertEqual(len(self._uploads()), 2)
+                self.assertEqual(self._in_table(), ["chunk-1", "chunk-2"])
+
+        # Trigger B: splitting an outbox file with [v1, v2] preserves the outbox batch prefix
+        # on the split file so an adrift uncertain Batch 2 blocks the prefix and protects v2
+        # (including metadata_only or content_parts republications) from being skipped.
+        for repub_label in (
+            "same_v2",
+            "metadata_only",
+            "metadata_only_other_bid",
+            "content_parts",
+        ):
+            with self.subTest(case=f"split_outbox_adrift_uncertain_{repub_label}"):
+                self._fresh()
+                bid = "20261230T081500Z-splitout"
+                src_name = f"{bid}-b000-{'0' * 16}.json"
+                v1 = _row(
+                    "ev-split2",
+                    content=json.dumps({"text": "v1-full"}),
+                    attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+                )
+                v2 = _row(
+                    "ev-split2",
+                    content=json.dumps({"text": "v2-full"}),
+                    attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+                )
+                self._envelope(src_name, [v1, v2])
+                denied = ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+                # Batch 1 (v1) uploads and completes; Batch 2 (split v2) hits upload fault
+                # so we can remove the split file and make Batch 2 end uncertain with copied="".
+                self.server.reply_done = True
+                self.server.faults["upload"].extend([None, _UNAVAILABLE])
+                self.server.faults["job"].extend([denied] * 40)
+                self._run(max_retry_age_s=1500, force=True)
+                manifest = self._manifest()
+                self.assertIsNotNone(manifest)
+                assert manifest is not None
+                split_name = manifest["files"][0]["name"]
+                self.assertEqual(batch_exporter._outbox_batch_prefix(split_name), bid)
+                os.unlink(self.dest / split_name)
+                for _ in range(4):
+                    self.clock.advance(700)
+                    self._run(max_retry_age_s=1500, force=True)
+                self.server.faults.clear()
+                self.assertIsNone(self._manifest())
+                batches = self._record()["batches"]
+                self.assertEqual([b["outcome"] for b in batches], ["loaded", "uncertain"])
+                self.assertEqual(batches[1]["files"][0].get("copied"), "")
+
+                repub_name = src_name
+                if repub_label == "same_v2":
+                    repub_second = v2
+                elif repub_label in ("metadata_only", "metadata_only_other_bid"):
+                    repub_second = _row(
+                        "ev-split2",
+                        content=None,
+                        attributes=json.dumps(
+                            {"model": "test-model", "privacy_mode": "metadata_only"}
+                        ),
+                    )
+                    if repub_label == "metadata_only_other_bid":
+                        repub_name = f"20261230T081501Z-otherbid-b000-{'1' * 16}.json"
+                else:
+                    repub_second = _row(
+                        "ev-split2",
+                        content=json.dumps({"text": "v2-parts"}),
+                        content_parts=[{"text": "p"}],
+                    )
+                self._envelope(repub_name, [v1, repub_second])
+                res = self._run(enabled=False)
+                self.assertEqual(res.delegate, ())
+                self.assertEqual(res.rows_already_loaded, 1)
+                self.assertEqual(self._pending_names(), [])
+                if repub_label != "metadata_only_other_bid":
+                    self.assertNotIn("copied", self._record()["batches"][1]["files"][0])
+                self.assertEqual([copy["rows"] for copy in self._uncertain()], [[repub_second]])
+
+        # Tight MAX_PATH fallback for outbox split files: preserves prefix while it fits,
+        # falls back cleanly to compact s-<hex>.json when even <bid>-s<4hex>.json is too long.
+        with self.subTest(case="split_outbox_max_path_fallback_and_replay_non_collision"):
+            self.assertIsNone(
+                batch_exporter._outbox_batch_prefix(f"replay-s-{'0' * 16}.json")
+            )
+            bid = "20261230T082000Z-longbid"
+            src_name = f"{bid}-b000-{'0' * 16}.json"
+            v1, v2 = self._version("v1"), self._version("v2")
+            real_write = spool._write_bytes_atomic
+
+            for cap, expect_prefix in ((len(bid) + 12, bid), (18, None)):
+                with self.subTest(cap=cap):
+                    self._fresh()
+                    src = self._envelope(src_name, [v1, v2])
+                    self.server.running_gets = 100
+
+                    def capped_write(dest_dir: Path, name: str, payload: bytes) -> Path:
+                        if len(name) > cap:
+                            raise FileNotFoundError(errno.ENOENT, "path too long")
+                        return real_write(dest_dir, name, payload)
+
+                    with mock.patch.object(spool, "_write_bytes_atomic", side_effect=capped_write):
+                        self._run(force=True, deadline_in=40)
+                    split_names = [n for n in self._pending_names() if n != src.name]
+                    self.assertEqual(len(split_names), 1)
+                    self.assertLessEqual(len(split_names[0]), cap)
+                    self.assertEqual(
+                        batch_exporter._outbox_batch_prefix(split_names[0]), expect_prefix
+                    )
+
+    def test_split_replay_prefix_destination_order_and_concurrent_rewrite_atomicity(self) -> None:
+        v1, v2, v3 = self._version("v1"), self._version("v2"), self._version("v3")
+
+        # 3a: replay split preserves replay- prefix across deterministic (16/8/4 hex) and
+        # random fallbacks so _Run._replays() always discovers the split file.
+        for collide_lens in ((16,), (16, 8), (16, 8, 4)):
+            with self.subTest(case="replay_split_keeps_prefix", collide_lens=collide_lens):
+                self._fresh()
+                replay_name = f"replay-{'a' * 32}.json"
+                split_payload = batch_exporter._envelope_bytes(
+                    dict(self._envelope_dict([v2]), replayed_from="dl-orig.json")
+                )
+                digest = hashlib.sha256(split_payload).hexdigest()
+                for hex_len in collide_lens:
+                    (self.dest / f"replay-s-{digest[:hex_len]}.json").write_bytes(b"{}")
+                src = self._envelope(replay_name, [v1, v2], replayed_from="dl-orig.json")
+                self.server.running_gets = 100
+                self._run(force=True, deadline_in=40)
+                created = [
+                    n
+                    for n in self._pending_names()
+                    if n != src.name and (self.dest / n).read_bytes() != b"{}"
+                ]
+                self.assertEqual(len(created), 1)
+                self.assertTrue(created[0].startswith(batch_exporter._REPLAY_PREFIX))
+                self.assertIsNone(batch_exporter._outbox_batch_prefix(created[0]))
+                runner = batch_exporter._Run(
+                    [],
+                    self.dest,
+                    self.cfg,
+                    self.client,
+                    enabled=True,
+                    extract_destination=_extract,
+                    deadline=self.clock.monotonic() + 60.0,
+                    max_retry_age_s=60.0,
+                    stats={},
+                    force=True,
+                    ignore_backoff=True,
+                    now=self.clock.now,
+                    monotonic=self.clock.monotonic,
+                    sleep=self.clock.sleep,
+                    new_seal_id=batch_exporter._new_seal_id,
+                )
+                replays = runner._replays()
+                self.assertIn(created[0], [name for name, _ in replays.get("dl-orig.json", ())])
+
+        # 3b: _collect does not split a file for another destination before its destination
+        # is admitted, preserving [v1, v2] upload order for zzzz-batch.json.
+        with self.subTest(case="collect_does_not_split_other_destination_before_admission"):
+            self._fresh()
+            other_dest = dict(_DESTINATION, table="other_events")
+            self._envelope("aaaa-dest1.json", [_row("d1-0")])
+            self._envelope("zzzz-batch.json", [v1, v2], destination=other_dest)
+            self.server.running_gets = 100
+            self._run(force=True, deadline_in=40)
+            # While dest1 is sealed and running, zzzz-batch.json must remain unsplit.
+            self.assertEqual(sorted(self._pending_names()), ["aaaa-dest1.json", "zzzz-batch.json"])
+            self.assertEqual(
+                len(json.loads((self.dest / "zzzz-batch.json").read_bytes())["rows"]), 2
+            )
+            # Finish dest1, then drain dest2 and verify [v1, v2] upload order.
+            self.server.running_gets = 0
+            self.server.reply_done = True
+            self._until_quiet(force=True)
+            other_uploads = [
+                [self._text(r) for r in upload["rows"]]
+                for upload in self._uploads()
+                if upload["job"]["configuration"]["load"]["destinationTable"]["tableId"]
+                == "other_events"
+            ]
+            self.assertEqual(other_uploads, [["v1"], ["v2"]])
+
+        # 3c: if the source file is concurrently replaced before _rewrite_pending claims it,
+        # no orphaned split file is left on disk.
+        with self.subTest(case="no_orphan_split_when_source_concurrently_replaced"):
+            self._fresh()
+            src = self._envelope("a.json", [v1, v2])
+            real_move_aside = batch_exporter._move_aside
+            raced = {"done": False}
+
+            def race_before_claim(
+                dest_dir: Path, filename: str, *, cleanup_tag: str | None = None
+            ) -> Path | None:
+                if not raced["done"] and filename == "a.json" and cleanup_tag is None:
+                    raced["done"] = True
+                    self._envelope("a.json", [v3])
+                return real_move_aside(dest_dir, filename, cleanup_tag=cleanup_tag)
+
+            self.server.reply_done = True
+            with mock.patch.object(batch_exporter, "_move_aside", side_effect=race_before_claim):
+                self._run(force=True)
+            self.assertTrue(raced["done"])
+            # No s-*.json orphan may remain; running again loads only v3, never stale v2.
+            self.assertEqual([n for n in self._pending_names() if n.startswith("s-")], [])
+            self._until_quiet(force=True)
+            self.assertEqual(self._in_table(), ["v3"])
+            self.assertFalse(src.exists())
+
+        # 3c-ii: if os.replace(staged, claim) raises OSError after before_replace created a
+        # new split file, the newly created split file is cleaned up and original rows stay.
+        with self.subTest(case="no_orphan_split_when_os_replace_raises_oserror"):
+            self._fresh()
+            src = self._envelope("a.json", [v1, v2])
+            real_replace = os.replace
+            failed = {"done": False}
+
+            def fail_staged_replace(a: str, b: str) -> None:
+                if (
+                    not failed["done"]
+                    and os.path.basename(b).startswith(batch_exporter.CLAIM_PREFIX)
+                    and os.path.basename(a) != "a.json"
+                ):
+                    failed["done"] = True
+                    raise OSError(errno.ENOSPC, "no space left on device")
+                real_replace(a, b)
+
+            with mock.patch.object(os, "replace", side_effect=fail_staged_replace):
+                self._run(force=True)
+            self.assertTrue(failed["done"])
+            self.assertEqual([n for n in self._pending_names() if n.startswith("s-")], [])
+            self.assertEqual(len(json.loads(src.read_bytes())["rows"]), 2)
+
+    def test_row_privacy_mode_recognizes_truncated_preview_and_filtered_error(self) -> None:
+        # Direct helper checks mirroring trace_inspector._stored_metadata_only.
+        truncated_meta = _row(
+            "ev-trunc",
+            content=None,
+            attributes=json.dumps(
+                {
+                    "truncated": True,
+                    "original_chars": 12000,
+                    "preview": '{"privacy_mode":"metadata_only","model":"test-model"}',
+                }
+            ),
+        )
+        self.assertEqual(batch_exporter._row_privacy_mode(truncated_meta), "metadata_only")
+
+        # Real sanitize.fit_row_bytes() output on an oversized metadata_only row.
+        oversized = _row(
+            "ev-fit",
+            content=None,
+            attributes=json.dumps(
+                {"privacy_mode": "metadata_only", "big": "x" * 20000},
+                separators=(",", ":"),
+            ),
+        )
+        fitted = sanitize.fit_row_bytes(oversized, max_row_bytes=2048)
+        self.assertEqual(batch_exporter._row_privacy_mode(fitted), "metadata_only")
+
+        # Filtered error_message when attributes collapsed to "{}".
+        filtered_err = _row(
+            "ev-err",
+            content=None,
+            attributes="{}",
+            error_message="exit_code=1 [REDACTED: 64 bytes]",
+        )
+        self.assertEqual(batch_exporter._row_privacy_mode(filtered_err), "metadata_only")
+
+        # Negative controls: explicit full privacy_mode wins even over filtered error_message;
+        # non-truncated preview or plain attributes do not match metadata_only.
+        explicit_full = _row(
+            "ev-full",
+            attributes=json.dumps({"privacy_mode": "full"}),
+            error_message="[REDACTED: 12 bytes]",
+        )
+        self.assertEqual(batch_exporter._row_privacy_mode(explicit_full), "full")
+        untruncated_preview = _row(
+            "ev-not-trunc",
+            attributes=json.dumps(
+                {"truncated": False, "preview": '{"privacy_mode":"metadata_only"}'}
+            ),
+        )
+        self.assertIsNone(batch_exporter._row_privacy_mode(untruncated_preview))
+        self.assertIsNone(batch_exporter._row_privacy_mode(_row("ev-plain")))
+
+        # End-to-end: loading a truncated metadata_only row records metadata_only_ids and
+        # deduplicates a subsequent replay of a pre-switch full dead-letter row.
+        self._fresh()
+        full_row = _row(
+            "ev-trunc",
+            content=json.dumps({"text": "secret full text"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        spool.quarantine_rows(
+            self.dest, self._envelope_dict([full_row]), [full_row], "insertAll_rejected"
+        )
+        self._envelope(f"20261230T083000Z-trunc-b000-{'0' * 16}.json", [truncated_meta])
+        self.server.reply_done = True
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(
+            self._record()["batches"][0]["files"][0].get("metadata_only_ids"),
+            _row_ids([truncated_meta]),
+        )
+        self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+        res = self._run(force=True)
+        self.assertEqual(res.delegate, ())
+        self.assertEqual(res.rows_already_loaded, 1)
+        self.assertEqual(len(self._uploads()), 1)
 
 
 if __name__ == "__main__":
