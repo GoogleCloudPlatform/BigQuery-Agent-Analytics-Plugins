@@ -48,6 +48,7 @@ _MAX_COMPLETED_TOOL_SPANS = 256
 _MAX_PENDING_LLM_CALLS = 64
 _MAX_PLANNER_STEPS = 64
 _MAX_STEP_TOOL_META = 256
+_MAX_STEP_TOOL_META_QUEUE_PER_STEP = 16
 _MAX_PLANNER_TOOL_NAMES = 64
 _MAX_PLANNER_TOOL_CALLS = 64
 _MAX_EMITTED_TOOL_STEPS = _MAX_EMITTED_STEPS
@@ -1949,6 +1950,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "open_tool_spans": {},
       "completed_tool_spans": {},
       "step_tool_meta": {},
+      "step_tool_meta_queue": {},
       "pending_planner_tool_names": [],
       "planner_tool_calls": {},
       "transcript_offset": 0,
@@ -2677,6 +2679,61 @@ def _sanitize_llm_call_bounds(raw: Any) -> dict[str, dict[str, int]]:
   return out
 
 
+def _sanitize_step_tool_meta_entry(
+    v: Any, *, privacy_mode: str | None = None
+) -> dict[str, Any] | None:
+  if not isinstance(v, dict):
+    return None
+  entry: dict[str, Any] = {}
+  if isinstance(v.get("tool_name"), str) and v["tool_name"]:
+    entry["tool_name"] = v["tool_name"][:128]
+  if isinstance(v.get("tool_call_id"), str) and v["tool_call_id"]:
+    entry["tool_call_id"] = v["tool_call_id"][:128]
+  if isinstance(v.get("span_id"), str) and v["span_id"]:
+    entry["span_id"] = v["span_id"][:64]
+  if isinstance(v.get("trace_id"), str) and v["trace_id"]:
+    entry["trace_id"] = v["trace_id"][:64]
+  lat = v.get("latency_ms")
+  if isinstance(lat, dict):
+    clean_lat = {
+        str(lk)[:32]: int(lv)
+        for lk, lv in lat.items()
+        if isinstance(lv, int)
+        and not isinstance(lv, bool)
+        and 0 <= lv <= _MAX_INT64
+    }
+    if clean_lat:
+      entry["latency_ms"] = clean_lat
+  ec = v.get("exit_code")
+  if (
+      isinstance(ec, int)
+      and not isinstance(ec, bool)
+      and _MIN_INT64 <= ec <= _MAX_INT64
+  ):
+    entry["exit_code"] = ec
+  if isinstance(v.get("failed"), bool):
+    entry["failed"] = v["failed"]
+  raw_hook_err = v.get("hook_error")
+  if (
+      isinstance(raw_hook_err, str)
+      and raw_hook_err
+      and privacy_mode != "metadata_only"
+  ):
+    entry["hook_error"] = sanitize_mod.redact_text(raw_hook_err)[:256]
+  for bkey in ("stale", "unnumbered_bleed", "reconciled"):
+    if v.get(bkey) is True:
+      entry[bkey] = True
+  for tkey in ("turn_ms", "after_ms", "ended_ms", "stale_ms"):
+    tval = v.get(tkey)
+    if (
+        isinstance(tval, int)
+        and not isinstance(tval, bool)
+        and 0 <= tval <= _MAX_TIME_MS
+    ):
+      entry[tkey] = tval
+  return entry or None
+
+
 def _sanitize_step_tool_meta(
     raw: Any, *, privacy_mode: str | None = None
 ) -> dict[str, dict[str, Any]]:
@@ -2696,55 +2753,46 @@ def _sanitize_step_tool_meta(
     step_num = int(k)
     if step_num > _MAX_INT64:
       continue
-    entry: dict[str, Any] = {}
-    if isinstance(v.get("tool_name"), str) and v["tool_name"]:
-      entry["tool_name"] = v["tool_name"][:128]
-    if isinstance(v.get("tool_call_id"), str) and v["tool_call_id"]:
-      entry["tool_call_id"] = v["tool_call_id"][:128]
-    if isinstance(v.get("span_id"), str) and v["span_id"]:
-      entry["span_id"] = v["span_id"][:64]
-    if isinstance(v.get("trace_id"), str) and v["trace_id"]:
-      entry["trace_id"] = v["trace_id"][:64]
-    lat = v.get("latency_ms")
-    if isinstance(lat, dict):
-      clean_lat = {
-          str(lk)[:32]: int(lv)
-          for lk, lv in lat.items()
-          if isinstance(lv, int)
-          and not isinstance(lv, bool)
-          and 0 <= lv <= _MAX_INT64
-      }
-      if clean_lat:
-        entry["latency_ms"] = clean_lat
-    ec = v.get("exit_code")
-    if (
-        isinstance(ec, int)
-        and not isinstance(ec, bool)
-        and _MIN_INT64 <= ec <= _MAX_INT64
-    ):
-      entry["exit_code"] = ec
-    if isinstance(v.get("failed"), bool):
-      entry["failed"] = v["failed"]
-    raw_hook_err = v.get("hook_error")
-    if (
-        isinstance(raw_hook_err, str)
-        and raw_hook_err
-        and privacy_mode != "metadata_only"
-    ):
-      entry["hook_error"] = sanitize_mod.redact_text(raw_hook_err)[:256]
-    for bkey in ("stale", "unnumbered_bleed", "reconciled"):
-      if v.get(bkey) is True:
-        entry[bkey] = True
-    for tkey in ("turn_ms", "after_ms", "ended_ms", "stale_ms"):
-      tval = v.get(tkey)
-      if (
-          isinstance(tval, int)
-          and not isinstance(tval, bool)
-          and 0 <= tval <= _MAX_TIME_MS
-      ):
-        entry[tkey] = tval
+    entry = _sanitize_step_tool_meta_entry(v, privacy_mode=privacy_mode)
     if entry:
       out[str(step_num)] = entry
+  return out
+
+
+def _sanitize_step_tool_meta_queue(
+    raw: Any, *, privacy_mode: str | None = None
+) -> dict[str, list[dict[str, Any]]]:
+  if not isinstance(raw, Mapping):
+    return {}
+  out: dict[str, list[dict[str, Any]]] = {}
+  items = list(raw.items())[-_MAX_STEP_TOOL_META:]
+  for k, v in items:
+    if not (
+        isinstance(k, str)
+        and k.isascii()
+        and k.isdigit()
+        and len(k) <= 19
+        and isinstance(v, list)
+    ):
+      continue
+    step_num = int(k)
+    if step_num > _MAX_INT64:
+      continue
+    clean_list: list[dict[str, Any]] = []
+    span_pos: dict[str, int] = {}
+    for item in v:
+      entry = _sanitize_step_tool_meta_entry(item, privacy_mode=privacy_mode)
+      if not entry:
+        continue
+      s_id = str(entry.get("span_id") or "")
+      if s_id and s_id in span_pos:
+        clean_list[span_pos[s_id]] = entry
+      else:
+        if s_id:
+          span_pos[s_id] = len(clean_list)
+        clean_list.append(entry)
+    if clean_list:
+      out[str(step_num)] = clean_list[-_MAX_STEP_TOOL_META_QUEUE_PER_STEP:]
   return out
 
 
@@ -2826,7 +2874,11 @@ def _sanitize_unhooked_tool_steps(raw: Any) -> dict[str, str]:
   }
 
 
-_EMITTED_TOOL_SIG_RE = re.compile(r"^[fm]:[0-9a-f]{16}$")
+_EMITTED_TOOL_SIG_META_RE = re.compile(r"^m:[0-9a-f]{16}$")
+_EMITTED_TOOL_SIG_FULL_DUAL_RE = re.compile(
+    r"^f:[0-9a-f]{16}:([0-9a-f]{16})$"
+)
+_EMITTED_TOOL_SIG_FULL_LEGACY_RE = re.compile(r"^f:[0-9a-f]{16}$")
 
 
 def _sanitize_emitted_tool_sigs(
@@ -2841,15 +2893,31 @@ def _sanitize_emitted_tool_sigs(
     step_i = int(k)
     if not (0 <= step_i <= _MAX_INT64):
       continue
-    if not (isinstance(v, str) and _EMITTED_TOOL_SIG_RE.match(v)):
+    if not isinstance(v, str):
       continue
-    if privacy_mode == "metadata_only" and not v.startswith("m:"):
+    norm_sig: str | None = None
+    if _EMITTED_TOOL_SIG_META_RE.match(v):
+      norm_sig = v
+    else:
+      dual_match = _EMITTED_TOOL_SIG_FULL_DUAL_RE.match(v)
+      if dual_match is not None:
+        norm_sig = (
+            f"m:{dual_match.group(1)}"
+            if privacy_mode == "metadata_only"
+            else v
+        )
+      elif (
+          privacy_mode != "metadata_only"
+          and _EMITTED_TOOL_SIG_FULL_LEGACY_RE.match(v)
+      ):
+        norm_sig = v
+    if norm_sig is None:
       continue
     s_key = str(step_i)
     cleaned.pop(s_key, None)
-    cleaned[s_key] = v
-  if len(cleaned) > _MAX_STEP_TOOL_META:
-    keep = list(cleaned.keys())[-_MAX_STEP_TOOL_META:]
+    cleaned[s_key] = norm_sig
+  if len(cleaned) > _MAX_EMITTED_TOOL_STEPS:
+    keep = list(cleaned.keys())[-_MAX_EMITTED_TOOL_STEPS:]
     cleaned = {k: cleaned[k] for k in keep}
   return cleaned
 
@@ -3652,6 +3720,9 @@ def _read_replay_file(
   merged["step_tool_meta"] = _sanitize_step_tool_meta(
       parsed.get("step_tool_meta"), privacy_mode=effective_replay_pm
   )
+  merged["step_tool_meta_queue"] = _sanitize_step_tool_meta_queue(
+      parsed.get("step_tool_meta_queue"), privacy_mode=effective_replay_pm
+  )
   merged["pending_planner_tool_names"] = _sanitize_planner_tool_names(
       parsed.get("pending_planner_tool_names")
   )
@@ -3856,6 +3927,9 @@ def _read_state_file(
   )
   merged["step_tool_meta"] = _sanitize_step_tool_meta(
       merged.get("step_tool_meta"), privacy_mode=eff_pm_load
+  )
+  merged["step_tool_meta_queue"] = _sanitize_step_tool_meta_queue(
+      merged.get("step_tool_meta_queue"), privacy_mode=eff_pm_load
   )
   merged["emitted_tool_sigs"] = _sanitize_emitted_tool_sigs(
       merged.get("emitted_tool_sigs"), privacy_mode=eff_pm_load
@@ -4103,6 +4177,11 @@ def _drop_text_for_privacy_mode(
     if isinstance(tool_meta_drop, dict):
       state["step_tool_meta"] = _sanitize_step_tool_meta(
           tool_meta_drop, privacy_mode="metadata_only"
+      )
+    tool_meta_queue_drop = state.get("step_tool_meta_queue")
+    if isinstance(tool_meta_queue_drop, dict):
+      state["step_tool_meta_queue"] = _sanitize_step_tool_meta_queue(
+          tool_meta_queue_drop, privacy_mode="metadata_only"
       )
     tool_sigs_drop = state.get("emitted_tool_sigs")
     if isinstance(tool_sigs_drop, dict):
@@ -4392,6 +4471,10 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   if "step_tool_meta" in state:
     state["step_tool_meta"] = _sanitize_step_tool_meta(
         state.get("step_tool_meta"), privacy_mode=save_pm_records
+    )
+  if "step_tool_meta_queue" in state:
+    state["step_tool_meta_queue"] = _sanitize_step_tool_meta_queue(
+        state.get("step_tool_meta_queue"), privacy_mode=save_pm_records
     )
   if "planner_tool_calls" in state:
     state["planner_tool_calls"] = _sanitize_planner_tool_calls(
@@ -8268,6 +8351,9 @@ def _build_replay_checkpoint(
   tool_meta = _sanitize_step_tool_meta(
       raw_state.get("step_tool_meta"), privacy_mode=effective_privacy_mode
   )
+  tool_meta_queue = _sanitize_step_tool_meta_queue(
+      raw_state.get("step_tool_meta_queue"), privacy_mode=effective_privacy_mode
+  )
   planner_tool_names = _sanitize_planner_tool_names(
       raw_state.get("pending_planner_tool_names")
   )
@@ -8394,6 +8480,7 @@ def _build_replay_checkpoint(
       and not open_spans
       and not completed_spans
       and not tool_meta
+      and not tool_meta_queue
       and not planner_tool_calls
       and not emitted_tool_steps
       and not emitted_tool_spans
@@ -8461,6 +8548,8 @@ def _build_replay_checkpoint(
       "step_tool_meta": tool_meta,
       "pending_planner_tool_names": planner_tool_names,
   }
+  if tool_meta_queue:
+    ckpt["step_tool_meta_queue"] = tool_meta_queue
   if turn_started_ms:
     ckpt["turn_started_ms"] = turn_started_ms
   if planner_tool_calls:

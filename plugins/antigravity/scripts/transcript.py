@@ -734,8 +734,10 @@ def tool_step_signature(
 
   Under ``metadata_only``, only structural metadata and UTF-8 byte counts are
   hashed (prefix ``m:``) so no content or error text digest persists on disk.
-  Under ``full`` (default), content and error text are also hashed (prefix
-  ``f:``) to distinguish reused step indices with identical metadata.
+  Under ``full`` (default), both the content+error digest and the structural
+  metadata digest are recorded (``f:<full16>:<meta16>``) so a mid-turn
+  downgrade to ``metadata_only`` can strip the content digest while preserving
+  the structural digest for reused-step detection.
   """
   stype = str(step.get("type") or "").strip().upper()
   sstatus = str(step.get("status") or "").strip().upper()
@@ -752,12 +754,84 @@ def tool_step_signature(
       f"{stype}\0{sstatus}\0{exp_name.lower()}\0{exp_cid}\0"
       f"{ec_str}\0{err_code}\0{created_at}\0{content_bytes}\0{err_bytes}"
   )
+  meta_digest = hashlib.sha256(meta_part.encode("utf-8")).hexdigest()[:16]
   if privacy_mode == "metadata_only":
-    digest = hashlib.sha256(meta_part.encode("utf-8")).hexdigest()[:16]
-    return f"m:{digest}"
+    return f"m:{meta_digest}"
   full_part = f"{meta_part}\0{raw_content}\0{raw_err}"
-  digest = hashlib.sha256(full_part.encode("utf-8", errors="replace")).hexdigest()[:16]
-  return f"f:{digest}"
+  full_digest = hashlib.sha256(
+      full_part.encode("utf-8", errors="replace")
+  ).hexdigest()[:16]
+  return f"f:{full_digest}:{meta_digest}"
+
+
+def _tool_sig_matches(
+    step: Mapping[str, Any], prev_sig: str, *, privacy_mode: str
+) -> bool:
+  """Returns True when ``step`` matches ``prev_sig`` under ``privacy_mode``."""
+  if prev_sig.startswith("m:"):
+    return tool_step_signature(step, privacy_mode="metadata_only") == prev_sig
+  if prev_sig.startswith("f:"):
+    parts = prev_sig.split(":")
+    if privacy_mode == "metadata_only":
+      if len(parts) == 3 and parts[2]:
+        return (
+            tool_step_signature(step, privacy_mode="metadata_only")
+            == f"m:{parts[2]}"
+        )
+      if len(parts) == 2 and parts[1]:
+        return (
+            tool_step_signature(step, privacy_mode="full").split(":")[1]
+            == parts[1]
+        )
+      return False
+    if len(parts) == 3:
+      return tool_step_signature(step, privacy_mode="full") == prev_sig
+    if len(parts) == 2 and parts[1]:
+      return (
+          tool_step_signature(step, privacy_mode="full").split(":")[1]
+          == parts[1]
+      )
+    return False
+  return False
+
+
+def _step_meta_candidates(
+    step_tool_meta: Mapping[str, Any] | None,
+    step_tool_meta_queue: Mapping[str, Sequence[Mapping[str, Any]]] | None,
+    s_key: str,
+) -> list[Mapping[str, Any]]:
+  """Returns ordered metadata candidates (FIFO queue entries, then primary)."""
+  ordered: list[Mapping[str, Any]] = []
+  span_pos: dict[str, int] = {}
+
+  def _add(item: Any) -> None:
+    if not isinstance(item, Mapping):
+      return
+    s_id = str(item.get("span_id") or "")
+    if s_id and s_id in span_pos:
+      ordered[span_pos[s_id]] = item
+    else:
+      if s_id:
+        span_pos[s_id] = len(ordered)
+      ordered.append(item)
+
+  if isinstance(step_tool_meta_queue, Mapping):
+    queued = step_tool_meta_queue.get(s_key)
+    if isinstance(queued, Sequence) and not isinstance(
+        queued, (str, bytes, bytearray)
+    ):
+      for q_item in queued:
+        _add(q_item)
+  if isinstance(step_tool_meta, Mapping):
+    primary = step_tool_meta.get(s_key)
+    if isinstance(primary, Mapping):
+      _add(primary)
+    elif isinstance(primary, Sequence) and not isinstance(
+        primary, (str, bytes, bytearray)
+    ):
+      for p_item in primary:
+        _add(p_item)
+  return ordered
 
 
 def step_matches_tool_meta(
@@ -1123,7 +1197,8 @@ def steps_to_rows(
     pending_user_input_hashes: list[str] | None = None,
     turn_emitted_user_hashes: set[str] | None = None,
     transcript_emitted_user_hashes: list[str] | None = None,
-    step_tool_meta: Mapping[str, Mapping[str, Any]] | None = None,
+    step_tool_meta: Mapping[str, Any] | None = None,
+    step_tool_meta_queue: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     pending_planner_tool_names: list[str] | None = None,
     planner_tool_calls: dict[str, list[dict[str, str]]] | None = None,
     emitted_tool_steps: set[int] | None = None,
@@ -1229,7 +1304,7 @@ def steps_to_rows(
       else "full"
   )
   batch_consumed_spans: set[str] = set()
-  batch_consumed_meta_keys: set[str] = set()
+  batch_consumed_meta_entries: set[tuple[str, int]] = set()
 
   def _record_reconciled_tool_span(span_val: str) -> None:
     if not span_val:
@@ -1247,7 +1322,7 @@ def steps_to_rows(
     s_key = str(step_i)
     eff_emitted_sigs.pop(s_key, None)
     eff_emitted_sigs[s_key] = sig
-    while len(eff_emitted_sigs) > 256:
+    while len(eff_emitted_sigs) > 4096:
       oldest_k = next(iter(eff_emitted_sigs))
       eff_emitted_sigs.pop(oldest_k, None)
 
@@ -1348,14 +1423,10 @@ def steps_to_rows(
       allow_tool_reuse = False
       if step_is_tool_step(step):
         prev_sig = eff_emitted_sigs.get(str(step_idx))
-        if prev_sig is not None:
-          cmp_pm = (
-              "metadata_only"
-              if (eff_sig_pm == "metadata_only" or prev_sig.startswith("m:"))
-              else "full"
-          )
-          if tool_step_signature(step, privacy_mode=cmp_pm) != prev_sig:
-            allow_tool_reuse = True
+        if prev_sig is not None and not _tool_sig_matches(
+            step, prev_sig, privacy_mode=eff_sig_pm
+        ):
+          allow_tool_reuse = True
       if not allow_tool_reuse:
         return None
 
@@ -1653,47 +1724,73 @@ def steps_to_rows(
 
     if step_is_tool_step(step):
       t_id, inv_id, p_span = _ensure_turn_ids(bump=False)
-      meta_raw = (
-          step_tool_meta.get(str(step_idx))
-          if has_int_idx and step_idx >= 0 and isinstance(step_tool_meta, Mapping)
-          else None
-      )
-      meta_span_id = (
-          str(meta_raw.get("span_id") or "")
-          if isinstance(meta_raw, Mapping)
-          else ""
-      )
-      meta_consumed = isinstance(meta_raw, Mapping) and (
-          meta_raw.get("reconciled") is True
-          or (
-              bool(meta_span_id)
-              and (
-                  meta_span_id in batch_consumed_spans
-                  or (
-                      reconciled_tool_spans is not None
-                      and meta_span_id in reconciled_tool_spans
-                  )
-              )
+      explicit_name, step_call_id = _step_tool_identity(step)
+      s_key_step = str(step_idx) if has_int_idx and step_idx >= 0 else ""
+      raw_candidates = (
+          _step_meta_candidates(
+              step_tool_meta, step_tool_meta_queue, s_key_step
           )
-          or (has_int_idx and str(step_idx) in batch_consumed_meta_keys)
+          if s_key_step
+          else []
       )
-      if meta_consumed:
-        meta_raw = None
-      meta_ok, matched_slot_name = (
-          step_matches_tool_meta(
+      unconsumed_candidates: list[tuple[int, Mapping[str, Any]]] = []
+      for cand_idx, cand in enumerate(raw_candidates):
+        cand_span_id = str(cand.get("span_id") or "")
+        if (
+            cand.get("reconciled") is True
+            or (
+                bool(cand_span_id)
+                and (
+                    cand_span_id in batch_consumed_spans
+                    or (
+                        reconciled_tool_spans is not None
+                        and cand_span_id in reconciled_tool_spans
+                    )
+                )
+            )
+            or (s_key_step, cand_idx) in batch_consumed_meta_entries
+        ):
+          continue
+        unconsumed_candidates.append((cand_idx, cand))
+
+      meta: Mapping[str, Any] | None = None
+      matched_slot_name = ""
+      matched_cand_idx: int | None = None
+      if step_call_id and unconsumed_candidates:
+        for cand_idx, cand in unconsumed_candidates:
+          if str(cand.get("tool_call_id") or "") != step_call_id:
+            continue
+          c_ok, c_slot = step_matches_tool_meta(
               step,
-              meta_raw,
+              cand,
               trace_id=t_id,
               planner_tool_calls=eff_planner_calls,
               emitted_tool_steps=eff_emitted_tools,
           )
-          if isinstance(meta_raw, Mapping)
-          else (False, "")
+          if c_ok:
+            meta = cand
+            matched_slot_name = c_slot
+            matched_cand_idx = cand_idx
+            break
+      if meta is None and unconsumed_candidates:
+        for cand_idx, cand in unconsumed_candidates:
+          c_ok, c_slot = step_matches_tool_meta(
+              step,
+              cand,
+              trace_id=t_id,
+              planner_tool_calls=eff_planner_calls,
+              emitted_tool_steps=eff_emitted_tools,
+          )
+          if c_ok:
+            meta = cand
+            matched_slot_name = c_slot
+            matched_cand_idx = cand_idx
+            break
+      meta_raw = (
+          unconsumed_candidates[-1][1] if unconsumed_candidates else None
       )
-      meta = meta_raw if meta_ok and isinstance(meta_raw, Mapping) else None
 
       tool_name = stype.lower()
-      explicit_name, step_call_id = _step_tool_identity(step)
       meta_tool_name = (
           str(meta.get("tool_name") or "") if meta is not None else ""
       )
@@ -1837,8 +1934,8 @@ def steps_to_rows(
         if meta.get("span_id"):
           _do(_record_emitted_tool_span, str(meta["span_id"]))
           _do(_record_reconciled_tool_span, str(meta["span_id"]))
-        if has_int_idx and step_idx >= 0:
-          _do(batch_consumed_meta_keys.add, str(step_idx))
+        if s_key_step and matched_cand_idx is not None:
+          _do(batch_consumed_meta_entries.add, (s_key_step, matched_cand_idx))
       if (
           not row_tool_call_id
           and best_calls is not None
