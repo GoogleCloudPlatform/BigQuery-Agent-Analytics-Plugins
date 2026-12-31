@@ -506,6 +506,9 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             "max-tokens",
             "maxTokens",
             "MAXtokens",
+            "max-TOkens",
+            "max_TOkens",
+            "TOkens",
             "input-tokens",
             "inputTokens",
             "output-tokens",
@@ -529,18 +532,34 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 )
 
         # Names longer than 128 chars must evaluate cleanly without entering the
-        # bounded standalone flag cache (matching sanitize.is_sensitive_key).
-        cache = self._bq_only._DIAG_SENSITIVE_LIST_FLAG_CACHE
+        # bounded sensitive-key caches in both sanitize.py and standalone bigquery_rest.py.
+        diag_cache = self._bq_only._DIAG_SENSITIVE_LIST_FLAG_CACHE
+        san_cache = sanitize._SENSITIVE_KEY_CACHE
         long_flag = "x" * 120 + "_password"
         exact_128_flag = "x" * 119 + "_password"
         self.assertGreater(len(long_flag), 128)
         self.assertEqual(len(exact_128_flag), 128)
-        cache.pop(long_flag, None)
-        cache.pop(exact_128_flag, None)
-        self.assertTrue(self._bq_only._diag_is_sensitive_list_flag(long_flag))
-        self.assertNotIn(long_flag, cache)
-        self.assertTrue(self._bq_only._diag_is_sensitive_list_flag(exact_128_flag))
-        self.assertIn(exact_128_flag, cache)
+        for cache, fn in (
+            (diag_cache, self._bq_only._diag_is_sensitive_list_flag),
+            (san_cache, sanitize.is_sensitive_key),
+        ):
+            cache.pop(long_flag, None)
+            cache.pop(exact_128_flag, None)
+            self.assertTrue(fn(long_flag))
+            self.assertNotIn(long_flag, cache)
+            self.assertTrue(fn(exact_128_flag))
+            self.assertIn(exact_128_flag, cache)
+
+        # Mixed-case safe telemetry flags where camelCase splits away from the
+        # canonical safe name must stay unredacted via plain_norm lookup.
+        for safe_flag in ("max-TOkens", "max_TOkens", "TOkens"):
+            with self.subTest(safe_flag=safe_flag):
+                self.assertFalse(sanitize.is_sensitive_key(safe_flag))
+                self.assertFalse(self._bq_only._diag_is_sensitive_list_flag(safe_flag))
+                self._assert_all_surfaces_exact(
+                    f'["helper", "--{safe_flag}", "4096"]',
+                    f'["helper", "--{safe_flag}", "4096"]',
+                )
 
         for text, want in (
             (
@@ -662,6 +681,12 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 '["helper", "--MAXtokens", "4096"]',
                 '["helper", "--MAXtokens", "4096"]',
             ),
+            # Mixed-case safe telemetry whose CamelCase split contains `token`
+            # (`max_token_s`, `token_s`) must stay safe via plain_norm check.
+            (
+                '["helper", "--max-TokenS", "4096", "--max_TokenS", "8192", "--TokenS", "512"]',
+                '["helper", "--max-TokenS", "4096", "--max_TokenS", "8192", "--TokenS", "512"]',
+            ),
             # Substring-only sensitive list flags.
             (
                 "['--private-key-file', 'S3cr3tVal999', 'keep']",
@@ -691,6 +716,28 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
         self.assertEqual(
             self._bq_only._DIAG_SENSITIVE_SUBSTRINGS, sanitize._SENSITIVE_SUBSTRINGS
         )
+        # Keys longer than 128 chars must not pollute either sensitivity cache,
+        # while keys up to 128 chars are cached.
+        short_key = "custom_" + "a" * 121  # len == 128
+        long_key = "custom_" + "b" * 122  # len == 129
+        sanitize._SENSITIVE_KEY_CACHE.pop(short_key, None)
+        sanitize._SENSITIVE_KEY_CACHE.pop(long_key, None)
+        self._bq_only._DIAG_SENSITIVE_LIST_FLAG_CACHE.pop(short_key, None)
+        self._bq_only._DIAG_SENSITIVE_LIST_FLAG_CACHE.pop(long_key, None)
+        try:
+            self.assertFalse(sanitize.is_sensitive_key(short_key))
+            self.assertFalse(sanitize.is_sensitive_key(long_key))
+            self.assertIn(short_key, sanitize._SENSITIVE_KEY_CACHE)
+            self.assertNotIn(long_key, sanitize._SENSITIVE_KEY_CACHE)
+            self.assertFalse(self._bq_only._diag_is_sensitive_list_flag(short_key))
+            self.assertFalse(self._bq_only._diag_is_sensitive_list_flag(long_key))
+            self.assertIn(short_key, self._bq_only._DIAG_SENSITIVE_LIST_FLAG_CACHE)
+            self.assertNotIn(long_key, self._bq_only._DIAG_SENSITIVE_LIST_FLAG_CACHE)
+        finally:
+            sanitize._SENSITIVE_KEY_CACHE.pop(short_key, None)
+            sanitize._SENSITIVE_KEY_CACHE.pop(long_key, None)
+            self._bq_only._DIAG_SENSITIVE_LIST_FLAG_CACHE.pop(short_key, None)
+            self._bq_only._DIAG_SENSITIVE_LIST_FLAG_CACHE.pop(long_key, None)
 
     def test_token_command_timeout_redacts_mixed_case_list_flags(self) -> None:
         import bigquery_rest
@@ -1152,6 +1199,358 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             "tool --password abc_token=' & api_key='a'xy|grep KEEP",
             "tool --password [REDACTED]|grep KEEP",
         )
+
+    def test_closed_same_level_dq_continuation_avoids_over_redaction_and_leaks(self) -> None:
+        # Outer double-quoted wrapper closing right after a short-flag list item
+        # must not swallow following arguments or mask a subsequent secret.
+        for text, want in (
+            (
+                'run("["--password", "-p"", arg, "other")',
+                'run("["--password", "-p"", arg, "other")',
+            ),
+            (
+                '{"cmd": "run(\\"[\\"--password\\", \\"-p\\"\\", arg, \\"later\\")", "k": 1}',
+                '{"cmd": "run(\\"[\\"--password\\", \\"-p\\"\\", arg, \\"later\\")", "k": 1}',
+            ),
+            (
+                'run("["--password", "-p"", arg); run("other")',
+                'run("["--password", "-p"", arg); run("other")',
+            ),
+            (
+                'run("["--password", "-p"", arg); exec(["--token", "S3cr3tAlphaNum999"])',
+                'run("["--password", "-p"", arg); exec(["--token", "[REDACTED]"])',
+            ),
+            (
+                'run("["--password", "-p"", arg)',
+                'run("["--password", "-p"", arg)',
+            ),
+            (
+                "run(\"['--password', '-p'\", arg, \"other\")",
+                "run(\"['--password', '-p'\", arg, \"other\")",
+            ),
+            (
+                'run("["--password", "-p"", arg, "a", "unclosed',
+                'run("["--password", "-p"", arg, "a", "unclosed',
+            ),
+            (
+                'run("["--password", "-p"", password=",S3cr3tLeak999',
+                'run("["--password", "-p"", password=[REDACTED]',
+            ),
+            # Stray unquoted double-quote continuations must still redact.
+            (
+                '5" ["--password", "-p" "-s", "keep"]',
+                '5" ["--password", "[REDACTED]" "[REDACTED]", "keep"]',
+            ),
+            (
+                json.dumps({"cmd": '5" ["--password", "-p" "-s", "keep"]', "k": 1}),
+                json.dumps(
+                    {"cmd": '5" ["--password", "[REDACTED]" "[REDACTED]", "keep"]', "k": 1}
+                ),
+            ),
+        ):
+            self._assert_all_surfaces_exact(text, want)
+
+        # Following key=value secret or paired later calls after a stray double quote
+        # must redact cleanly across all surfaces even when outer quotes are even or
+        # nested inside JSON.
+        for pw_case, secret, keep in (
+            (
+                'run("["--password", "-p"", password=",S3cr3tLeak999")',
+                "S3cr3tLeak999",
+                'run("["--password", "-p"", password=',
+            ),
+            (
+                'echo "hi"; ["--password", "-p"", password=",S3cr3tLeak999"); run("other")',
+                "S3cr3tLeak999",
+                'run("other")',
+            ),
+            (
+                'tr -d \'"\' f; ["--password", "-p"", arg); exec(["--token", "S3cr3tAlphaNum999"]) | grep KEEP',
+                "S3cr3tAlphaNum999",
+                "KEEP",
+            ),
+            (
+                '{"msg":"[\\"--password\\", \\"-p\\"\\", password=\\",S3cr3tLeak999\\") host=db1","k":1}',
+                "S3cr3tLeak999",
+                "host=db1",
+            ),
+            (
+                '["--password", "-p" "\'ab+cSecret99=", "KeepSafe"]',
+                "ab+cSecret99=",
+                "KeepSafe",
+            ),
+            (
+                'echo "hi"; ["--privateKey", "-p" "\'5"_S3cr3tVal99", "KeepSafe"], arg)',
+                "S3cr3tVal99",
+                "KeepSafe",
+            ),
+        ):
+            for label, fn in self._surfaces():
+                with self.subTest(surface=label, text=pw_case):
+                    got = fn(pw_case)
+                    self.assertNotIn(secret, got)
+                    self.assertIn(keep, got)
+                    self.assertEqual(fn(got), got)
+
+        # Stray double quote before newline must remain idempotent after line-folding.
+        nl_case = 'echo "hi"; ["--password", "-p""\nstatus=401'
+        for label, fn in self._surfaces():
+            with self.subTest(surface=label, text=nl_case):
+                got = fn(nl_case)
+                self.assertIn("status=401", got)
+                self.assertEqual(fn(got), got)
+
+    def test_padded_base64_secret_like_chunk_inside_quotes_stays_intact(self) -> None:
+        for text, want in (
+            (
+                "tool --password abc_token='ab+cSecret99='xy",
+                "tool --password [REDACTED]",
+            ),
+            (
+                "tool --password abc_token='ab/cSecret99='xy|grep KEEP",
+                "tool --password [REDACTED]|grep KEEP",
+            ),
+            (
+                "tool --password abc_token='ab+token='xy",
+                "tool --password [REDACTED]",
+            ),
+        ):
+            self._assert_all_surfaces_exact(text, want)
+
+        # Real closed secret entry after a path-like prefix must still redact.
+        closed_ctrl = "tool --password '/path/token='S3cr3tVal'"
+        for label, fn in self._surfaces():
+            with self.subTest(surface=label, text=closed_ctrl):
+                got = fn(closed_ctrl)
+                self.assertNotIn("S3cr3tVal", got)
+                self.assertEqual(fn(got), got)
+
+    def test_list_flag_single_quote_does_not_break_idempotency_across_depths(self) -> None:
+        bases = (
+            "grep 'token=' f; [\"--password\", \"-p\" \"'Z9xSecret771K8vR\", \"KeepSafeNeighbor42\"]|grep KEEP",
+            "grep 'token=' f; [\"--privateKey\", \"-p\" \"'Z9xSecret771K8vR\", \"KeepSafeNeighbor42\"]|grep KEEP",
+            "grep 'token=' f; [\"--password\", \"-p\" \"abc'Z9xSecret771K8vR\", \"KeepSafeNeighbor42\"]|grep KEEP",
+        )
+        for base in bases:
+            variants = (
+                ("d0", base, False),
+                ("d1_compact", json.dumps({"msg": base}, separators=(",", ":")), True),
+                ("d1_indent", json.dumps({"msg": base}, indent=2), True),
+                ("d2", json.dumps({"outer": json.dumps({"msg": base})}), True),
+                (
+                    "d3",
+                    json.dumps(json.dumps({"outer": json.dumps({"msg": base})})),
+                    True,
+                ),
+            )
+            for depth_label, raw, expect_json in variants:
+                outputs: dict[str, str] = {}
+                for surface, fn in self._surfaces():
+                    with self.subTest(
+                        base=base[:32], depth=depth_label, surface=surface
+                    ):
+                        pass1 = fn(raw)
+                        pass2 = fn(pass1)
+                        outputs[surface] = pass1
+                        self.assertNotIn("Z9xSecret771K8vR", pass1)
+                        self.assertIn("KeepSafeNeighbor42", pass1)
+                        self.assertIn("KEEP", pass1)
+                        self.assertEqual(pass2, pass1, "Two-pass idempotency failed")
+                        if expect_json:
+                            json.loads(pass1)
+                self.assertEqual(outputs["RD"], outputs["ST"])
+
+    def test_escaped_apostrophe_embedded_cli_flag_preserves_stop_delimiters(self) -> None:
+        for text, want in (
+            (
+                "tool --password abc_token='it\\'s',KEEP",
+                "tool --password [REDACTED],KEEP",
+            ),
+            (
+                "tool --password abc_token='it\\'s'}",
+                "tool --password [REDACTED]}",
+            ),
+            (
+                "tool --password abc_token='it\\'s'xy,KEEP",
+                "tool --password [REDACTED],KEEP",
+            ),
+            (
+                "tool --password abc_token='it\\'s'xy}",
+                "tool --password [REDACTED]}",
+            ),
+        ):
+            self._assert_all_surfaces_exact(text, want)
+
+        # NUL-delimited flag boundary path with escaped apostrophe preserves `,KEEP`.
+        for nul_flag in (
+            "tool --password\x00abc_token='it\\'s',KEEP",
+            "tool --password\x00abc_token='it\\'s'xy,KEEP",
+        ):
+            self.assertEqual(
+                sanitize.redact_text(nul_flag),
+                "tool --password\x00[REDACTED],KEEP",
+            )
+            self.assertEqual(
+                sanitize.redact_diagnostic(nul_flag, 0),
+                "tool --password[REDACTED],KEEP",
+            )
+        # Trailing NUL stops embedded escaped-apostrophe flag values in redact_text.
+        nul_tail = "tool --password abc_token='it\\'s'\x00KEEP"
+        got_rt = sanitize.redact_text(nul_tail)
+        self.assertEqual(got_rt, "tool --password '[REDACTED]'\x00KEEP")
+        pass2 = sanitize.redact_text(got_rt)
+        self.assertEqual(pass2, "tool --password [REDACTED]\x00KEEP")
+        self.assertEqual(sanitize.redact_text(pass2), pass2)
+
+    def test_json_string_end_numeric_lookahead_redacts_numeric_prefixed_chunks(self) -> None:
+        for text, want in (
+            (
+                "['--password', '-p' \",123 S3cr3t\", 'keep']",
+                "['--password', '[REDACTED]' \"[REDACTED]\", 'keep']",
+            ),
+            (
+                '["--password", "part1" ",123 S3cr3t", "keep"]',
+                '["--password", "[REDACTED]" "[REDACTED]", "keep"]',
+            ),
+            (
+                '["--password", "part1" ",123]", "keep"]',
+                '["--password", "[REDACTED]" "[REDACTED]", "keep"]',
+            ),
+            (
+                '["--password", "part1" ",123,S3cr3t", "keep"]',
+                '["--password", "[REDACTED]" "[REDACTED]", "keep"]',
+            ),
+            # Valid JSON numeric siblings and cut-JSON controls must stay intact.
+            (
+                '{"a": "[\'--password\', \'-p\'", 123, "b": 1}',
+                '{"a": "[\'--password\', \'-p\'", 123, "b": 1}',
+            ),
+            (
+                'password=x_token=",5 x',
+                'password=[REDACTED]",5 x',
+            ),
+        ):
+            self._assert_all_surfaces_exact(text, want)
+
+    def test_escaped_backslash_before_closing_sq_preserves_flag_pipe(self) -> None:
+        for text, want in (
+            (
+                "tool --password abc_token='sec\\\\'xy|grep KEEP",
+                "tool --password [REDACTED]|grep KEEP",
+            ),
+            (
+                json.dumps({"c": "tool --password abc_token='sec\\\\'xy|grep KEEP"}),
+                json.dumps({"c": "tool --password [REDACTED]|grep KEEP"}),
+            ),
+            (
+                "tool --password abc_token='it\\'s_secret'xy|grep KEEP",
+                "tool --password [REDACTED]|grep KEEP",
+            ),
+            (
+                "tool --password abc_token='it\\'s secret' host=db1",
+                "tool --password [REDACTED] host=db1",
+            ),
+            (
+                json.dumps({"c": "tool --password abc_token='it\\'s secret' host=db1"}),
+                json.dumps({"c": "tool --password [REDACTED] host=db1"}),
+            ),
+        ):
+            self._assert_all_surfaces_exact(text, want)
+
+    def test_standalone_single_element_flag_eq_value_and_timeout_parity(self) -> None:
+        import bigquery_rest
+
+        flags = (
+            "--passPhrase",
+            "--clientSecret",
+            "--privateKey",
+            "--dbPassword",
+            "--secret-key",
+            "--bearer",
+            "--jwt",
+            "--cookie",
+            "--pwd",
+        )
+        for flag in flags:
+            text = (
+                f"Command '['helper', '{flag}=exampleValue123']' "
+                "timed out after 5 seconds"
+            )
+            want = (
+                f"Command '['helper', '{flag}=[REDACTED]']' "
+                "timed out after 5 seconds"
+            )
+            self._assert_all_surfaces_exact(text, want)
+
+        # Safe telemetry single-element `--flag=value` stays unredacted.
+        for safe_flag in ("--max-tokens", "--max-TokenS", "--max_TokenS", "--TokenS"):
+            safe_text = (
+                f"Command '['helper', '{safe_flag}=4096']' "
+                "timed out after 5 seconds"
+            )
+            self._assert_all_surfaces_exact(safe_text, safe_text)
+
+        # End-to-end TokenProvider._run_token_command TimeoutExpired parity in
+        # both integrated and true standalone modes.
+        for flag in ("--passPhrase", "--clientSecret", "--privateKey", "--secret-key"):
+            cmd = ["helper", f"{flag}=exampleValue123"]
+            err = subprocess.TimeoutExpired(cmd=cmd, timeout=5)
+            want = (
+                f"Access token command failed: Command '['helper', "
+                f"'{flag}=[REDACTED]']' timed out after 5 seconds"
+            )
+            for label, mod, hide_sanitize in (
+                ("integrated", bigquery_rest, False),
+                ("standalone", self._bq_only, True),
+            ):
+                with self.subTest(flag=flag, mode=label):
+                    provider = mod.TokenProvider(access_token_command=cmd)
+                    saved_san = (
+                        sys.modules.pop("sanitize", None) if hide_sanitize else None
+                    )
+                    saved_path = list(sys.path)
+                    if hide_sanitize:
+                        sys.path = [
+                            p
+                            for p in sys.path
+                            if Path(p).resolve() != _SCRIPTS_DIR.resolve()
+                        ]
+                    try:
+                        if hide_sanitize:
+                            self.assertIsNone(mod._import_sibling("sanitize"))
+                        with mock.patch.object(mod.subprocess, "run", side_effect=err):
+                            with self.assertRaises(mod.TokenError) as ctx:
+                                provider._run_token_command(cmd, {})
+                        self.assertEqual(str(ctx.exception), want)
+                        self.assertNotIn("exampleValue123", str(ctx.exception))
+                    finally:
+                        sys.path = saved_path
+                        if saved_san is not None:
+                            sys.modules["sanitize"] = saved_san
+
+    def test_standalone_marker_before_deep_json_backslash_parity(self) -> None:
+        cases = (
+            (
+                "d2",
+                json.dumps(json.dumps(r'api_key="v_secret_token="v_secret\\"-x')),
+                json.dumps(json.dumps('api_key="[REDACTED]"-x')),
+            ),
+            (
+                "d2_run19",
+                json.dumps(json.dumps(r'api_key="v_secret_token="v_secret\\\\"-x')),
+                json.dumps(json.dumps('api_key="[REDACTED]"-x')),
+            ),
+            (
+                "d3",
+                json.dumps(
+                    json.dumps(json.dumps(r'api_key="v_secret_token="v_secret\\"-x'))
+                ),
+                json.dumps(json.dumps(json.dumps('api_key="[REDACTED]"-x'))),
+            ),
+        )
+        for label, raw, want in cases:
+            with self.subTest(case=label):
+                self._assert_all_surfaces_exact(raw, want)
 
 
 if __name__ == "__main__":
