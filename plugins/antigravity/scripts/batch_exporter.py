@@ -949,15 +949,17 @@ def _rows_part(raw: bytes) -> tuple[dict[str, Any], bytes] | None:
         return None
 
 
+def _try_ndjson_line(row: Any) -> bytes | None:
+    """Return the NDJSON line for ``row``, or None when a load job should not carry it."""
+    try:
+        return ndjson_line(row)
+    except ValueError:
+        return None
+
+
 def _lines(rows: Sequence[Any]) -> list[bytes | None]:
     """The NDJSON line of each row; None for a row a load job should not carry."""
-    lines: list[bytes | None] = []
-    for row in rows:
-        try:
-            lines.append(ndjson_line(row))
-        except ValueError:
-            lines.append(None)
-    return lines
+    return [_try_ndjson_line(row) for row in rows]
 
 
 def _row_ids(
@@ -4414,7 +4416,7 @@ class _Run:
                 continue
             if disp == "project_metadata_only":
                 eff_row = self._project_metadata_only_row(rows[at])
-                eff_line = ndjson_line(eff_row)
+                eff_line = _try_ndjson_line(eff_row)
                 if eff_line is not None and _row_digest(eff_line) in listed.loaded_digests.get(
                     row_id, ()
                 ):
@@ -5995,7 +5997,7 @@ class _Run:
                 continue
             if disp == "project_metadata_only":
                 row = self._project_metadata_only_row(row)
-                line = ndjson_line(row)
+                line = _try_ndjson_line(row)
                 if line is not None and _row_digest(line) in listed.loaded_digests.get(row_id, ()):
                     continue
             by = self._set_aside_by(row_id, line, pending_prefix, row=row)
@@ -6097,7 +6099,7 @@ class _Run:
             )
             if disp == "project_metadata_only":
                 eff_row = self._project_metadata_only_row(row)
-                eff_line = ndjson_line(eff_row)
+                eff_line = _try_ndjson_line(eff_row)
                 if (dest_table, row_id, _row_text(eff_row, eff_line)) in target_texts:
                     return True
         return False
@@ -7583,7 +7585,7 @@ class _Run:
                     continue
                 if disp == "project_metadata_only":
                     row = self._project_metadata_only_row(row)
-                    line = ndjson_line(row)
+                    line = _try_ndjson_line(row)
                     if line is not None and _row_digest(line) in listed.loaded_digests.get(
                         row_id, ()
                     ):

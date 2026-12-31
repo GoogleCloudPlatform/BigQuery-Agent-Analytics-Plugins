@@ -21600,6 +21600,7 @@ class ChangedContentTest(_ExporterTestBase):
         )
         self.assertIn("row_texts", hints_delegate)
         fns = (
+            batch_exporter._try_ndjson_line,
             batch_exporter._Run._screen,
             batch_exporter._Run._delegate,
             batch_exporter._Run._live_delegated_texts,
@@ -23839,6 +23840,191 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertEqual(json.loads(d2_rows[0]["latency_ms"]), {"total_ms": 999})
             self.assertEqual(json.loads(d2_rows[0]["content"]), {"text_bytes": 17})
             self.assertNotIn("SECRET_GAMMA_BODY", d2.read_text(encoding="utf-8"))
+
+    def test_projected_metadata_only_non_loadable_rows_never_crash(self) -> None:
+        """Non-loadable structural corrections stay privacy-safe across all projection paths."""
+        bid_meta = "20261231T120000Z-meta01"
+        bid_a = "20261231T120100Z-full01"
+        bid_b = "20261231T120200Z-full02"
+        bid_c = "20261231T120300Z-full03"
+        meta_ok = _row(
+            "ev-nonload-proj",
+            content=None,
+            status="OK",
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+        ev_healthy = _row(
+            "ev-nonload-healthy",
+            content=None,
+            status="OK",
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+        ev_other = _row(
+            "ev-nonload-other",
+            content=None,
+            status="OK",
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+
+        def make_bad(secret: str, **overrides: Any) -> dict[str, Any]:
+            row = _row(
+                "ev-nonload-proj",
+                content=json.dumps({"text": secret}),
+                content_parts=[{"text": f"PART_{secret}"}],
+                status="ERROR",
+                error_message=f"raw_err_{secret}",
+                attributes=json.dumps(
+                    {"model": "test-model", "privacy_mode": "full", "secret_k": secret}
+                ),
+            )
+            row.update(overrides)
+            return row
+
+        variants = (
+            ("int_latency", make_bad("SECRET_INT_VAL001", latency_ms=120)),
+            ("invalid_json_latency", make_bad("SECRET_INV_VAL001", latency_ms="{not_valid_json")),
+            ("bare_json_str_latency", make_bad("SECRET_STR_VAL001", latency_ms='"123ms"')),
+            ("empty_timestamp", make_bad("SECRET_TS__VAL001", timestamp="")),
+            ("lone_surrogate", make_bad("SECRET_SUR_VAL001", session_id="sess-\ud800")),
+        )
+
+        for label, bad_row in variants:
+            with self.subTest(case="screen_and_streaming", variant=label):
+                self._fresh()
+                self.server.reply_done = True
+                self._envelope(f"{bid_meta}-b000-{'0' * 16}.json", [meta_ok])
+                self.assertEqual(self._run(force=True), _DONE)
+
+                bad_name = f"{bid_a}-b000-{'1' * 16}.json"
+                bad_path = self.dest / bad_name
+                bad_path.write_bytes(
+                    batch_exporter._envelope_bytes(self._envelope_dict([bad_row]))
+                )
+                self._envelope("zz_healthy.json", [ev_healthy])
+
+                res = self._run(force=True)
+                self.assertEqual([p.name for p in res.delegate], [bad_name])
+                with self.server.lock:
+                    self.assertIn("ev-nonload-healthy", [r["event_id"] for r in self.server.table])
+
+                raw_bad = bad_path.read_bytes()
+                env_bad = json.loads(raw_bad)
+                self.assertEqual(len(env_bad["rows"]), 1)
+                proj_row = env_bad["rows"][0]
+                self.assertEqual(proj_row["status"], "ERROR")
+                self.assertEqual(proj_row["content_parts"], [])
+                self.assertEqual(
+                    json.loads(proj_row["attributes"])["privacy_mode"], "metadata_only"
+                )
+                text_bad = raw_bad.decode("utf-8")
+                self.assertNotIn("SECRET_", text_bad)
+                self.assertNotIn("raw_err_", text_bad)
+                self.assertNotIn("PART_", text_bad)
+
+                # Both fast-path digest match and full rescreen (expected_digest=None) succeed.
+                snap_fast = batch_exporter.screen_envelope_for_streaming(
+                    bad_path,
+                    self.dest,
+                    self.cfg,
+                    extract_destination=_extract,
+                    stats={},
+                    raw=raw_bad,
+                    expected_digest=res.delegated_digests[bad_name],
+                )
+                self.assertEqual(snap_fast.action, "send")
+                snap_rescreen = batch_exporter.screen_envelope_for_streaming(
+                    bad_path,
+                    self.dest,
+                    self.cfg,
+                    extract_destination=_extract,
+                    stats={},
+                    raw=raw_bad,
+                    expected_digest=None,
+                )
+                self.assertEqual(snap_rescreen.action, "send")
+                assert snap_rescreen.envelope is not None
+                self.assertEqual(snap_rescreen.envelope["rows"][0]["status"], "ERROR")
+
+        with self.subTest(case="delegated_and_pending_dedup_via_none_line"):
+            self._fresh()
+            self.server.reply_done = True
+            self._envelope(f"{bid_meta}-b000-{'0' * 16}.json", [meta_ok])
+            self.assertEqual(self._run(force=True), _DONE)
+
+            bad_1 = make_bad("SECRET_ALPHA_0001", latency_ms=120)
+            bad_2 = make_bad("SECRET_BETAS_0002", latency_ms=120)
+            f0 = self._envelope("00_filler.json", [ev_healthy])
+            env0 = json.loads(f0.read_bytes())
+            env0["destination"] = dict(env0["destination"], table="other_table")
+            f0.write_bytes(json.dumps(env0).encode("utf-8"))
+
+            d1_name = f"{bid_a}-b000-{'1' * 16}.json"
+            d2_name = f"{bid_b}-b000-{'2' * 16}.json"
+            p3_name = f"{bid_c}-b000-{'3' * 16}.json"
+            d1 = self._envelope(d1_name, [bad_1], attempts=1)
+            d2 = self._envelope(d2_name, [bad_2, ev_other], attempts=1)
+            p3 = self._envelope(p3_name, [bad_2])
+
+            self.server.reply_done = False
+            self.server.running_gets = 100
+            res = self._run(force=True, deadline_in=40)
+            self.assertEqual([p.name for p in res.delegate], [d1_name, d2_name])
+            self.assertFalse(p3.exists(), self._pending_names())
+            self.assertEqual(
+                [r["event_id"] for r in json.loads(d2.read_bytes())["rows"]],
+                ["ev-nonload-other"],
+            )
+            self.assertNotIn("SECRET_ALPHA_0001", d1.read_text(encoding="utf-8"))
+            self.assertEqual(
+                json.loads(json.loads(d1.read_bytes())["rows"][0]["attributes"])["privacy_mode"],
+                "metadata_only",
+            )
+
+        with self.subTest(case="uncertain_batch_afloat_parks_non_loadable_projected_row"):
+            self._fresh()
+            self.server.reply_done = True
+            self._envelope(f"{bid_meta}-b000-{'0' * 16}.json", [meta_ok])
+            self.assertEqual(self._run(force=True), _DONE)
+
+            good_err = _row(
+                "ev-nonload-proj",
+                content=json.dumps({"text": "SECRET_GOOD_ERR"}),
+                status="ERROR",
+                error_message="good secret err",
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            p_orig = self._envelope(f"{bid_a}-b000-{'0' * 16}.json", [good_err])
+            self.server.reply_done = False
+            self.server.running_gets = 100
+            self._run(force=True, deadline_in=40)
+
+            p_orig.unlink()
+            bad_afloat = make_bad("SECRET_AFLOAT_001", latency_ms=120)
+            self._envelope(f"{bid_a}-b000-{'1' * 16}.json", [bad_afloat])
+            self.server.running_gets = 0
+            self.server.output_rows = 0
+            self._run(force=True, deadline_in=40)
+
+            uncertain_copies = self._uncertain()
+            self.assertEqual(len(uncertain_copies), 1)
+            parked_rows = uncertain_copies[0]["rows"]
+            self.assertEqual(len(parked_rows), 1)
+            self.assertEqual(parked_rows[0]["status"], "ERROR")
+            self.assertEqual(parked_rows[0]["content_parts"], [])
+            self.assertEqual(
+                json.loads(parked_rows[0]["attributes"])["privacy_mode"], "metadata_only"
+            )
+            parked_text = json.dumps(parked_rows[0])
+            self.assertNotIn("SECRET_AFLOAT_001", parked_text)
+            self.assertNotIn("raw_err_", parked_text)
+            self.assertNotIn("PART_", parked_text)
+
+            self.server.output_rows = None
+            self.server.reply_done = True
+            self._envelope("zz_after_uncertain.json", [ev_healthy])
+            self._until_quiet(force=True)
+            with self.server.lock:
+                self.assertIn("ev-nonload-healthy", [r["event_id"] for r in self.server.table])
 
 
 if __name__ == "__main__":
