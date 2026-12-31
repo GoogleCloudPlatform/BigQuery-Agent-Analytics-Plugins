@@ -21720,6 +21720,11 @@ _SHORT_PASSWORD_FLAGS: dict[str, re.Pattern[str]] = {
     "redis-cli": _REDIS_PASSWORD_FLAG_RE,
     "valkey-cli": _REDIS_PASSWORD_FLAG_RE,
 }
+_P_PASSWORD_FLAG_RES = (
+    _MYSQL_PASSWORD_FLAG_RE,
+    _LOGIN_PASSWORD_FLAG_RE,
+    _SHORT_PASSWORD_FLAGS["sshpass"],
+)
 # Flags whose value is the next word, so that word is no command: a user or a
 # host after `sudo` and the like, and any value of docker, ssh, and sshpass.
 _NAME_VALUE_FLAG = (
@@ -21957,19 +21962,16 @@ def _collect_short_flag_spans(
               f.fullmatch(word) for f in (_CLI_LETTER_FLAG_RE, *line.flags)
           )
       ):
-        if line.want == "port":
+        is_p_flag = pending in _P_PASSWORD_FLAG_RES
+        if is_p_flag and line.want == "port":
           is_port = (
               _is_ascii_digits(word)
               and _SHORT_PASSWORD_FLAGS["sshpass"] in line.flags
           ) or _is_tcp_port(word)
-        elif line.want == "path":
+        elif is_p_flag and line.want == "path":
           is_port = "/" in word or "\\" in word or word in (".", "..")
         elif (
-            pending in (
-                _MYSQL_PASSWORD_FLAG_RE,
-                _LOGIN_PASSWORD_FLAG_RE,
-                _SHORT_PASSWORD_FLAGS["sshpass"],
-            )
+            is_p_flag
             and _REDIS_PASSWORD_FLAG_RE in line.flags
             and _is_tcp_port(word)
         ):
@@ -22256,7 +22258,7 @@ def _collect_short_flag_spans(
         if any(s.level == 1 for s in strings[1:]):
           return j
       elif ch == "'":
-        if line.level == 0:
+        if _find_level(0):
           return j
       elif ch == "\\":
         run_end = j + 1
@@ -22264,11 +22266,17 @@ def _collect_short_flag_spans(
           run_end += 1
         run = run_end - j
         nxt = text[run_end : min(run_end + 1, stop)]
-        if nxt == '"' and any(
-            s.level > 0 and ((run + 1) & -(run + 1)) == s.level
-            for s in strings[1:]
-        ):
-          return j
+        if nxt == '"':
+          quote_level = (run + 1) & -(run + 1)
+          if any(s.level == quote_level for s in strings[1:]):
+            return j
+          j = run_end + 1
+          continue
+        if nxt == "'":
+          single = _find_level(0)
+          s_unit = (strings[single] if single else line).unit
+          j = run_end + (1 if (run // s_unit) % 2 else 0)
+          continue
         if nxt in ("\r", "\n"):
           return j
         if (

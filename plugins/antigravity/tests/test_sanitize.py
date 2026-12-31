@@ -29533,6 +29533,66 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
                 '{"c": "sh -c \'mysql -p`echo SECRET_1\\nssh -p 2222 host\'", "d": "keep"}',
                 f'{{"c": "sh -c \'mysql -p{red}\\nssh -p 2222 host\'", "d": "keep"}}',
             ),
+            (
+                '{"cmd": "mysql -p`echo \\"SECRET_1\\"`", "next": "ok"}',
+                f'{{"cmd": "mysql -p{red}", "next": "ok"}}',
+            ),
+            (
+                json.dumps({"cmd": 'mysql -p`echo "SECRET_1"` db'}),
+                json.dumps({"cmd": f"mysql -p{red} db"}),
+            ),
+            (
+                json.dumps({
+                    "outer": json.dumps(
+                        {"cmd": 'mysql -p`echo "SECRET_1"`', "next": "ok"}
+                    )
+                }),
+                json.dumps({
+                    "outer": json.dumps(
+                        {"cmd": f"mysql -p{red}", "next": "ok"}
+                    )
+                }),
+            ),
+            (
+                json.dumps({"cmd": 'curl -u bob:`echo "SECRET_1"` https://x'}),
+                json.dumps({"cmd": f"curl -u bob:{red} https://x"}),
+            ),
+            (
+                json.dumps({"cmd": "sh -c 'mysql -p`echo \"SECRET_1\"` db'"}),
+                json.dumps({"cmd": f"sh -c 'mysql -p{red} db'"}),
+            ),
+            (
+                'sh -c "mysql -p`echo \\"SECRET_1\\"` db"',
+                f'sh -c "mysql -p{red} db"',
+            ),
+            (
+                json.dumps({"cmd": "mysql -p`echo SECRET_1\\", "next": "ok"}),
+                json.dumps({"cmd": f"mysql -p{red}", "next": "ok"}),
+            ),
+            (
+                json.dumps({
+                    "outer": json.dumps(
+                        {"cmd": "mysql -p`echo SECRET_1\\", "next": "ok"}
+                    )
+                }),
+                json.dumps({
+                    "outer": json.dumps(
+                        {"cmd": f"mysql -p{red}", "next": "ok"}
+                    )
+                }),
+            ),
+            (
+                "sh -c 'bash -c \"mysql -p`echo SECRET_1' && ssh -p 2222 host",
+                f"sh -c 'bash -c \"mysql -p{red}' && ssh -p 2222 host",
+            ),
+            (
+                "sh -c 'bash -c \"mysql -p`echo \\'SECRET_1\\'`\"'",
+                f"sh -c 'bash -c \"mysql -p{red}\"'",
+            ),
+            (
+                "sh -c 'bash -c \"mysql -p`echo SECRET_1\\\\' && ssh -p 2222 host",
+                f"sh -c 'bash -c \"mysql -p{red}' && ssh -p 2222 host",
+            ),
         ),
         check_json=False,
     )
@@ -29638,6 +29698,18 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "ls -la and mysql -pSECRET_123 db",
             f"ls -la and mysql -p{red} db",
         ),
+        (
+            "redis-cli -n 0 set user: mkdir -a aB3/xY9zQ123",
+            f"redis-cli -n 0 set user: mkdir -a {red}",
+        ),
+        (
+            "curl -X POST -d key: mkdir -u bob:Sec/ret_123 https://x",
+            f"curl -X POST -d key: mkdir -u bob:{red} https://x",
+        ),
+        (
+            "mysql -u root. redis-cli -n 0 set user: ssh -a 12345",
+            f"mysql -u root. redis-cli -n 0 set user: ssh -a {red}",
+        ),
     ))
     # Oversized ASCII digit tokens (>4300 digits) must not raise ValueError
     # under sys.set_int_max_str_digits while still honoring 1..65535 ports.
@@ -29698,6 +29770,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "docker login -p SEC\u00a0RET_1 r.example git -p SECRET_2",
             f"docker login -p {red} r.example git -p {red}",
+        ),
+        (
+            "redis-cli -a SEC\u00a0RET_1 set user mkdir -a aB3/xY9zQ123",
+            f"redis-cli -a {red} set user mkdir -a {red}",
         ),
     ):
       with self.subTest(diag_nbsp=raw):
