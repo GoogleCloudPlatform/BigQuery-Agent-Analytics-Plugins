@@ -248,14 +248,101 @@ _DIAG_SECRET_FLAG = (
     r"(?:client[_-]secret|api[_-]?key|password|passwd|token"
     r"|credentials?(?=(?:[ \t]|\\+[rnt])+\\*['\"]))"
 )
-# A secret flag in quotes that is an item of a list or a call, and the quote that opens
-# the next item. This is sanitize._LIST_FLAG_RE for the names that are known here.
+# A flag in quotes that is an item of a list or a call, and the quote that opens
+# the next item. Filtered by _diag_is_sensitive_list_flag to match
+# sanitize._LIST_FLAG_RE + sanitize.is_sensitive_key.
 _DIAG_LIST_FLAG_RE = re.compile(
-    r"(?i)[\[,(](?:\s|\\+[nrt])*(\\*)(['\"])--((?:[a-z0-9][a-z0-9_-]{0,61}[_-])?"
-    r"(?:client[_-]secret|secret[_-]key|private[_-]key|api[_-]?key|password|passwd"
-    r"|passphrase|token|bearer|secret|credentials?))\1\2(?:\s|\\+[nrt])*,"
-    r"(?:\s|\\+[nrt])*(\\*)(['\"])"
+    r"[\[,(](?:\s|\\+[rnt])*(\\*)(['\"])--([A-Za-z0-9][A-Za-z0-9_-]{1,63})\1\2"
+    r"(?:\s|\\+[rnt])*,(?:\s|\\+[rnt])*(\\*)(['\"])"
 )
+_DIAG_CAMEL_1_RE = re.compile(r"([a-z0-9])([A-Z])")
+_DIAG_CAMEL_2_RE = re.compile(r"([A-Z])([A-Z][a-z])")
+_DIAG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_DIAG_SAFE_TELEMETRY_KEYS: frozenset[str] = frozenset({
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "thinking_tokens",
+    "thoughts_token_count",
+    "reasoning_tokens",
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "max_tokens",
+    "prompt_token_count",
+    "uncached_input_token_count",
+    "candidates_token_count",
+    "cached_content_token_count",
+    "total_token_count",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "cache_creation_input_token_count",
+    "usage_metadata",
+    "authorizer",
+    "token_count",
+    "tokens",
+})
+_DIAG_SENSITIVE_WORDS: frozenset[str] = frozenset({
+    "apikey",
+    "secret",
+    "secrets",
+    "password",
+    "passwords",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "token",
+    "tokens",
+    "authorization",
+    "cookie",
+    "cookies",
+    "credential",
+    "credentials",
+    "auth",
+    "bearer",
+    "jwt",
+})
+_DIAG_SENSITIVE_ENDINGS: tuple[str, ...] = (
+    "apikey",
+    "api_key",
+    "access_key",
+    "accesskey",
+    "private_key",
+    "privatekey",
+    "secret_key",
+    "secretkey",
+    "signing_key",
+    "signingkey",
+    "client_secret",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "secret",
+    "password",
+    "passwd",
+    "passphrase",
+    "credential",
+    "credentials",
+    "authorization",
+    "cookie",
+    "token",
+)
+_DIAG_SENSITIVE_SUBSTRINGS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "apikey",
+    "api_key",
+    "private_key",
+    "privatekey",
+    "client_secret",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "credential",
+)
+_DIAG_SENSITIVE_LIST_FLAG_CACHE: dict[str, bool] = {}
 _DIAG_KEY_NAMES = (
     r"access_token|refresh_token|id_token|client_secret|api_key|apikey"
     r"|password|passwd|token"
@@ -2475,6 +2562,8 @@ def _diag_end_after_key_text(
     end: int,
     opened: int,
     memo: dict[tuple[int, int, int, bool], bool],
+    *,
+    is_flag: bool = False,
 ) -> int:
     """Returns where a value ends that the quote at `quote_at` seems to open and that
     the one before `end` seems to close.
@@ -2502,7 +2591,9 @@ def _diag_end_after_key_text(
     _, after, closed = _diag_quote_opens(text, end - 1, opened, memo)
     if after <= end:
         return end
-    return _diag_end_after_openers(text, quote_at + 1, after, opened, memo, closed)
+    return _diag_end_after_openers(
+        text, quote_at + 1, after, opened, memo, closed, is_flag=is_flag
+    )
 
 
 def _diag_holds_secret_key(text: str, quote_at: int) -> bool:
@@ -2778,7 +2869,7 @@ def _diag_is_flag(text: str, match: re.Match[str]) -> bool:
 def _diag_secret_value(
     text: str,
     match: re.Match[str],
-    quote_ends: dict[tuple[str, int, int], tuple[int, int, int, bool | None]],
+    quote_ends: dict[tuple[str, int, int, bool], tuple[int, int, int, bool | None]],
     levels: list[int],
     memo: dict[tuple[int, int, int, bool], bool],
 ) -> tuple[int, str] | None:
@@ -2968,7 +3059,9 @@ def _diag_secret_value(
                 return None
             tail = _diag_end_after_overlap(text, body, end, opened, memo)
             if tail == end:
-                tail = _diag_end_after_key_text(text, run_end, end, opened, memo)
+                tail = _diag_end_after_key_text(
+                    text, run_end, end, opened, memo, is_flag=is_flag
+                )
             if tail > end:
                 return tail, key + _diag_marker_before(text, tail, is_flag)
             if _DIAG_MARKER_RE.fullmatch(content) is not None:
@@ -3035,12 +3128,12 @@ def _diag_secret_value(
             return marker.end(), text[match.start() : marker.end()]
     # One scan may read many values that end before a marker, so it is used again
     # for the values after the first one.
-    last = quote_ends.get(("", 0, 0))
+    last = quote_ends.get(("", 0, 0, False))
     if last is not None and last[0] <= plain_start < last[1]:
         end = last[1]
     else:
         end = _scan_diag_plain_value(text, plain_start)
-        quote_ends[("", 0, 0)] = (plain_start, end, end, None)
+        quote_ends[("", 0, 0, False)] = (plain_start, end, end, None)
     if end - floor < 4:
         return None
     part = plain_start
@@ -3315,6 +3408,41 @@ def _diag_list_string_end(
     return end, closed
 
 
+def _diag_is_sensitive_list_flag(name: str) -> bool:
+    """True when a list flag name matches sanitize.is_sensitive_key."""
+    cached = _DIAG_SENSITIVE_LIST_FLAG_CACHE.get(name)
+    if cached is not None:
+        return cached
+    s = _DIAG_CAMEL_1_RE.sub(r"\1 \2", name)
+    s = _DIAG_CAMEL_2_RE.sub(r"\1 \2", s).lower()
+    parts = [p for p in _DIAG_NON_ALNUM_RE.split(s) if p]
+    if not parts:
+        res = False
+    else:
+        norm = "_".join(parts)
+        if norm in _DIAG_SAFE_TELEMETRY_KEYS:
+            res = False
+        elif norm in _DIAG_SENSITIVE_WORDS:
+            res = True
+        elif any(norm.endswith(ending) for ending in _DIAG_SENSITIVE_ENDINGS):
+            res = True
+        elif any(sub in norm for sub in _DIAG_SENSITIVE_SUBSTRINGS):
+            res = True
+        else:
+            res = False
+            for part in parts:
+                bare = part.rstrip("0123456789")
+                if bare in _DIAG_SENSITIVE_WORDS or (
+                    bare.endswith("s") and bare[:-1] in _DIAG_SENSITIVE_WORDS
+                ):
+                    res = True
+                    break
+    if len(_DIAG_SENSITIVE_LIST_FLAG_CACHE) >= 4096:
+        _DIAG_SENSITIVE_LIST_FLAG_CACHE.clear()
+    _DIAG_SENSITIVE_LIST_FLAG_CACHE[name] = res
+    return res
+
+
 def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
     """Returns where the values start and end that come after a secret flag in the repr
     or the JSON of a list, or in a call (`['--password', 'v']`).
@@ -3332,29 +3460,56 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
         # The next item may be a flag too.
         pos = text.rfind(",", m.end(3), m.start(4))
         first, first_run, quote_at = m[2], len(m[1]), m.end() - 1
-        if first_run not in (
-            (0, 1, 3, 7) if first == '"' else (0, 1, 2, 4, 8)
-        ) or not _diag_fits_list_quote(m[5], len(m[4]), first, first_run):
+        if (
+            first_run not in ((0, 1, 3, 7) if first == '"' else (0, 1, 2, 4, 8))
+            or not _diag_fits_list_quote(m[5], len(m[4]), first, first_run)
+            or not _diag_is_sensitive_list_flag(m[3])
+        ):
             continue
         # A quote in an item before the flag opens no string of JSON
         # (`['"', '--password'`).
         opened = around = _diag_open_levels(text, levels, m.start(4))
         for unit in (1, 2, 4, 8):
-            if opened & unit and not _diag_starts_json_string(
-                text, m.start(4), unit, memo
-            ):
-                around &= ~unit
+            if opened & unit:
+                if _diag_unquoted_dq_open_at(text, m.start(4), unit, memo) == -1:
+                    opened &= ~unit
+                    around &= ~unit
+                elif not _diag_starts_json_string(text, m.start(4), unit, memo):
+                    around &= ~unit
         first_chunk = True
         while True:
             start = quote_at + 1
             run = _diag_leading_backslashes(text, quote_at)
             end, closed = _diag_list_string_end(text, quote_at, around, end_cache)
             val_end = end - 1 - run if closed else end
-            if first_chunk and (
-                text.startswith("--", start, val_end)
-                or (
-                    val_end - start == 2
-                    and _DIAG_SHORT_FLAG_RE.match(text, start, val_end) is not None
+            next_start = _DIAG_LINE_GAP_RE.match(text, end).end()
+            next_quote_at = _diag_backslashes_end(text, next_start)
+            has_continuation = (
+                closed
+                and text[next_quote_at : next_quote_at + 1] in ("'", '"')
+                and _diag_fits_list_quote(
+                    text[next_quote_at], next_quote_at - next_start, first, first_run
+                )
+                and not (
+                    text[next_quote_at] == '"'
+                    and (
+                        opened & (next_quote_at - next_start + 1)
+                        and not _diag_is_word_char(text, next_quote_at + 1)
+                        # Quotes before the list may hide that a string of JSON is open here.
+                        or _DIAG_JSON_STRING_END_RE.match(text, next_quote_at)
+                        is not None
+                    )
+                )
+            )
+            if (
+                first_chunk
+                and not has_continuation
+                and (
+                    text.startswith("--", start, val_end)
+                    or (
+                        val_end - start == 2
+                        and _DIAG_SHORT_FLAG_RE.match(text, start, val_end) is not None
+                    )
                 )
             ):
                 break
@@ -3362,23 +3517,9 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
             if val_end > start and _DIAG_MARKER_RE.fullmatch(text, start, val_end) is None:
                 found.append((start, val_end))
             pos = end
-            start = _DIAG_LINE_GAP_RE.match(text, end).end()
-            quote_at = _diag_backslashes_end(text, start)
-            if (
-                not closed
-                or text[quote_at : quote_at + 1] not in ("'", '"')
-                or not _diag_fits_list_quote(
-                    text[quote_at], quote_at - start, first, first_run
-                )
-                or text[quote_at] == '"'
-                and (
-                    opened & (quote_at - start + 1)
-                    and not _diag_is_word_char(text, quote_at + 1)
-                    # Quotes before the list may hide that a string of JSON is open here.
-                    or _DIAG_JSON_STRING_END_RE.match(text, quote_at) is not None
-                )
-            ):
+            if not has_continuation:
                 break
+            quote_at = next_quote_at
     return found
 
 

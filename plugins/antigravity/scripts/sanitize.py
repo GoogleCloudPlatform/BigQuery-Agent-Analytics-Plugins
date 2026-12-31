@@ -19299,7 +19299,14 @@ def _entry_gap_start(text: str, lo: int, pos: int, tabs_only: bool) -> int:
 
 
 def _end_of_joined_parts(
-    text: str, lo: int, end: int, opened: int, stop: int, memo: dict[Any, Any]
+    text: str,
+    lo: int,
+    end: int,
+    opened: int,
+    stop: int,
+    memo: dict[Any, Any],
+    *,
+    is_flag: bool = False,
 ) -> int:
   """Returns where the value whose text starts at ``lo`` ends with what a shell joins to
   its closing quote before ``end`` (see _next_part). ``opened`` tells which strings are
@@ -19326,7 +19333,7 @@ def _end_of_joined_parts(
   after = _scan_assign_val_end(
       text,
       part,
-      _ENV_STOP_CHARS,
+      _FLAG_STOP_CHARS if is_flag else _ENV_STOP_CHARS,
       [stop],
       quote_cursor=[part, levels & 1, 0, part, levels],
       pair_memo=memo,
@@ -19344,6 +19351,8 @@ def _end_after_openers(
     stop: int,
     memo: dict[tuple[int, int, int, bool], bool],
     closed: bool,
+    *,
+    is_flag: bool = False,
 ) -> int:
   """Returns where a value after ``lo`` ends that seems to end before ``end``, after
   a quote. That quote opens the value of another entry when a secret key comes
@@ -19368,11 +19377,17 @@ def _end_after_openers(
       gap = _entry_gap_start(text, lo, key[0], False)
       return gap if lo < gap < key[0] else end
     if closed_op and after - end == op_bs + 1:
-      after = _end_of_joined_parts(text, lo, after, opened, stop, memo)
+      after = _end_of_joined_parts(
+          text, lo, after, opened, stop, memo, is_flag=is_flag
+      )
     end, closed = after, closed_op
   if closed:
-    end = _end_of_joined_parts(text, lo, end, opened, stop, memo)
-  return _end_with_open_string(text, lo, end, opened, stop, memo)
+    end = _end_of_joined_parts(
+        text, lo, end, opened, stop, memo, is_flag=is_flag
+    )
+  return _end_with_open_string(
+      text, lo, end, opened, stop, memo, is_flag=is_flag
+  )
 
 
 def _next_entry_before_quote(
@@ -19385,6 +19400,7 @@ def _next_entry_before_quote(
     outer: bool = False,
     cursor: list[int] | None = None,
     memo: dict[tuple[int, int, int, bool], bool] | None = None,
+    is_flag: bool = False,
 ) -> tuple[int, int] | None:
   """Finds the key of the next entry right before a quote.
 
@@ -19463,9 +19479,9 @@ def _next_entry_before_quote(
   key = _key_before_value(text, lo, key_pos)
   if key is None:
     return None
-  i, key_end, is_flag = key
+  i, key_end, key_is_flag = key
   secret = is_sensitive_key(text[i:key_end])
-  if not secret and (is_flag or i >= key_end or text[i] in "0123456789.-"):
+  if not secret and (key_is_flag or i >= key_end or text[i] in "0123456789.-"):
     return None
   opens: bool | None = _opens_next_entry_value(text, quote_at, stop) or None
   if not secret and not opens:
@@ -19504,8 +19520,12 @@ def _next_entry_before_quote(
     if not opens or string_end == -1:
       return None
     if empty_joined:
-      string_end = _end_of_joined_parts(text, lo, string_end, opened, stop, memo)
-    return i, _end_after_openers(text, lo, string_end, opened, stop, memo, closed)
+      string_end = _end_of_joined_parts(
+          text, lo, string_end, opened, stop, memo, is_flag=is_flag
+      )
+    return i, _end_after_openers(
+        text, lo, string_end, opened, stop, memo, closed, is_flag=is_flag
+    )
   if not secret:
     gap = _entry_gap_start(text, lo, i, True)
     if _escape_start_before(text, lo, gap) == gap and _follows_secret_key(
@@ -19542,8 +19562,12 @@ def _next_entry_before_quote(
     one = one or closed or _ends_string_around(text, string_end, stop)
   if string_end != -1 and (one or end <= lo):
     if empty_joined:
-      string_end = _end_of_joined_parts(text, lo, string_end, opened, stop, memo)
-    end = _end_after_openers(text, lo, string_end, opened, stop, memo, closed)
+      string_end = _end_of_joined_parts(
+          text, lo, string_end, opened, stop, memo, is_flag=is_flag
+      )
+    end = _end_after_openers(
+        text, lo, string_end, opened, stop, memo, closed, is_flag=is_flag
+    )
   return i, end
 
 
@@ -20169,7 +20193,12 @@ def _text_in_quotes(
 
 
 def _assign_val_span(
-    text: str, val_start: int, val_end: int, keep_quotes: bool = False
+    text: str,
+    val_start: int,
+    val_end: int,
+    keep_quotes: bool = False,
+    *,
+    is_flag: bool = False,
 ) -> tuple[int, int, str, int, int]:
   """Returns the span that masks an assignment value.
 
@@ -20184,7 +20213,8 @@ def _assign_val_span(
   quote closes. Without the quotes, a second pass, or bigquery_rest after
   this module, would mask that text with the marker before it. Any other
   value is masked whole. When such text follows one that ends in the quotes of
-  another value (see _scan_assign_val_part), its marker is in quotes.
+  another value (see _scan_assign_val_part), its marker is in quotes unless a
+  shell operator already ends a bare marker there.
   """
   inner = _text_in_quotes(text, val_start, val_end)
   glued = _glued_after_quote(text, val_end)
@@ -20192,7 +20222,15 @@ def _assign_val_span(
       (inner[0] - val_start) % 2 == 0 or keep_quotes or glued
   ):
     return *inner, REDACTED, 1, 1
-  if inner is None and glued and text[val_end - 1] in "'\"":
+  if (
+      inner is None
+      and glued
+      and text[val_end - 1] in "'\""
+      and not (
+          text.startswith(("&&", "||"), val_end)
+          or (is_flag and text[val_end : val_end + 1] in "|<>")
+      )
+  ):
     run = _quote_open_bs_level(_leading_backslashes(text, val_end - 1))
     quote = text[val_end - 1 - run : val_end]
     return val_start, val_end, f"{quote}{REDACTED}{quote}", 1, 1
@@ -20426,6 +20464,7 @@ def _scan_escaped_quote_assign_end(
     open_levels: int = 0,
     cursor: list[int] | None = None,
     memo: dict[tuple[int, int, int, bool], bool] | None = None,
+    is_flag: bool = False,
 ) -> int:
   """Returns the end of an assignment value that opens with an escaped quote.
 
@@ -20461,7 +20500,7 @@ def _scan_escaped_quote_assign_end(
       if ch == quote:
         # An unescaped quote closes the string that holds the value.
         entry = _next_entry_before_quote(
-            text, body, k, k, stop, cursor=cursor, memo=memo
+            text, body, k, k, stop, cursor=cursor, memo=memo, is_flag=is_flag
         )
         return k if entry is None else entry[1]
       if (
@@ -20484,7 +20523,7 @@ def _scan_escaped_quote_assign_end(
       closes = _matches_bs_quote_count(run, depth)
       if closes or _closes_shallower_quote(run, depth):
         entry = _next_entry_before_quote(
-            text, body, k, j, stop, cursor=cursor, memo=memo
+            text, body, k, j, stop, cursor=cursor, memo=memo, is_flag=is_flag
         )
         if entry is not None:
           return entry[1]
@@ -20518,6 +20557,8 @@ def _end_after_key_text(
     opened: int,
     stop: int,
     memo: dict[tuple[int, int, int, bool], bool],
+    *,
+    is_flag: bool = False,
 ) -> int:
   """Returns where a value ends that the quote at ``quote_at`` seems to open and that
   the one before ``end`` seems to close.
@@ -20546,7 +20587,9 @@ def _end_after_key_text(
   _, after, closed = _quote_opens(text, end - 1, opened, stop, memo)
   if after <= end:
     return end
-  return _end_after_openers(text, quote_at + 1, after, opened, stop, memo, closed)
+  return _end_after_openers(
+      text, quote_at + 1, after, opened, stop, memo, closed, is_flag=is_flag
+  )
 
 
 # The space before the next text, on the same line or on another one.
@@ -20774,6 +20817,8 @@ def _scan_assign_val_end(
         quote_find_cache=quote_find_cache,
         pair_memo={} if pair_memo is None else pair_memo,
         later=is_later,
+        is_flag=stop_chars in (_CLI_STOP_CHARS, _FLAG_STOP_CHARS)
+        or later_chars is _FLAG_STOP_CHARS,
     )
     end = max(end, part_end)
     stop_at_start_nul = False
@@ -20863,6 +20908,8 @@ def _end_with_open_string(
     opened: int,
     stop: int,
     memo: dict[tuple[int, int, int, bool], bool],
+    *,
+    is_flag: bool = False,
 ) -> int:
   """Returns where a value ends whose text starts at ``lo`` and that seems to end at
   ``end``, when the value of a secret key in it goes on there.
@@ -20906,7 +20953,12 @@ def _end_with_open_string(
       return end
   if closed_at == -1 or _SPACE_RE.search(text, closed_at, end) is not None:
     return end
-  return max(end, _end_of_joined_parts(text, lo, closed_at, opened, stop, memo))
+  return max(
+      end,
+      _end_of_joined_parts(
+          text, lo, closed_at, opened, stop, memo, is_flag=is_flag
+      ),
+  )
 
 
 def _end_after_last_key(
@@ -20933,10 +20985,13 @@ def _end_after_last_key(
   """
   nb_idx = bisect_right(nul_bounds, lo)
   stop = nul_bounds[nb_idx] if nb_idx < len(nul_bounds) else len(text)
+  is_flag = stop_chars in (_CLI_STOP_CHARS, _FLAG_STOP_CHARS)
   while lo < end <= stop:
     opened = _open_dq_levels(text, cursor, lo)
     first = _backslash_run_end(text, lo, end - 1)
-    end = _end_with_open_string(text, first + 1, end, opened, stop, memo)
+    end = _end_with_open_string(
+        text, first + 1, end, opened, stop, memo, is_flag=is_flag
+    )
     at = end - 1
     if text[at] not in "'\"":
       at = _backslash_run_end(text, _LAST_KEY_GAP_RE.match(text, end, stop).end(), stop)
@@ -21001,6 +21056,7 @@ def _scan_assign_val_part(
     quote_find_cache: dict[str, tuple[int, int]] | None,
     pair_memo: dict[tuple[int, int, int, bool], bool],
     later: bool,
+    is_flag: bool = False,
 ) -> tuple[int, int | None]:
   """Scans one part of an assignment value, in quotes or not.
 
@@ -21047,7 +21103,9 @@ def _scan_assign_val_part(
       if _unquoted_dq_open_at(text, quote_at, unit - 1, pair_memo) == -1:
         opened &= unit - 1
     if not later:
-      after = _end_after_key_text(text, quote_at, end, opened, n, pair_memo)
+      after = _end_after_key_text(
+          text, quote_at, end, opened, n, pair_memo, is_flag=is_flag
+      )
       if after > end:
         return after, None
     next_part = _next_part(text, end, opened, n, pair_memo)
@@ -21265,6 +21323,7 @@ def _scan_assign_val_part(
         n,
         cursor=quote_cursor,
         memo=pair_memo,
+        is_flag=is_flag,
     )
     if entry is not None:
       return entry[1], None
@@ -21352,6 +21411,7 @@ def _scan_assign_val_part(
               n,
               cursor=quote_cursor,
               memo=pair_memo,
+              is_flag=is_flag,
           )
           return joined(end, j)
         break
@@ -21374,6 +21434,7 @@ def _scan_assign_val_part(
             open_levels=_open_dq_levels(text, quote_cursor, val_start),
             cursor=quote_cursor,
             memo=pair_memo,
+            is_flag=is_flag,
         )
         return joined(end, j)
       # JSON and the repr of a string double the backslash of an escaped shell operator
@@ -21435,7 +21496,20 @@ def _scan_assign_val_part(
           else:
             q_end = _find_cached(text, q, i + 2, q_limit, quote_find_cache)
           if q_end != -1:
-            return q_end + 1, None
+            entry = _next_entry_before_quote(
+                text,
+                i + 2,
+                q_end,
+                q_end,
+                n,
+                cursor=quote_cursor,
+                memo=pair_memo,
+                is_flag=is_flag,
+            )
+            if entry is not None:
+              return entry[1], None
+            opened = _open_dq_levels(text, quote_cursor, val_start)
+            return q_end + 1, _next_part(text, q_end + 1, opened, n, pair_memo)
     i += 1
   key = _secret_key_at_end(text, val_start, i, n, quote_cursor, pair_memo)
   if key is None:
@@ -22488,7 +22562,7 @@ def _list_string_end(
     quote_at: int,
     opened: int,
     stop: int,
-    end_cache: dict[tuple[str, int, int, int], tuple[int, int, int, bool]] | None = None,
+    end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]] | None = None,
 ) -> tuple[int, bool]:
   """Returns where the string of a list ends that the quote at ``quote_at`` opens, and
   whether a quote closes it (see _string_end). One before a word is an apostrophe.
@@ -22503,7 +22577,7 @@ def _list_string_end(
   if quote == '"':
     unit = run + 1
     opened &= run
-  cache_key = (quote, unit, opened, stop)
+  cache_key = (quote, unit, opened)
   if end_cache is not None:
     cached = end_cache.get(cache_key)
     if cached is not None and cached[0] <= quote_at < cached[1]:
@@ -22532,7 +22606,8 @@ def _collect_list_flag_spans(
   spans: list[tuple[int, int, str, int, int]] = []
   cursor = [0, 0, 0, 0, 0]
   memo: dict[Any, Any] = {}
-  end_cache: dict[tuple[str, int, int, int], tuple[int, int, int, bool]] = {}
+  end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]] = {}
+  cache_stop = -1
   pos = 0
   while (m := _LIST_FLAG_RE.search(text, pos)) is not None:
     # The next item may be a flag too.
@@ -22546,24 +22621,51 @@ def _collect_list_flag_spans(
       continue
     nb_idx = bisect_right(nul_bounds, quote_at)
     stop = nul_bounds[nb_idx] if nb_idx < len(nul_bounds) else len(text)
+    if stop != cache_stop:
+      end_cache.clear()
+      cache_stop = stop
     # A quote in an item before the flag opens no string of JSON (`['"', '--password'`).
     opened = around = _open_dq_levels(text, cursor, m.start(4))
     for level in (0, 1, 3, 7):
-      if opened & (level + 1) and not _starts_json_string(
-          text, m.start(4), level, memo
-      ):
-        around &= ~(level + 1)
+      if opened & (level + 1):
+        if _unquoted_dq_open_at(text, m.start(4), level, memo) == -1:
+          opened &= ~(level + 1)
+          around &= ~(level + 1)
+        elif not _starts_json_string(text, m.start(4), level, memo):
+          around &= ~(level + 1)
     first_chunk = True
     while True:
       start = quote_at + 1
       run = _leading_backslashes(text, quote_at)
       end, closed = _list_string_end(text, quote_at, around, stop, end_cache)
       val_end = end - 1 - run if closed else end
-      if first_chunk and (
-          text.startswith("--", start, val_end)
-          or (
-              val_end - start == 2
-              and _SHORT_FLAG_RE.match(text, start, val_end) is not None
+      next_start = _LINE_GAP_RE.match(text, end, stop).end()
+      next_quote_at = _backslash_run_end(text, next_start, stop)
+      has_continuation = (
+          closed
+          and text[next_quote_at : next_quote_at + 1] in ("'", '"')
+          and _fits_list_quote(
+              text[next_quote_at], next_quote_at - next_start, first, first_run
+          )
+          and not (
+              text[next_quote_at] == '"'
+              and (
+                  opened & (next_quote_at - next_start + 1)
+                  and not _is_word_char(text, next_quote_at + 1, stop)
+                  # Quotes before the list may hide that a string of JSON is open here.
+                  or _JSON_STRING_END_RE.match(text, next_quote_at, stop) is not None
+              )
+          )
+      )
+      if (
+          first_chunk
+          and not has_continuation
+          and (
+              text.startswith("--", start, val_end)
+              or (
+                  val_end - start == 2
+                  and _SHORT_FLAG_RE.match(text, start, val_end) is not None
+              )
           )
       ):
         break
@@ -22571,21 +22673,9 @@ def _collect_list_flag_spans(
       if val_end > start and not _is_already_redacted_val(text[start:val_end]):
         spans.append((start, val_end, REDACTED, 1, 1))
       pos = end
-      start = _LINE_GAP_RE.match(text, end, stop).end()
-      quote_at = _backslash_run_end(text, start, stop)
-      if (
-          not closed
-          or text[quote_at : quote_at + 1] not in ("'", '"')
-          or not _fits_list_quote(text[quote_at], quote_at - start, first, first_run)
-          or text[quote_at] == '"'
-          and (
-              opened & (quote_at - start + 1)
-              and not _is_word_char(text, quote_at + 1, stop)
-              # Quotes before the list may hide that a string of JSON is open here.
-              or _JSON_STRING_END_RE.match(text, quote_at, stop) is not None
-          )
-      ):
+      if not has_continuation:
         break
+      quote_at = next_quote_at
   return spans
 
 
@@ -22692,7 +22782,7 @@ def _collect_spans_in_pass(
           ):
             continue
           assign_vals.append((len(spans), b, val_end, False, _CLI_STOP_CHARS))
-          spans.append(_assign_val_span(text, b, val_end))
+          spans.append(_assign_val_span(text, b, val_end, is_flag=True))
           cli_pos = max(f_end_eff, val_end)
           handled_boundary = True
           break
@@ -22761,7 +22851,7 @@ def _collect_spans_in_pass(
         assign_vals.append(
             (len(spans), val_start, val_end, False, _CLI_STOP_CHARS)
         )
-        spans.append(_assign_val_span(text, val_start, val_end))
+        spans.append(_assign_val_span(text, val_start, val_end, is_flag=True))
         cli_pos = val_end
       else:
         cli_pos = dd if dd != -1 else f_end
@@ -22942,7 +23032,13 @@ def _collect_spans_in_pass(
       )
       # The quotes stay after an escaped break, as in bigquery_rest.
       spans.append(
-          _assign_val_span(text, val_start, val_end, val_start > sep_end)
+          _assign_val_span(
+              text,
+              val_start,
+              val_end,
+              val_start > sep_end,
+              is_flag=later_chars is _FLAG_STOP_CHARS,
+          )
       )
       prev_env_end = val_end
       pos = val_end
@@ -23026,7 +23122,13 @@ def _collect_spans_in_pass(
       if tail_end > str_end:
         grown[inner] = i
     if tail_end > val_end:
-      spans[i] = _assign_val_span(text, val_start, tail_end, keep_quotes)
+      spans[i] = _assign_val_span(
+          text,
+          val_start,
+          tail_end,
+          keep_quotes,
+          is_flag=stop_chars in (_CLI_STOP_CHARS, _FLAG_STOP_CHARS),
+      )
       if before_key and _glued_after_quote(text, tail_end):
         # Without quotes, bigquery_rest would take that key for a part of the
         # value.
