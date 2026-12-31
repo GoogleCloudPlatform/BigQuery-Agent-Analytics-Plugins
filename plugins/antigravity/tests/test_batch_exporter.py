@@ -19265,8 +19265,14 @@ class ChangedContentTest(_ExporterTestBase):
                 for p in self.dest.iterdir()
                 if p.name.startswith("recovered-") and p.name.endswith(".json")
             ]
-            self.assertEqual(len(recovered), 1, self._pending_names())
-            rec_path = recovered[0]
+            if os.name == "posix":
+                self.assertEqual(len(recovered), 1, self._pending_names())
+                rec_path = recovered[0]
+            else:
+                # On Windows _give_back falls back to no-clobber os.rename into place.
+                self.assertEqual(recovered, [], self._pending_names())
+                self.assertEqual([p.name for p in res_del.delegate], [src_name])
+                rec_path = res_del.delegate[0]
             rec_bytes = rec_path.read_bytes()
             rec_env = json.loads(rec_bytes)
             self.assertIn(src_name, rec_env.get("replayed_origins") or [])
@@ -19306,7 +19312,12 @@ class ChangedContentTest(_ExporterTestBase):
             self._envelope("f_osc_f3.json", [full_post])
             self.assertEqual(self._run(force=True), _DONE)
 
-            rec_path.write_bytes(rec_bytes)
+            restore_path = (
+                rec_path
+                if os.name == "posix"
+                else self.dest / "recovered-0123456789abcdef.json"
+            )
+            restore_path.write_bytes(rec_bytes)
             res = self._run(force=True)
             self.assertEqual(res, _DONE)
             self.assertEqual(res.rows_already_loaded, 1)
@@ -19537,7 +19548,13 @@ class ChangedContentTest(_ExporterTestBase):
                         for p in self.dest.iterdir()
                         if p.name.startswith("replay-r-") and p.name.endswith(".json")
                     ]
-                    self.assertEqual(len(spilled), 1, self._pending_names())
+                    if spill_mode == "posix_collision" or os.name == "posix":
+                        self.assertEqual(len(spilled), 1, self._pending_names())
+                    else:
+                        # On Windows _give_back falls back to no-clobber os.rename into place
+                        # when the target name is unoccupied.
+                        self.assertEqual(spilled, [], self._pending_names())
+                        self.assertIn(p_meta_mm.name, self._pending_names())
                     self.assertNotIn(p_full.name, [p.name for p in res.delegate])
                     self.assertIn(p_full.name, self._pending_names())
                     with self.server.lock:
