@@ -3088,6 +3088,10 @@ def _cmd_projects(args: argparse.Namespace) -> int:
         )
     if "http_endpoint" in defaults_out:
         defaults_out["http_endpoint"] = _masked_userinfo(defaults_out["http_endpoint"])
+    if isinstance(defaults_out.get("load_job_project"), str):
+        defaults_out["load_job_project"] = _sanitize_terminal_text(
+            _redact_diag(defaults_out["load_job_project"], max_chars=200)
+        )
     # A warning may name a project key, which may hold a secret, so it is
     # redacted as an error is, the same for --json as for the text output.
     warnings = [_redact_display_line(w) for w in warnings]
@@ -3764,7 +3768,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     load_job_interval_s = _drainer._load_job_interval_s(cfg)
     load_job_max_bytes = _drainer._load_job_max_bytes(cfg)
     load_job_project = _sanitize_terminal_text(
-        str(getattr(cfg, "load_job_project", "") or "")
+        _redact_diag(str(getattr(cfg, "load_job_project", "") or ""), max_chars=200)
     )
     batch: dict[str, Any] | None = None
     uncertain: dict[str, Any] = {"files": 0, "rows": 0, "error": ""}
@@ -4305,6 +4309,15 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             )
             if res.get("error"):
                 detail = f"{detail} error={res['error']}"
+            if str(getattr(cfg, "transport", "") or "") == "load_job":
+                job_project = _redact_diag(
+                    str(getattr(cfg, "load_job_project", "") or "").strip() or gcp_project,
+                    max_chars=200,
+                )
+                detail = _sanitize_terminal_text(
+                    f"{detail}; note: --live checks destination dataset/table access only and "
+                    f"does not verify bigquery.jobs.create (roles/bigquery.jobUser) on {job_project}"
+                )
             _record("live_bigquery", live_ok, detail)
     else:
         has_token_env = bool(os.environ.get("BQAA_ACCESS_TOKEN", "").strip())
@@ -4425,21 +4438,29 @@ def _request_load_job_flushes(
 ) -> tuple[list[Path], list[str]]:
     """Ask the drainer of each load-job queue in `dests` to send what is pending now.
 
-    Only for a queue that `plan` drains with transport load_job and whose
-    directory exists (not through a symlink): a running drainer sends at its
-    next pass, due or not. Returns the queues asked and the errors.
+    Signals any existing queue directory (never through a symlink) whose planned
+    transport is ``load_job``, or that still has load-job state or a running
+    load-job drainer holding ``.drainer.lock`` after switching back to
+    ``insert_all``. Returns the queues asked and the errors.
     """
     requested: list[Path] = []
     errors: list[str] = []
     batch_mod: Any = None
     for dest in dests:
-        if str(getattr(plan.get(dest), "transport", "") or "") != "load_job":
-            continue
         try:
             if not stat.S_ISDIR(os.lstat(dest).st_mode):
                 continue
         except (OSError, ValueError):
             continue
+        is_load_job_plan = str(getattr(plan.get(dest), "transport", "") or "") == "load_job"
+        if not is_load_job_plan:
+            has_load_state = (
+                os.path.lexists(dest / _drainer._LOAD_MANIFEST_FILENAME)
+                or _drainer._has_load_claims(dest)
+                or _drainer.is_load_job_drainer_locked(dest)
+            )
+            if not has_load_state:
+                continue
         if batch_mod is None:
             batch_mod = _import_sibling("batch_exporter")
             if batch_mod is None:
@@ -4578,6 +4599,9 @@ def _cmd_flush(args: argparse.Namespace) -> int:
     # Each queue goes to the endpoint of the configs that write to it, or stays.
     plan = _drain_configs(cfg, cfg_path, targets)
     drainable = [dest for dest in targets if not isinstance(plan[dest], str)]
+    pre_status_seq_by_dest = (
+        {dest: _drainer._read_status_seq(dest) for dest in drainable} if wait else None
+    )
     # A load-job drainer that holds a queue's lock sends at its next pass when
     # asked; a drain below that gets the lock sends a batch, due or not, itself.
     flush_requested, flush_request_errors = _request_load_job_flushes(drainable, plan)
@@ -4590,6 +4614,7 @@ def _cmd_flush(args: argparse.Namespace) -> int:
             timeout_s=wait_timeout_s,
             ignore_backoff=True,
             cfg_by_dest={dest: plan[dest] for dest in drainable},
+            pre_status_seq_by_dest=pre_status_seq_by_dest,
         )
     else:
         for dest in drainable:
@@ -4622,7 +4647,11 @@ def _cmd_flush(args: argparse.Namespace) -> int:
         and total_remaining == 0
         and outbox_failed == 0
         and not _set_rows_aside(load_totals)
-        and all(r.get("outcome") not in ("error", "timeout", "locked") for r in results)
+        and not flush_request_errors
+        and all(
+            r.get("outcome") not in ("error", "timeout", "locked", "deferred")
+            for r in results
+        )
     )
 
     payload: dict[str, Any] = {
@@ -4859,7 +4888,7 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
             drain_res["rows_dead_lettered"] == 0
             and drain_res["files_retried"] == 0
             and drain_res["pending_remaining"] == 0
-            and drain_res.get("outcome") not in ("error", "timeout", "locked")
+            and drain_res.get("outcome") not in ("error", "timeout", "locked", "deferred")
         )
 
     err_parts: list[str] = []
@@ -5405,14 +5434,19 @@ def _cmd_import(args: argparse.Namespace) -> int:
         if args.flush and not dry_run:
             dest = _spool.destination_dir(cfg)
             # As `flush`: the queue goes to the endpoint of the configs that write to it, or stays.
-            drain_res = _drain_routed(
-                cfg,
-                cfg_path,
-                dest,
-                once=True,
-                ignore_backoff=True,
-                deadline_s=float(args.timeout),
-            )
+            plan = _drain_configs(cfg, cfg_path, [dest])
+            drain_cfg = plan[dest]
+            if isinstance(drain_cfg, str):
+                drain_res = _drainer.skipped_destination_result(dest, drain_cfg)
+            else:
+                _request_load_job_flushes([dest], plan)
+                drain_res = _drainer.drain_destination(
+                    dest,
+                    drain_cfg,
+                    once=True,
+                    ignore_backoff=True,
+                    deadline_s=float(args.timeout),
+                )
 
     event_ids = [r.get("event_id") for r in all_rows if isinstance(r.get("event_id"), str)]
     drain_totals = _drainer.load_job_totals([drain_res] if drain_res is not None else [])
@@ -5423,7 +5457,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
             and drain_res["files_retried"] == 0
             and drain_res["pending_remaining"] == 0
             and not _set_rows_aside(drain_totals)
-            and drain_res.get("outcome") not in ("error", "timeout", "locked")
+            and drain_res.get("outcome") not in ("error", "timeout", "locked", "deferred")
         )
 
     payload: dict[str, Any] = {

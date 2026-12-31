@@ -28,6 +28,7 @@
     "/Users/dev/work/latency-sensitive-app": {
       "enabled": true,
       "agy_project": "latency-sensitive-app",
+      "table": "agent_events_realtime",
       "transport": "insert_all",
       "tags": {
         "team": "app"
