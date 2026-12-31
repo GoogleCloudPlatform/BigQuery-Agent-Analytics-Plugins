@@ -1105,6 +1105,34 @@ def _envelope_replay_sources(
     return tuple(sources)
 
 
+def _with_filename_origin(
+    envelope: Mapping[str, Any],
+    filename: str,
+    rows: list[Any],
+    *,
+    strip_pending_dead_letters: bool = False,
+) -> dict[str, Any]:
+    """Build a rewritten envelope carrying ``rows`` while preserving filename provenance."""
+    out = (
+        {k: v for k, v in envelope.items() if k != "pending_dead_letters"}
+        if strip_pending_dead_letters
+        else dict(envelope)
+    )
+    out["rows"] = rows
+    on_purpose = "replayed_from" in envelope or "quarantined_at" in envelope
+    if on_purpose and (
+        _copy_base_name(filename) is not None
+        or _SPOOL_DL_NS_RE.match(filename) is not None
+        or _PARKED_LU_NS_RE.match(filename) is not None
+    ):
+        prior_origins = out.get("replayed_origins")
+        origins_list = list(prior_origins) if isinstance(prior_origins, list) else []
+        if filename != out.get("replayed_from") and filename not in origins_list:
+            origins_list.append(filename)
+            out["replayed_origins"] = origins_list
+    return out
+
+
 def _envelope_quarantined_at(
     envelope: Mapping[str, Any] | None, *, filename: str | None = None
 ) -> float | None:
@@ -2393,6 +2421,7 @@ class _Run:
             cfg, "load_job_max_bytes", DEFAULT_MAX_BYTES, MIN_MAX_BYTES, HARD_MAX_BYTES
         )
         self.delegated: dict[str, Path] = {}
+        self.delegated_row_ids: set[str] = set()
         self.gone: set[str] = set()
         # The record of ended batches, oldest first, and what it is searched by.
         self.ended: list[dict[str, Any]] = []
@@ -2416,7 +2445,7 @@ class _Run:
         self.did_work = False
         self.rows_already_loaded = 0
         self.delegated_digests: dict[str, str] = {}
-        self.staged_delegates: list[Path] = []
+        self.staged_delegates: list[_PendingDelegate] = []
         self.visited: set[str] = set()
         self.relocated_from: dict[str, str] = {}
         self.stop_sealing = False
@@ -2537,8 +2566,8 @@ class _Run:
             adv = self._advance(manifest)
             if self.staged_delegates:
                 if not self.dropped:
-                    for dep_path in self.staged_delegates:
-                        self._delegate(dep_path)
+                    for dep in self.staged_delegates:
+                        self._delegate(dep.path, dep.row_ids)
                 self.staged_delegates.clear()
             if adv == "wait":
                 break
@@ -2747,7 +2776,7 @@ class _Run:
                     path=actual_path,
                 )
             if len(kept_rows) != len(rows):
-                updated_env = dict(envelope, rows=kept_rows)
+                updated_env = _with_filename_origin(envelope, path.name, kept_rows)
                 return StreamingSnapshot(
                     "send",
                     raw=_envelope_bytes(updated_env),
@@ -4053,16 +4082,17 @@ class _Run:
         left = [rows[at] for at in keep]
         published_path = path
         if keep or stays:
+            rewritten_env = _with_filename_origin(envelope, path.name, left)
             if create_split is not None:
                 published = _rewrite_pending(
                     self.dest,
                     path.name,
-                    dict(envelope, rows=left),
+                    rewritten_env,
                     raw,
                     before_replace=create_split,
                 )
             else:
-                published = _rewrite_pending(self.dest, path.name, dict(envelope, rows=left), raw)
+                published = _rewrite_pending(self.dest, path.name, rewritten_env, raw)
             if split_written:
                 self._note_restored(split_written[0])
             if published is None:
@@ -4137,22 +4167,10 @@ class _Run:
         identical file already existed at ``split_path``.
         """
         _spool.ensure_secure_dir(self.dest, root_boundary=self.dest)
-        split_env = {k: v for k, v in envelope.items() if k != "pending_dead_letters"}
-        split_env["rows"] = overflow_rows
         on_purpose = "replayed_from" in envelope or "quarantined_at" in envelope
-        if on_purpose and (
-            _copy_base_name(path.name) is not None
-            or _SPOOL_DL_NS_RE.match(path.name) is not None
-            or _PARKED_LU_NS_RE.match(path.name) is not None
-        ):
-            prior_origins = split_env.get("replayed_origins")
-            origins_list = list(prior_origins) if isinstance(prior_origins, list) else []
-            if (
-                path.name != split_env.get("replayed_from")
-                and path.name not in origins_list
-            ):
-                origins_list.append(path.name)
-                split_env["replayed_origins"] = origins_list
+        split_env = _with_filename_origin(
+            envelope, path.name, overflow_rows, strip_pending_dead_letters=True
+        )
         payload = _envelope_bytes(split_env)
         digest = hashlib.sha256(payload).hexdigest()
         outbox_prefix = _outbox_batch_prefix(path.name)
@@ -4606,9 +4624,12 @@ class _Run:
             return None, (None if path.name in self.gone else path.name)
         actual_path, kept_rows, _kept_lines, kept_ids = kept
         if any(row_id in in_flight for row_id in kept_ids):
+            in_flight.update(row_id for row_id in kept_ids if row_id)
             return None, actual_path.name
         final_raw = (
-            raw if len(kept_rows) == len(rows) else _envelope_bytes(dict(envelope, rows=kept_rows))
+            raw
+            if len(kept_rows) == len(rows)
+            else _envelope_bytes(_with_filename_origin(envelope, path.name, kept_rows))
         )
         self.delegated_digests[actual_path.name] = hashlib.sha256(final_raw).hexdigest()
         return actual_path, None
@@ -4736,7 +4757,7 @@ class _Run:
         if not self._preflight(len(todo)):
             return None
         todo = self._order_replays(todo)
-        deferred_ids: set[str] = set()
+        deferred_ids: set[str] = set(self.delegated_row_ids)
         while todo:
             batch, full, todo, pending_delegates = self._collect(todo, blocked_ids=deferred_ids)
             if not batch:
@@ -4762,9 +4783,9 @@ class _Run:
                     deferred_ids.update(_split_ids(item.row_ids))
                 for dep in pending_delegates:
                     deferred_ids.update(dep.row_ids)
-                    self._delegate(dep.path)
+                    self._delegate(dep.path, dep.row_ids)
             elif sealed is not None:
-                self.staged_delegates = [dep.path for dep in pending_delegates]
+                self.staged_delegates = list(pending_delegates)
                 return sealed
             else:
                 return None
@@ -5049,8 +5070,9 @@ class _Run:
             taken.update(ids)
         return batch, False, rest, pending_delegates
 
-    def _delegate(self, path: Path) -> None:
+    def _delegate(self, path: Path, row_ids: Sequence[str] = ()) -> None:
         self.delegated[path.name] = path
+        self.delegated_row_ids.update(row_id for row_id in row_ids if row_id)
 
     def _inspect(
         self,
@@ -5142,12 +5164,14 @@ class _Run:
                 taken.update(non_empty_ids)
                 return _DEFERRED
             if batch_ids and any(row_id in batch_ids for row_id in non_empty_ids):
+                if taken is not None:
+                    taken.update(non_empty_ids)
                 return _PendingDelegate(path, non_empty_ids)
             if taken is not None:
                 taken.update(non_empty_ids)
             if blocked_ids is not None:
                 blocked_ids.update(non_empty_ids)
-            self._delegate(path)
+            self._delegate(path, non_empty_ids)
             return None
         if expected_destination is not None and destination != expected_destination:
             if taken is not None and destination[:3] == expected_destination[:3]:
@@ -5206,12 +5230,14 @@ class _Run:
                 taken.update(non_empty_ids)
                 return _DEFERRED
             if batch_ids and any(row_id in batch_ids for row_id in non_empty_ids):
+                if taken is not None:
+                    taken.update(non_empty_ids)
                 return _PendingDelegate(actual_path, non_empty_ids)
             if taken is not None:
                 taken.update(non_empty_ids)
             if blocked_ids is not None:
                 blocked_ids.update(non_empty_ids)
-            self._delegate(actual_path)
+            self._delegate(actual_path, non_empty_ids)
             return None
         part = b"".join(lines)
         digest = hashlib.sha256(part).hexdigest()
@@ -5360,7 +5386,7 @@ class _Run:
         if note:
             self._note(note)
         for item in batch:
-            self._delegate(item.path)
+            self._delegate(item.path, _split_ids(item.row_ids))
         return _DELEGATED
 
     def _mint_seal(

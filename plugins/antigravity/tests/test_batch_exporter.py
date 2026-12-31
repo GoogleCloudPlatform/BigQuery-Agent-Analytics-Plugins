@@ -18947,6 +18947,377 @@ class ChangedContentTest(_ExporterTestBase):
                     got = [r.get("content") for r in self.server.table]
                 self.assertEqual(got, [None, {"text": "FULL_POST_SPLIT"}])
 
+    def test_pending_delegate_and_multibatch_delegated_row_ids_block_older_full_replays(
+        self,
+    ) -> None:
+        ev_a = _row("ev-f1-a", content=json.dumps({"text": "ANCHOR_A"}))
+        ev_other = _row("ev-f1-other", content=json.dumps({"text": "ANCHOR_OTHER"}))
+        t0_ns = int(900.0 * 1_000_000_000)
+        t1_ns = int(1000.0 * 1_000_000_000)
+
+        def make_pair(
+            secret: str, *, mode: str, overlap_anchor: bool
+        ) -> tuple[Path, Path]:
+            full_old = _row(
+                "ev-f1-b",
+                content=json.dumps({"text": secret}),
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            if mode == "multimodal":
+                meta_new = _row(
+                    "ev-f1-b",
+                    content=None,
+                    content_parts=[{"text": "part"}],
+                    attributes=json.dumps(
+                        {"model": "test-model", "privacy_mode": "metadata_only"}
+                    ),
+                )
+            else:
+                meta_new = _row(
+                    "ev-f1-b",
+                    content=None,
+                    attributes=json.dumps(
+                        {"model": "test-model", "privacy_mode": "metadata_only"}
+                    ),
+                )
+            meta_rows = [ev_a, meta_new] if overlap_anchor else [meta_new]
+            meta_env = dict(
+                self._envelope_dict(meta_rows),
+                replayed_from=f"dl-{t1_ns:020d}-1-00000002.json",
+                quarantined_at=1000.0,
+            )
+            if mode == "streaming":
+                meta_env["attempts"] = 3
+            full_env = dict(
+                self._envelope_dict([full_old]),
+                replayed_from=f"dl-{t0_ns:020d}-1-00000001.json",
+                quarantined_at=900.0,
+            )
+            p_full = self.dest / f"replay-{0:032x}.json"
+            p_meta = self.dest / f"replay-{1:032x}.json"
+            p_full.write_bytes(json.dumps(full_env).encode("utf-8"))
+            p_meta.write_bytes(json.dumps(meta_env).encode("utf-8"))
+            return p_full, p_meta
+
+        # 1. Single-batch _PendingDelegate (both streaming and multimodal) must add
+        # non_empty_ids to taken so older loadable full replays cannot join the batch.
+        for mode in ("streaming", "multimodal"):
+            with self.subTest(case=f"single_batch_pending_delegate_{mode}"):
+                self._fresh()
+                self._envelope("00_ev_a.json", [ev_a])
+                p_full, _p_meta = make_pair(
+                    f"SECRET_F1_SINGLE_{mode}", mode=mode, overlap_anchor=True
+                )
+                self.server.faults["upload"].append(
+                    ("status", 429, _error(429, "rate limit", "rateLimitExceeded"))
+                )
+                self._run(force=True)
+                manifest = json.loads(
+                    (self.dest / batch_exporter.MANIFEST_FILENAME).read_bytes()
+                )
+                self.assertEqual([e["name"] for e in manifest["files"]], ["00_ev_a.json"])
+                self.assertIn(p_full.name, self._pending_names())
+                with self.server.lock:
+                    self.assertNotIn(
+                        f"SECRET_F1_SINGLE_{mode}", json.dumps(self.server.table)
+                    )
+
+        # 2. Multi-batch _drain loop (after_batch=True) must seed deferred_ids from
+        # self.delegated_row_ids so Batch 2 does not seal older full replays behind
+        # non-overlapping delegated replays (both streaming and multimodal).
+        for mode in ("streaming", "multimodal"):
+            with self.subTest(case=f"multibatch_direct_delegated_{mode}"):
+                self._fresh()
+                self.server.reply_done = True
+                self._envelope("00_other.json", [ev_other])
+                p_full, p_meta = make_pair(
+                    f"SECRET_F1_MULTI_{mode}", mode=mode, overlap_anchor=False
+                )
+                res = self._run(force=True)
+                self.assertEqual([p.name for p in res.delegate], [p_meta.name])
+                self.assertIn(p_full.name, self._pending_names())
+                with self.server.lock:
+                    self.assertEqual([r["event_id"] for r in self.server.table], ["ev-f1-other"])
+                    self.assertNotIn(
+                        f"SECRET_F1_MULTI_{mode}", json.dumps(self.server.table)
+                    )
+
+        # 3. Multi-batch _drain loop after staged _PendingDelegate flush (Batch 1 completes
+        # immediately and flushes staged_delegates before Batch 2 seals).
+        for mode in ("streaming", "multimodal"):
+            with self.subTest(case=f"multibatch_staged_delegate_{mode}"):
+                self._fresh()
+                self.server.reply_done = True
+                self._envelope("00_ev_a.json", [ev_a])
+                p_full, p_meta = make_pair(
+                    f"SECRET_F1_STAGED_{mode}", mode=mode, overlap_anchor=True
+                )
+                res = self._run(force=True)
+                self.assertEqual([p.name for p in res.delegate], [p_meta.name])
+                self.assertIn(p_full.name, self._pending_names())
+                with self.server.lock:
+                    self.assertEqual([r["event_id"] for r in self.server.table], ["ev-f1-a"])
+                    self.assertNotIn(
+                        f"SECRET_F1_STAGED_{mode}", json.dumps(self.server.table)
+                    )
+
+    def test_for_insert_all_propagates_held_kept_ids_into_in_flight(self) -> None:
+        ev_a = _row("ev-f2-a", content=json.dumps({"text": "ANCHOR_F2"}))
+        meta_b = _row(
+            "ev-f2-b",
+            content=None,
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+        full_b = _row(
+            "ev-f2-b",
+            content=json.dumps({"text": "SECRET_F2"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        ev_c = _row("ev-f2-c", content=json.dumps({"text": "CHAIN_C"}))
+        ev_ok = _row("ev-f2-ok", content=json.dumps({"text": "UNRELATED_OK"}))
+
+        def hold_ev_a_in_manifest() -> None:
+            self._envelope("00_ev_a.json", [ev_a])
+            self.server.faults["upload"].append(
+                ("status", 429, _error(429, "rate limit", "rateLimitExceeded"))
+            )
+            self._run(force=True)
+            manifest = json.loads(
+                (self.dest / batch_exporter.MANIFEST_FILENAME).read_bytes()
+            )
+            self.assertEqual(manifest["state"], "sealed")
+            self.assertEqual([e["name"] for e in manifest["files"]], ["00_ev_a.json"])
+
+        with self.subTest(case="transitive_in_flight_wait_enabled_false"):
+            self._fresh()
+            hold_ev_a_in_manifest()
+            t0_ns = int(900.0 * 1_000_000_000)
+            t1_ns = int(1000.0 * 1_000_000_000)
+            p_full = self.dest / f"replay-{0:032x}.json"
+            p_meta = self.dest / f"replay-{1:032x}.json"
+            p_full.write_bytes(
+                json.dumps(
+                    dict(
+                        self._envelope_dict([full_b]),
+                        replayed_from=f"dl-{t0_ns:020d}-1-00000001.json",
+                        quarantined_at=900.0,
+                    )
+                ).encode("utf-8")
+            )
+            p_meta.write_bytes(
+                json.dumps(
+                    dict(
+                        self._envelope_dict([ev_a, meta_b]),
+                        replayed_from=f"dl-{t1_ns:020d}-1-00000002.json",
+                        quarantined_at=1000.0,
+                    )
+                ).encode("utf-8")
+            )
+            res = self._run(enabled=False)
+            self.assertEqual(res.delegate, ())
+            self.assertIn(p_meta.name, res.held)
+            self.assertIn(p_full.name, res.held)
+
+        with self.subTest(case="three_hop_transitive_in_flight_chain"):
+            self._fresh()
+            hold_ev_a_in_manifest()
+            p1 = self._envelope("01_hop1.json", [ev_a, meta_b])
+            p2 = self._envelope("02_hop2.json", [meta_b, ev_c])
+            p3 = self._envelope("03_hop3.json", [ev_c])
+            res = self._run(enabled=False)
+            self.assertEqual(res.delegate, ())
+            self.assertTrue({p1.name, p2.name, p3.name}.issubset(res.held))
+
+        with self.subTest(case="unreadable_file_keeps_unrelated_file_moving"):
+            self._fresh()
+            hold_ev_a_in_manifest()
+            bad = self._envelope("01_unreadable.json", [meta_b])
+            ok = self._envelope("02_unrelated.json", [ev_ok])
+            real_read = spool._open_regular_nofollow_read
+
+            def fail_bad(path: Path) -> bytes:
+                if path.name == bad.name:
+                    raise OSError(errno.EIO, "transient read error")
+                return real_read(path)
+
+            with mock.patch.object(spool, "_open_regular_nofollow_read", side_effect=fail_bad):
+                res = self._run(enabled=False)
+            self.assertIn(bad.name, res.held)
+            self.assertEqual([p.name for p in res.delegate], [ok.name])
+
+    def test_screen_rewrite_pending_preserves_filename_provenance_on_recovered_spill(
+        self,
+    ) -> None:
+        loaded_sib = _row("ev-f3-loaded", content=json.dumps({"text": "ALREADY_LOADED"}))
+        meta_row = _row(
+            "ev-f3-target",
+            content=None,
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+        full_old = _row(
+            "ev-f3-target",
+            content=json.dumps({"text": "SECRET_F3"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        full_post = _row(
+            "ev-f3-target",
+            content=json.dumps({"text": "FULL_POST_F3"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+
+        # 1. POSIX target-name collision (FileExistsError in _give_back) spilling a
+        # hand-restored dl-<32hex>.json copy to recovered-<16hex>.json must preserve
+        # filename provenance in replayed_origins and keep delegated_digests in sync.
+        with self.subTest(case="posix_collision_hex_dl_copending_downgrade"):
+            self._fresh()
+            self.server.reply_done = True
+            self.clock.wall = 1000.0
+            self._envelope("seed_f3_dl.json", [meta_row])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            dl_dir = spool.dead_letter_dir(self.dest)
+            src_dl = next(p for p in dl_dir.iterdir() if p.name.startswith("dl-"))
+            src_name = src_dl.name
+            src_env = json.loads(src_dl.read_bytes())
+            src_dl.unlink()
+
+            # Load loaded_sib so _screen partially strips it and calls _rewrite_pending.
+            self._envelope("seed_loaded_sib.json", [loaded_sib])
+            self.assertEqual(self._run(force=True), _DONE)
+
+            src_env["quarantined_at"] = None
+            src_env["rows"] = [loaded_sib, meta_row]
+            (self.dest / src_name).write_bytes(json.dumps(src_env).encode("utf-8"))
+
+            real_link = os.link
+
+            def collide_once(src: Any, dst: Any) -> None:
+                if Path(dst).name == src_name:
+                    raise FileExistsError(errno.EEXIST, "target occupied")
+                real_link(src, dst)
+
+            with mock.patch.object(os, "link", side_effect=collide_once):
+                res_del = self._run(enabled=False)
+
+            recovered = [
+                p
+                for p in self.dest.iterdir()
+                if p.name.startswith("recovered-") and p.name.endswith(".json")
+            ]
+            self.assertEqual(len(recovered), 1, self._pending_names())
+            rec_path = recovered[0]
+            rec_bytes = rec_path.read_bytes()
+            rec_env = json.loads(rec_bytes)
+            self.assertIn(src_name, rec_env.get("replayed_origins") or [])
+            self.assertEqual(
+                res_del.delegated_digests.get(rec_path.name),
+                hashlib.sha256(rec_bytes).hexdigest(),
+            )
+
+            # Now stage an older loadable full replay (t_900) alongside the spilled
+            # recovered-<16hex>.json (origin t_1000 via replayed_origins): meta_row
+            # must seal first and suppress SECRET_F3.
+            t_900_ns = int(900.0 * 1_000_000_000)
+            p_full = self.dest / f"replay-{0:032x}.json"
+            p_full.write_bytes(
+                json.dumps(
+                    dict(
+                        self._envelope_dict([full_old]),
+                        replayed_from=f"dl-{t_900_ns:020d}-1-00000001.json",
+                        quarantined_at=900.0,
+                    )
+                ).encode("utf-8")
+            )
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            with self.server.lock:
+                target_rows = [
+                    r.get("content")
+                    for r in self.server.table
+                    if r["event_id"] == "ev-f3-target"
+                ]
+            self.assertEqual(target_rows, [None])
+
+        # 2. _LINK_UNSUPPORTED_ERRNOS (EPERM) spilling a hand-restored dl-<20ns>-*.json
+        # copy to recovered-<16hex>.json must preserve provenance across oscillation and
+        # match both delegated_digests and screen_envelope_for_streaming.
+        with self.subTest(case="link_unsupported_dl_ns_oscillation"):
+            self._fresh()
+            self.server.reply_done = True
+            self._envelope("seed_loaded_sib2.json", [loaded_sib])
+            self.assertEqual(self._run(force=True), _DONE)
+
+            t_900_ns = int(900.0 * 1_000_000_000)
+            src_name = f"dl-{t_900_ns:020d}-1-00000000.json"
+            src_env = dict(
+                self._envelope_dict([loaded_sib, full_old]),
+                quarantined_at=None,
+            )
+            (self.dest / src_name).write_bytes(json.dumps(src_env).encode("utf-8"))
+
+            with mock.patch.object(
+                os, "link", side_effect=OSError(errno.EPERM, "hard links unsupported")
+            ):
+                res_del = self._run(enabled=False)
+
+            recovered = [
+                p
+                for p in self.dest.iterdir()
+                if p.name.startswith("recovered-") and p.name.endswith(".json")
+            ]
+            self.assertEqual(len(recovered), 1, self._pending_names())
+            rec_path = recovered[0]
+            rec_bytes = rec_path.read_bytes()
+            rec_env = json.loads(rec_bytes)
+            self.assertIn(src_name, rec_env.get("replayed_origins") or [])
+            self.assertEqual(
+                res_del.delegated_digests.get(rec_path.name),
+                hashlib.sha256(rec_bytes).hexdigest(),
+            )
+
+            # Also verify screen_envelope_for_streaming returns matching bytes/origins
+            # when rescreening a hand-restored dl-<20ns>-*.json copy directly.
+            src_name2 = f"dl-{t_900_ns:020d}-1-00000009.json"
+            src_path2 = self.dest / src_name2
+            src_path2.write_bytes(json.dumps(src_env).encode("utf-8"))
+            snap = batch_exporter.screen_envelope_for_streaming(
+                src_path2,
+                self.dest,
+                self.cfg,
+                extract_destination=_extract,
+                stats={},
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+            )
+            self.assertEqual(snap.action, "send")
+            self.assertIsNotNone(snap.path)
+            self.assertEqual(snap.raw, snap.path.read_bytes())
+            self.assertIn(src_name2, (snap.envelope or {}).get("replayed_origins") or [])
+            snap.path.unlink()
+
+            # Park recovered bytes while running metadata_only (t_1000) -> full (t_1100)
+            # oscillation, then restore recovered-<16hex>.json: pre-downgrade SECRET_F3
+            # must be suppressed via preserved filename provenance.
+            rec_path.unlink()
+            self.clock.wall = 1000.0
+            self._envelope("m_osc_f3.json", [meta_row])
+            self.assertEqual(self._run(force=True), _DONE)
+            self.clock.wall = 1100.0
+            self._envelope("f_osc_f3.json", [full_post])
+            self.assertEqual(self._run(force=True), _DONE)
+
+            rec_path.write_bytes(rec_bytes)
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 1)
+            with self.server.lock:
+                target_rows = [
+                    r.get("content")
+                    for r in self.server.table
+                    if r["event_id"] == "ev-f3-target"
+                ]
+            self.assertEqual(target_rows, [None, {"text": "FULL_POST_F3"}])
+
 
 if __name__ == "__main__":
     unittest.main()
