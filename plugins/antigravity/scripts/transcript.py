@@ -2344,7 +2344,10 @@ def steps_to_rows(
       step_sig_val = tool_step_signature(step, privacy_mode=eff_sig_pm)
       meta_reused = bool(meta and meta.get("reused_step") is True)
       if meta is None and allow_tool_reuse:
-        unhooked_disambig = row_tool_call_id or step_sig_val
+        unhooked_disambig = (
+            ":".join(p for p in (inv_id, row_tool_call_id, step_sig_val) if p)
+            or step_sig_val
+        )
         row_span_id = schema_mod.deterministic_span(
             f"agy:{conversation_id}:step:{skey}:{unhooked_disambig}", chars=16
         )

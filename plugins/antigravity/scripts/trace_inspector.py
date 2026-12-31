@@ -2728,6 +2728,8 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 return False
             span_eq = bool(ov_span and s_span and ov_span == s_span)
             cid_eq = bool(ov_cid and s_cid and ov_cid == s_cid)
+            if ov_inv and not s_inv and not span_eq:
+                return False
             if not (span_eq or cid_eq):
                 return False
             if not span_eq and ov_tool and s_tool:

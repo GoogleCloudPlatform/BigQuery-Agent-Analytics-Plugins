@@ -6950,6 +6950,30 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
         self.assertNotIn("exit_code", json.loads(str(by_span["sp-2"]["attributes"])))
         self.assertNotIn("exit_code", json.loads(str(by_span["sp-2"]["content"])))
 
+        # Unattributed legacy row (inv == "") cannot steal a later invocation-scoped
+        # override via call_id-only fallback when span_id does not match.
+        unattr_items = [
+            _row(10.0, 1, "", "sp-legacy", 5, "run_command", "cid-dup", exit_code=0),
+            _row(
+                20.0,
+                2,
+                "inv-2",
+                "sp-inv2",
+                5,
+                "run_command",
+                "cid-dup",
+                status="ERROR",
+                override=True,
+                error_msg="turn 2 fail",
+            ),
+        ]
+        unattr_out = ti._timeline(unattr_items)
+        unattr_by_span = {
+            r["span_id"]: r for r in unattr_out if r["event_type"] == "TOOL_COMPLETED"
+        }
+        self.assertEqual(unattr_by_span["sp-legacy"]["status"], "OK")
+        self.assertEqual(unattr_by_span["sp-inv2"]["status"], "ERROR")
+
     def test_same_invocation_reconciled_provisional_hidden_despite_outcome_mismatch(
         self,
     ) -> None:

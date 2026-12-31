@@ -73781,6 +73781,74 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
     )
     self.assertFalse(ok_ambig)
 
+    # (e) Unhooked reused-step transcripts with repeated tool_call_id produce
+    #     distinct event_id and span_id across turns and distinct outputs.
+    cfg_u = config.ResolvedConfig(
+        enabled=True,
+        agy_project="unhooked-reuse-id",
+        gcp_project="gcp-demo",
+        dataset="agent_analytics",
+        user_id="devuser",
+    )
+    sigs_u: dict[str, str] = {}
+    em_u: set[int] = set()
+    r_turn1 = transcript.steps_to_rows(
+        [
+            {
+                "step_index": 5,
+                "type": "GENERIC",
+                "status": "DONE",
+                "tool_name": "run_command",
+                "tool_call_id": "call_0",
+                "content": "turn 1 out",
+            }
+        ],
+        cfg_u,
+        "conv-unhooked-reuse-cid",
+        invocation_id="conv-unhooked-reuse-cid:inv-1",
+        trace_id="t1",
+        emitted_steps=em_u,
+        emitted_tool_sigs=sigs_u,
+    )
+    r_turn2 = transcript.steps_to_rows(
+        [
+            {
+                "step_index": 5,
+                "type": "GENERIC",
+                "status": "DONE",
+                "tool_name": "run_command",
+                "tool_call_id": "call_0",
+                "content": "turn 2 out",
+            }
+        ],
+        cfg_u,
+        "conv-unhooked-reuse-cid",
+        invocation_id="conv-unhooked-reuse-cid:inv-2",
+        trace_id="t2",
+        emitted_steps=em_u,
+        emitted_tool_sigs=sigs_u,
+    )
+    r_turn3 = transcript.steps_to_rows(
+        [
+            {
+                "step_index": 5,
+                "type": "GENERIC",
+                "status": "DONE",
+                "tool_name": "run_command",
+                "tool_call_id": "call_0",
+                "content": "turn 3 out",
+            }
+        ],
+        cfg_u,
+        "conv-unhooked-reuse-cid",
+        invocation_id="conv-unhooked-reuse-cid:inv-3",
+        trace_id="t3",
+        emitted_steps=em_u,
+        emitted_tool_sigs=sigs_u,
+    )
+    self.assertEqual(len({r_turn1[0]["event_id"], r_turn2[0]["event_id"], r_turn3[0]["event_id"]}), 3)
+    self.assertEqual(len({r_turn1[0]["span_id"], r_turn2[0]["span_id"], r_turn3[0]["span_id"]}), 3)
+
 
 if __name__ == "__main__":
   unittest.main()
