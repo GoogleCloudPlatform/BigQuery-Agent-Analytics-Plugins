@@ -4761,7 +4761,7 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
     def test_older_imported_same_inv_and_out_of_order_tools_preserve_causal_timeline(
         self,
     ) -> None:
-        # (a) Probe 4: older imported step sharing inv="inv-2" must not be dragged
+        # (a) An older imported step sharing inv="inv-2" must not be dragged
         # after live Turn 2 INVOCATION_STARTING.
         with self.subTest(case="older_imported_same_inv"):
             rows_p4 = [
@@ -4778,7 +4778,7 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
                 ["begin1", "done1", "old-imp", "begin2", "hook-llm2"],
             )
 
-        # (b) Probe 7: out-of-order higher-step tool (step=5) must not erase
+        # (b) An out-of-order higher-step tool (step=5) must not erase
         # earlier tool (step=2) floor for LLM_RESPONSE(step=3).
         with self.subTest(case="out_of_order_higher_step_tool"):
             rows_p7 = [
@@ -4796,7 +4796,7 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
             ids_p7 = [e["event_id"] for e in payload_p7["events"]]
             self.assertLess(ids_p7.index("tx2"), ids_p7.index("llm3"))
 
-        # (c) Probe C (Gate #1 P2): unreplaced provisional tool constrains subsequent
+        # (c) An unreplaced provisional tool constrains subsequent
         # same-invocation LLM_RESPONSE under whole-second created_at skew.
         with self.subTest(case="unreplaced_provisional_whole_second_skew"):
             rows_pc = [
@@ -5522,7 +5522,7 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
                     exit_code=0,
                 ),
             ]
-            self._write_dry_envelope(rows_skew, "outbox-1-r4-skew.json")
+            self._write_dry_envelope(rows_skew, "outbox-1-skew.json")
             payload = self._main_json(["inspect"])
             self.assertEqual(payload["provisional_hidden"], 1)
             self.assertEqual(
@@ -5579,7 +5579,7 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
                     transcript_pending=True,
                 ),
             ]
-            self._write_dry_envelope(rows_cross, "outbox-1-r4-skew.json")
+            self._write_dry_envelope(rows_cross, "outbox-1-skew.json")
             payload_cross = self._main_json(["inspect"])
             self.assertEqual(payload_cross["provisional_hidden"], 0)
             self.assertEqual(
@@ -5604,7 +5604,7 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
                     step_index=2,
                 ),
             ]
-            self._write_dry_envelope(rows_resumed, "outbox-1-r4-skew.json")
+            self._write_dry_envelope(rows_resumed, "outbox-1-skew.json")
             payload_resumed = self._main_json(["inspect"])
             self.assertEqual(
                 [e["event_id"] for e in payload_resumed["events"]],
@@ -5637,7 +5637,7 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
                     transcript_pending=True,
                 ),
             ]
-            self._write_dry_envelope(rows_reused, "outbox-1-r4-skew.json")
+            self._write_dry_envelope(rows_reused, "outbox-1-skew.json")
             payload_reused = self._main_json(["inspect"])
             self.assertEqual(
                 [e["event_id"] for e in payload_reused["events"]],
@@ -5680,6 +5680,104 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
                 rk=rk,
             )
         )
+
+    def test_hook_failure_override_merges_into_reconciled_tool_span_without_duplicates(
+        self,
+    ) -> None:
+        # (a) When a lagging hook reports a failure override for an already
+        # reconciled OK transcript span, inspect merges it into a single ERROR
+        # TOOL_COMPLETED row (no duplicate, no stranded provisional row).
+        span_id = "ad1e1f1cea302211"
+        tx_row = {
+            **_live_row(
+                "tx-ok",
+                "TOOL_COMPLETED",
+                "18:00:01",
+                inv="inv-1",
+                step_index=5,
+                tool_name="run_command",
+                tool_call_id="cid-1",
+            ),
+            "span_id": span_id,
+            "content": json.dumps(
+                {"tool": "run_command", "tool_call_id": "cid-1", "result": "partial output"}
+            ),
+        }
+        override_row = {
+            **_live_row(
+                "hook-fail-ov",
+                "TOOL_COMPLETED",
+                "18:00:01.400000",
+                inv="inv-1",
+                step_index=5,
+                tool_name="run_command",
+                tool_call_id="cid-1",
+                exit_code=2,
+            ),
+            "span_id": span_id,
+            "status": "ERROR",
+            "error_message": "Command exited with code 2",
+            "attributes": json.dumps({
+                "tool_name": "run_command",
+                "tool_call_id": "cid-1",
+                "step_index": 5,
+                "exit_code": 2,
+                "hook_failure_override": True,
+            }),
+        }
+        self._write_dry_envelope(
+            [
+                _live_row(
+                    "begin",
+                    "INVOCATION_STARTING",
+                    "18:00:00.500000",
+                    inv="inv-1",
+                    initial_num_steps=0,
+                ),
+                {
+                    **_live_row(
+                        "start-1",
+                        "TOOL_STARTING",
+                        "18:00:00.800000",
+                        inv="inv-1",
+                        step_index=5,
+                        tool_name="run_command",
+                        tool_call_id="cid-1",
+                    ),
+                    "span_id": span_id,
+                },
+                tx_row,
+                override_row,
+            ],
+            "outbox-1-override-merge.json",
+        )
+        payload = self._main_json(["inspect"])
+        self.assertEqual(payload["provisional_hidden"], 1)
+        self.assertEqual(payload["total_events"], 3)
+        tcs = [
+            e
+            for e in payload["events"]
+            if e["event_type"] == "TOOL_COMPLETED" and e["span_id"] == span_id
+        ]
+        self.assertEqual(len(tcs), 1)
+        self.assertEqual(tcs[0]["status"], "ERROR")
+        self.assertFalse(tcs[0].get("provisional", False))
+        self.assertEqual(tcs[0]["error_message"], "Command exited with code 2")
+        self.assertEqual(tcs[0]["exit_code"], 2)
+
+        # (b) When the earlier OK transcript row was already drained from spool,
+        # the standalone hook_failure_override row is still surfaced.
+        self._write_dry_envelope([override_row], "outbox-1-override-merge.json")
+        payload_solo = self._main_json(["inspect"])
+        self.assertEqual(payload_solo["provisional_hidden"], 0)
+        tcs_solo = [
+            e
+            for e in payload_solo["events"]
+            if e["event_type"] == "TOOL_COMPLETED" and e["span_id"] == span_id
+        ]
+        self.assertEqual(len(tcs_solo), 1)
+        self.assertEqual(tcs_solo[0]["status"], "ERROR")
+        self.assertFalse(tcs_solo[0].get("provisional", False))
 
 
 if __name__ == "__main__":

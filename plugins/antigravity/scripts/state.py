@@ -2720,7 +2720,13 @@ def _sanitize_step_tool_meta_entry(
       and privacy_mode != "metadata_only"
   ):
     entry["hook_error"] = sanitize_mod.redact_text(raw_hook_err)[:256]
-  for bkey in ("stale", "unnumbered_bleed", "reconciled"):
+  for bkey in (
+      "stale",
+      "unnumbered_bleed",
+      "reconciled",
+      "reused_step",
+      "reconciled_failed",
+  ):
     if v.get(bkey) is True:
       entry[bkey] = True
   for tkey in ("turn_ms", "after_ms", "ended_ms", "stale_ms"):

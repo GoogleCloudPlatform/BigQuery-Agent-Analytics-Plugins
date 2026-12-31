@@ -1525,6 +1525,47 @@ def _hook_pair_matches(
     return id_ok and _tools_compatible(tool_name, cur.tool_name)
 
 
+def _merge_hook_failure_override(
+    tx_row: dict[str, Any], override_row: dict[str, Any]
+) -> dict[str, Any]:
+    """Merges a post-reconciliation hook failure override into its transcript row."""
+    merged = dict(tx_row)
+    merged["status"] = "ERROR"
+    if override_row.get("error_message") and not merged.get("error_message"):
+        merged["error_message"] = override_row["error_message"]
+    if override_row.get("latency_ms") and not merged.get("latency_ms"):
+        merged["latency_ms"] = override_row["latency_ms"]
+
+    raw_ov_attrs = _parse_json_col(override_row.get("attributes"))
+    ov_attrs = raw_ov_attrs if isinstance(raw_ov_attrs, dict) else {}
+    raw_tx_attrs = _parse_json_col(tx_row.get("attributes"))
+    tx_attrs = dict(raw_tx_attrs) if isinstance(raw_tx_attrs, dict) else {}
+    ov_code = _strict_int(ov_attrs.get("exit_code"))
+    if ov_code is not None and _strict_int(tx_attrs.get("exit_code")) is None:
+        tx_attrs["exit_code"] = ov_code
+        merged["attributes"] = (
+            json.dumps(tx_attrs, separators=(",", ":"))
+            if isinstance(tx_row.get("attributes"), str)
+            else tx_attrs
+        )
+
+    raw_ov_content = _parse_json_col(override_row.get("content"))
+    ov_content = raw_ov_content if isinstance(raw_ov_content, dict) else {}
+    raw_tx_content = _parse_json_col(tx_row.get("content"))
+    tx_content = dict(raw_tx_content) if isinstance(raw_tx_content, dict) else {}
+    ov_c_code = _strict_int(ov_content.get("exit_code"))
+    if ov_c_code is None:
+        ov_c_code = ov_code
+    if ov_c_code is not None and _strict_int(tx_content.get("exit_code")) is None:
+        tx_content["exit_code"] = ov_c_code
+        merged["content"] = (
+            json.dumps(tx_content, separators=(",", ":"))
+            if isinstance(tx_row.get("content"), str)
+            else tx_content
+        )
+    return merged
+
+
 def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[str, Any]]:
     """Rows in the order they happened, without the provisional rows that were replaced.
 
@@ -1548,6 +1589,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     placed: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     tx_steps: list[tuple[tuple[Any, ...], int, str, bool, bool, dict[str, Any], _HookCall | None]] = []
     provisional_calls: list[_HookCall] = []
+    failure_overrides_by_span: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
     last_hook_at = 0.0
 
     def _note_inv(inv_id: str, cur_prev: float) -> None:
@@ -1662,6 +1704,12 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
             placed.append((key, row))
             continue
 
+        if ended and attrs.get("hook_failure_override") is True and span_id:
+            _note_inv(inv, last_hook_at)
+            last_hook_at = max(last_hook_at, float(key[0]))
+            failure_overrides_by_span[span_id] = (key, row)
+            continue
+
         if provisional and step is not None:
             cur = active_call.get(step)
             can_attach = (
@@ -1732,6 +1780,28 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
 
         _note_inv(inv, last_hook_at)
         tx_steps.append((key, step, inv, ended, denied, row, None))
+
+    if failure_overrides_by_span:
+        merged_override_spans: set[str] = set()
+        for idx_tx, (key, step, inv, ended, denied, row, _) in enumerate(tx_steps):
+            if ended and not denied:
+                s_span = row.get("span_id") if isinstance(row.get("span_id"), str) else ""
+                if s_span and s_span in failure_overrides_by_span:
+                    tx_steps[idx_tx] = (
+                        key,
+                        step,
+                        inv,
+                        ended,
+                        denied,
+                        _merge_hook_failure_override(
+                            row, failure_overrides_by_span[s_span][1]
+                        ),
+                        None,
+                    )
+                    merged_override_spans.add(s_span)
+        for ov_span, (ov_key, ov_row) in failure_overrides_by_span.items():
+            if ov_span not in merged_override_spans:
+                placed.append((ov_key, ov_row))
 
     # Match authoritative non-denied transcript TOOL_COMPLETED rows to compatible _HookCalls.
     step_call_idx: dict[int, _StepCallIndex] = {

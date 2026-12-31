@@ -1416,17 +1416,66 @@ def steps_to_rows(
       )
     return cur_trace_id, cur_inv_id, cur_parent_span
 
+  def _unconsumed_meta_candidates(
+      s_key_step: str,
+  ) -> list[tuple[int, Mapping[str, Any]]]:
+    if not s_key_step:
+      return []
+    raw_candidates = _step_meta_candidates(
+        step_tool_meta, step_tool_meta_queue, s_key_step
+    )
+    out_cands: list[tuple[int, Mapping[str, Any]]] = []
+    for cand_idx, cand in enumerate(raw_candidates):
+      cand_span_id = str(cand.get("span_id") or "")
+      if (
+          cand.get("reconciled") is True
+          or (
+              bool(cand_span_id)
+              and (
+                  cand_span_id in batch_consumed_spans
+                  or (
+                      reconciled_tool_spans is not None
+                      and cand_span_id in reconciled_tool_spans
+                  )
+              )
+          )
+          or (s_key_step, cand_idx) in batch_consumed_meta_entries
+      ):
+        continue
+      out_cands.append((cand_idx, cand))
+    return out_cands
+
+  def _mark_meta_reconciled_failed(meta_obj: dict[str, Any]) -> None:
+    meta_obj["reconciled_failed"] = True
+
   def _convert_step(step: Mapping[str, Any]) -> dict[str, Any] | None:
     step_idx = step.get("step_index")
     has_int_idx = isinstance(step_idx, int) and not isinstance(step_idx, bool)
+    allow_tool_reuse = False
     if has_int_idx and emitted_steps is not None and step_idx in emitted_steps:
-      allow_tool_reuse = False
       if step_is_tool_step(step):
         prev_sig = eff_emitted_sigs.get(str(step_idx))
         if prev_sig is not None and not _tool_sig_matches(
             step, prev_sig, privacy_mode=eff_sig_pm
         ):
           allow_tool_reuse = True
+        elif step_idx >= 0:
+          t_id_peek = (
+              trace_id
+              if trace_id is not None and invocation_id is not None
+              else cur_trace_id
+          )
+          for _, cand in _unconsumed_meta_candidates(str(step_idx)):
+            c_ok, _ = step_matches_tool_meta(
+                step,
+                cand,
+                trace_id=t_id_peek,
+                planner_tool_calls=eff_planner_calls,
+                emitted_tool_steps=eff_emitted_tools,
+            )
+            if c_ok:
+              allow_tool_reuse = True
+              break
       if not allow_tool_reuse:
         return None
 
@@ -1726,32 +1775,7 @@ def steps_to_rows(
       t_id, inv_id, p_span = _ensure_turn_ids(bump=False)
       explicit_name, step_call_id = _step_tool_identity(step)
       s_key_step = str(step_idx) if has_int_idx and step_idx >= 0 else ""
-      raw_candidates = (
-          _step_meta_candidates(
-              step_tool_meta, step_tool_meta_queue, s_key_step
-          )
-          if s_key_step
-          else []
-      )
-      unconsumed_candidates: list[tuple[int, Mapping[str, Any]]] = []
-      for cand_idx, cand in enumerate(raw_candidates):
-        cand_span_id = str(cand.get("span_id") or "")
-        if (
-            cand.get("reconciled") is True
-            or (
-                bool(cand_span_id)
-                and (
-                    cand_span_id in batch_consumed_spans
-                    or (
-                        reconciled_tool_spans is not None
-                        and cand_span_id in reconciled_tool_spans
-                    )
-                )
-            )
-            or (s_key_step, cand_idx) in batch_consumed_meta_entries
-        ):
-          continue
-        unconsumed_candidates.append((cand_idx, cand))
+      unconsumed_candidates = _unconsumed_meta_candidates(s_key_step)
 
       meta: Mapping[str, Any] | None = None
       matched_slot_name = ""
@@ -1936,6 +1960,8 @@ def steps_to_rows(
           _do(_record_reconciled_tool_span, str(meta["span_id"]))
         if s_key_step and matched_cand_idx is not None:
           _do(batch_consumed_meta_entries.add, (s_key_step, matched_cand_idx))
+        if is_err and isinstance(meta, dict):
+          _do(_mark_meta_reconciled_failed, meta)
       if (
           not row_tool_call_id
           and best_calls is not None
@@ -1948,6 +1974,19 @@ def steps_to_rows(
           )
       ):
         row_tool_call_id = str(best_calls[slot_pos]["id"])
+
+      step_sig_val = tool_step_signature(step, privacy_mode=eff_sig_pm)
+      meta_reused = bool(meta and meta.get("reused_step") is True)
+      if meta is None and allow_tool_reuse:
+        unhooked_disambig = row_tool_call_id or step_sig_val
+        row_span_id = schema_mod.deterministic_span(
+            f"agy:{conversation_id}:step:{skey}:{unhooked_disambig}", chars=16
+        )
+        eid_step_key: Any = f"{skey}:{unhooked_disambig}"
+      elif (meta_reused or allow_tool_reuse) and row_span_id:
+        eid_step_key = f"{skey}:{row_span_id}"
+      else:
+        eid_step_key = skey
 
       content_obj = {
           "tool": tool_name,
@@ -1989,7 +2028,7 @@ def steps_to_rows(
           status="ERROR" if is_err else "OK",
           error_message=err_str or None,
           event_id=schema_mod.deterministic_event_id(
-              conversation_id, "TOOL_COMPLETED", skey, "tool"
+              conversation_id, "TOOL_COMPLETED", eid_step_key, "tool"
           ),
           timestamp=created_at,
           writer_mode=writer_mode,
@@ -1999,11 +2038,7 @@ def steps_to_rows(
       if has_int_idx and emitted_steps is not None:
         _do(emitted_steps.add, step_idx)
       if has_int_idx and step_idx >= 0:
-        _do(
-            _record_emitted_tool_sig,
-            step_idx,
-            tool_step_signature(step, privacy_mode=eff_sig_pm),
-        )
+        _do(_record_emitted_tool_sig, step_idx, step_sig_val)
         _do(eff_emitted_tools.add, step_idx)
         if str(step_idx) in eff_planner_calls:
           _do(eff_planner_calls.pop, str(step_idx), None)
