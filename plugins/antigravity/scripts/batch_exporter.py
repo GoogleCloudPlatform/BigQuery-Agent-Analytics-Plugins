@@ -1086,14 +1086,22 @@ def _is_copy_name(replayed_from: Any, m: Mapping[str, Any], entry: Mapping[str, 
     return _is_dead_letter_copy_name(replayed_from, entry)
 
 
-def _envelope_replay_sources(envelope: Mapping[str, Any]) -> tuple[Any, ...]:
-    """Direct ``replayed_from`` plus any prior ``replayed_origins`` preserved across hops."""
+def _envelope_replay_sources(
+    envelope: Mapping[str, Any], *, filename: str | None = None
+) -> tuple[Any, ...]:
+    """Direct ``replayed_from``, prior ``replayed_origins``, plus ``filename`` for replays."""
     sources: list[Any] = []
     if "replayed_from" in envelope:
         sources.append(envelope.get("replayed_from"))
     origins = envelope.get("replayed_origins")
     if isinstance(origins, list):
         sources.extend(origins)
+    if (
+        isinstance(filename, str)
+        and filename
+        and ("replayed_from" in envelope or "quarantined_at" in envelope)
+    ):
+        sources.append(filename)
     return tuple(sources)
 
 
@@ -2550,9 +2558,19 @@ class _Run:
         if everything:
             # Handed over: every pending file goes through insertAll, the listed
             # ones and the ones that would otherwise wait behind them.
-            leaving = self.pending
+            leaving = self._order_replays(
+                [p for p in self.pending if p.name not in held and p.name not in self.gone],
+                downgrade_only=True,
+            )
         else:
-            leaving = [self.delegated[name] for name in sorted(self.delegated)]
+            leaving = self._order_replays(
+                [
+                    self.delegated[name]
+                    for name in sorted(self.delegated)
+                    if name not in held and name not in self.gone
+                ],
+                downgrade_only=True,
+            )
         # A batch may have ended, or be on its way, since a file was set apart
         # for insertAll: it is compared with the record, and the batch, as they are now.
         delegate, waits = self._for_insert_all(manifest, held, leaving)
@@ -3263,7 +3281,7 @@ class _Run:
         q_at = _envelope_quarantined_at(envelope, filename=filename)
         if q_at is not None:
             times.append(q_at)
-        sources = _envelope_replay_sources(envelope)
+        sources = _envelope_replay_sources(envelope, filename=filename)
         if sources and self.ended:
             copy_origins = self._listed_rows().ended_copy_origins
             for source in sources:
@@ -3287,6 +3305,7 @@ class _Run:
         cross_mode_seq: int | None,
         quarantined_at: float | None = None,
         row: Any = None,
+        filename: str | None = None,
     ) -> tuple[bool, bool]:
         """Return ``(exempt, matched_pre_switch_dead_letter)`` for cross-privacy dedup.
 
@@ -3299,7 +3318,11 @@ class _Run:
         """
         row_is_meta = _row_privacy_mode(row) == "metadata_only"
         digest = _row_digest(line) if line is not None else None
-        sources = _envelope_replay_sources(envelope) if envelope is not None else ()
+        sources = (
+            _envelope_replay_sources(envelope, filename=filename)
+            if envelope is not None
+            else ()
+        )
         matched_pre_switch_dl = False
         for found in listed.aside.get(row_id, ()):
             is_uncertain = found.batch["outcome"] == "uncertain"
@@ -3456,6 +3479,7 @@ class _Run:
         on_purpose: bool = False,
         envelope: Mapping[str, Any] | None = None,
         origin_at: float | None = None,
+        filename: str | None = None,
     ) -> bool:
         """Whether ``row_id`` from a pending file is already loaded under B-stem rules."""
         if not row_id:
@@ -3476,7 +3500,9 @@ class _Run:
             and pending_prefix not in listed.blocked_prefixes.get(row_id, ())
         )
         quarantined_at = (
-            origin_at if origin_at is not None else _envelope_quarantined_at(envelope)
+            origin_at
+            if origin_at is not None
+            else _envelope_quarantined_at(envelope, filename=filename)
         )
         meta_at = listed.loaded_metadata_only_at.get(row_id)
         meta_seq = listed.loaded_metadata_only_seq.get(row_id, -1)
@@ -3504,6 +3530,7 @@ class _Run:
                 cross_mode_seq=meta_seq,
                 quarantined_at=quarantined_at,
                 row=row,
+                filename=filename,
             )
             if exempt:
                 return False
@@ -3539,6 +3566,7 @@ class _Run:
                 cross_mode_seq=non_meta_seq,
                 quarantined_at=quarantined_at,
                 row=row,
+                filename=filename,
             )
             if exempt:
                 return False
@@ -3792,6 +3820,7 @@ class _Run:
                 on_purpose=on_purpose,
                 envelope=envelope,
                 origin_at=origin_at,
+                filename=path.name,
             ):
                 skipped_loaded += 1
                 continue
@@ -4110,9 +4139,22 @@ class _Run:
         _spool.ensure_secure_dir(self.dest, root_boundary=self.dest)
         split_env = {k: v for k, v in envelope.items() if k != "pending_dead_letters"}
         split_env["rows"] = overflow_rows
+        on_purpose = "replayed_from" in envelope or "quarantined_at" in envelope
+        if on_purpose and (
+            _copy_base_name(path.name) is not None
+            or _SPOOL_DL_NS_RE.match(path.name) is not None
+            or _PARKED_LU_NS_RE.match(path.name) is not None
+        ):
+            prior_origins = split_env.get("replayed_origins")
+            origins_list = list(prior_origins) if isinstance(prior_origins, list) else []
+            if (
+                path.name != split_env.get("replayed_from")
+                and path.name not in origins_list
+            ):
+                origins_list.append(path.name)
+                split_env["replayed_origins"] = origins_list
         payload = _envelope_bytes(split_env)
         digest = hashlib.sha256(payload).hexdigest()
-        on_purpose = "replayed_from" in envelope or "quarantined_at" in envelope
         outbox_prefix = _outbox_batch_prefix(path.name)
         is_replay = on_purpose or (outbox_prefix is None and path.name.startswith(_REPLAY_PREFIX))
         if is_replay:
@@ -4716,7 +4758,10 @@ class _Run:
                     continue
             sealed = self._write_seal(batch)
             if sealed is _DELEGATED:
+                for item in batch:
+                    deferred_ids.update(_split_ids(item.row_ids))
                 for dep in pending_delegates:
+                    deferred_ids.update(dep.row_ids)
                     self._delegate(dep.path)
             elif sealed is not None:
                 self.staged_delegates = [dep.path for dep in pending_delegates]
@@ -4752,7 +4797,7 @@ class _Run:
             return False
         return True
 
-    def _order_replays(self, todo: list[Path]) -> list[Path]:
+    def _order_replays(self, todo: list[Path], *, downgrade_only: bool = False) -> list[Path]:
         """Order co-pending ``on_purpose`` replays chronologically and downgrade-safe.
 
         Leaves non-``on_purpose`` files in their exact slots. Among co-pending
@@ -4802,7 +4847,7 @@ class _Run:
             lines = _lines(rows)
             ids = _row_ids(destination, rows, lines)
             origin_at, origin_seq = self._envelope_origin(envelope, filename=path.name)
-            sources = _envelope_replay_sources(envelope)
+            sources = _envelope_replay_sources(envelope, filename=path.name)
             env_has_q = "quarantined_at" in envelope
             env_job_id = envelope.get("job_id") if env_has_q else None
             env_rows_sha = envelope.get("rows_sha256") if env_has_q else None
@@ -4851,6 +4896,8 @@ class _Run:
 
         def _priority(idx: int) -> tuple[int, float, int, int]:
             slot_idx, _path, origin_at, origin_seq, _row_infos = entries[idx]
+            if downgrade_only:
+                return (0, 0.0, 0, slot_idx)
             if origin_at is None:
                 return (1, 0.0, -1, slot_idx)
             return (0, origin_at, origin_seq, slot_idx)
@@ -4901,6 +4948,9 @@ class _Run:
                     vid = base_vid + pos
                     adj[vid].append(v_idx)
                     in_deg[v_idx] += 1
+
+        if downgrade_only and len(adj) == n:
+            return todo
 
         priorities = [_priority(idx) for idx in range(n)]
         heap: list[tuple[tuple[int, float, int, int], int]] = [
@@ -5077,6 +5127,7 @@ class _Run:
                     on_purpose=on_purpose,
                     envelope=envelope,
                     origin_at=origin_at,
+                    filename=path.name,
                 )
             )
             if blocked_ids and any(row_id in blocked_ids for row_id in non_empty_ids):
@@ -5122,6 +5173,7 @@ class _Run:
                         on_purpose=on_purpose,
                         envelope=envelope,
                         origin_at=origin_at,
+                        filename=path.name,
                     ):
                         taken.add(row_id)
             return _DEFERRED
@@ -6206,7 +6258,13 @@ class _Run:
                 if row_id not in wanted:
                     continue
                 if self._is_loaded(
-                    row_id, line, pending_prefix, listed, row=row, envelope=envelope
+                    row_id,
+                    line,
+                    pending_prefix,
+                    listed,
+                    row=row,
+                    envelope=envelope,
+                    filename=name,
                 ):
                     continue
                 if not any(

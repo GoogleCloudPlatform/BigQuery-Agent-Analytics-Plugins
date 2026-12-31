@@ -18591,6 +18591,362 @@ class ChangedContentTest(_ExporterTestBase):
                     )
                 self.assertEqual(got, ["FULL_VERSION_A", "FULL_VERSION_B"])
 
+    def test_hand_restored_hex_copy_filename_matches_ended_origins_and_aside(self) -> None:
+        full_ev1 = _row(
+            "ev-hex-1",
+            content=json.dumps({"text": "SECRET_EV1_SAME_TICK"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        meta_ev1 = _row(
+            "ev-hex-1",
+            content=None,
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+        full_ev2 = _row(
+            "ev-hex-2",
+            content=json.dumps({"text": "SECRET_EV2_SAME_TICK"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        meta_ev2 = _row(
+            "ev-hex-2",
+            content=None,
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+        full_post = _row(
+            "ev-hex-1",
+            content=json.dumps({"text": "FULL_POST_OSCILLATION"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+
+        # 1. 100% unmodified hand-restored dl-<32hex>.json in a same-tick 2-step downgrade
+        #    chain resolves its (completed_at, batch_seq) from ended_copy_origins.
+        with self.subTest(case="unmodified_hand_restored_dl_hex_same_tick_chain"):
+            self._fresh()
+            self.server.reply_done = True
+            self.clock.wall = 1000.0
+            for idx, batch_rows in enumerate(
+                ([full_ev1], [full_ev2, meta_ev1], [meta_ev2])
+            ):
+                self._envelope(f"b{idx}.json", batch_rows)
+                self.server.next_job_errors = [_ACCESS_DENIED]
+                self.assertEqual(self._run(force=True), _DONE)
+            dl_dir = spool.dead_letter_dir(self.dest)
+            dl_files = sorted(p for p in dl_dir.iterdir() if p.name.startswith("dl-"))
+            self.assertEqual(len(dl_files), 3)
+            # Identify Batch 1 ([full_ev2, meta_ev1]) and restore it completely unmodified
+            # by hand into dest_dir/, while replaying Batch 0 and Batch 2 via spool.
+            batch1_dl = next(
+                p for p in dl_files if len(json.loads(p.read_bytes())["rows"]) == 2
+            )
+            os.replace(batch1_dl, self.dest / batch1_dl.name)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 2)
+            # Rename the Batch 0 and Batch 2 replays so Batch 0 sorts lexicographically first.
+            for p in list(self.dest.iterdir()):
+                if not p.name.startswith("replay-"):
+                    continue
+                rows_p = json.loads(p.read_bytes())["rows"]
+                if rows_p == [full_ev1]:
+                    os.replace(p, self.dest / f"replay-{0:032x}.json")
+                elif rows_p == [meta_ev2]:
+                    os.replace(p, self.dest / f"replay-{2:032x}.json")
+            self._until_quiet(force=True)
+            self.assertEqual(self._pending_names(), [])
+            with self.server.lock:
+                got_by_id = {r["event_id"]: r.get("content") for r in self.server.table}
+                leaked = [r for r in self.server.table if r.get("content") is not None]
+            self.assertEqual(leaked, [])
+            self.assertEqual(got_by_id, {"ev-hex-1": None, "ev-hex-2": None})
+
+        # 2. Hand-restored dl-<32hex>.json (metadata_only at t_1000) with quarantined_at=None
+        #    co-pending with older replay-full (t_900) must still precede full and suppress it.
+        with self.subTest(case="hand_restored_dl_hex_null_quarantined_at_blocks_older_full"):
+            self._fresh()
+            self.server.reply_done = True
+            self.clock.wall = 900.0
+            self._envelope("old_full.json", [full_ev1])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            self.clock.wall = 1000.0
+            self._envelope("new_meta.json", [meta_ev1])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            dl_dir = spool.dead_letter_dir(self.dest)
+            dl_files = sorted(p for p in dl_dir.iterdir() if p.name.startswith("dl-"))
+            self.assertEqual(len(dl_files), 2)
+            meta_dl = next(
+                p for p in dl_files if json.loads(p.read_bytes())["rows"] == [meta_ev1]
+            )
+            meta_env = json.loads(meta_dl.read_bytes())
+            meta_env["quarantined_at"] = None
+            meta_dl.unlink()
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            for p in list(self.dest.iterdir()):
+                if p.name.startswith("replay-"):
+                    os.replace(p, self.dest / f"replay-{0:032x}.json")
+            (self.dest / meta_dl.name).write_bytes(json.dumps(meta_env).encode("utf-8"))
+            self._until_quiet(force=True)
+            self.assertEqual(self._pending_names(), [])
+            with self.server.lock:
+                got = [r.get("content") for r in self.server.table]
+            self.assertEqual(got, [None])
+
+        # 3. Hand-restored lu-<32hex>.json (metadata_only at t_1000) with quarantined_at=None
+        #    co-pending with older streaming-only dl-<t_900_ns>-...json exports meta without
+        #    spuriously parking full in load-uncertain/ or stalling meta.
+        with self.subTest(case="hand_restored_lu_hex_null_quarantined_at_with_streaming_full"):
+            self._fresh()
+            self.clock.wall = 1000.0
+            self._end_uncertain(self._envelope("u_meta_hex.json", [meta_ev1]))
+            unc_file = self._uncertain_files()[0]
+            unc_env = json.loads(unc_file.read_bytes())
+            unc_env["quarantined_at"] = None
+            unc_file.unlink()
+            (self.dest / unc_file.name).write_bytes(json.dumps(unc_env).encode("utf-8"))
+            t_900_ns = int(900.0 * 1_000_000_000)
+            full_dl_name = f"dl-{t_900_ns:020d}-1-00000000.json"
+            full_env = dict(
+                self._envelope_dict([full_ev1]),
+                attempts=3,
+                quarantined_at=900.0,
+            )
+            (self.dest / full_dl_name).write_bytes(json.dumps(full_env).encode("utf-8"))
+            self.server.reply_done = True
+            res = self._run(force=True)
+            self.assertEqual(res.delegate, ())
+            self.assertEqual(self._uncertain(), [])
+            with self.server.lock:
+                got = [r.get("content") for r in self.server.table]
+            self.assertEqual(got, [None])
+
+        # 4. Hand-restored dl-<32hex>.json with quarantined_at=None (and non-identical row
+        #    digest) on the SAME wall-clock tick (t=1000, seq=0 vs meta seq=1) after
+        #    metadata_only -> full oscillation requires matched_pre_switch_dl via
+        #    _is_loaded -> _matches_cross_privacy_aside(filename=path.name).
+        with self.subTest(case="hand_restored_dl_hex_null_ts_suppressed_after_oscillation"):
+            self._fresh()
+            self.server.reply_done = True
+            self.clock.wall = 1000.0
+            self._envelope("pre_osc_full.json", [full_ev1])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            dl_dir = spool.dead_letter_dir(self.dest)
+            pre_dl = next(p for p in dl_dir.iterdir() if p.name.startswith("dl-"))
+            pre_env = json.loads(pre_dl.read_bytes())
+            pre_env["quarantined_at"] = None
+            pre_env["rows"] = [
+                _row(
+                    "ev-hex-1",
+                    content=json.dumps({"text": "SECRET_PRE_OSC_VARIANT"}),
+                    attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+                )
+            ]
+            pre_dl.unlink()
+            self.clock.wall = 1000.0
+            self._envelope("osc_meta.json", [meta_ev1])
+            self.assertEqual(self._run(force=True), _DONE)
+            self.clock.wall = 1100.0
+            self._envelope("osc_full_post.json", [full_post])
+            self.assertEqual(self._run(force=True), _DONE)
+            (self.dest / pre_dl.name).write_bytes(json.dumps(pre_env).encode("utf-8"))
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 1)
+            with self.server.lock:
+                got = [r.get("content") for r in self.server.table]
+            self.assertEqual(got, [None, {"text": "FULL_POST_OSCILLATION"}])
+
+    def test_insert_all_fallback_and_delegation_paths_enforce_downgrade_ordering(self) -> None:
+        full_old = _row(
+            "ev-deg-order",
+            content=json.dumps({"text": "SECRET_OLD_FULL_DELEGATE"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        meta_new = _row(
+            "ev-deg-order",
+            content=None,
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+
+        def stage_full_first_pair(*, full_streaming: bool = False) -> tuple[Path, Path]:
+            t0_ns = int(900.0 * 1_000_000_000)
+            t1_ns = int(1000.0 * 1_000_000_000)
+            full_env = dict(
+                self._envelope_dict([full_old]),
+                replayed_from=f"dl-{t0_ns:020d}-1-00000001.json",
+                quarantined_at=900.0,
+            )
+            if full_streaming:
+                full_env["attempts"] = 3
+            meta_env = dict(
+                self._envelope_dict([meta_new]),
+                replayed_from=f"dl-{t1_ns:020d}-1-00000002.json",
+                quarantined_at=1000.0,
+            )
+            p_full = self.dest / f"replay-{0:032x}.json"
+            p_meta = self.dest / f"replay-{1:032x}.json"
+            p_full.write_bytes(json.dumps(full_env).encode("utf-8"))
+            p_meta.write_bytes(json.dumps(meta_env).encode("utf-8"))
+            return p_full, p_meta
+
+        # 1. enabled=False delegates newer metadata_only before older full.
+        with self.subTest(case="enabled_false"):
+            self._fresh()
+            p_full, p_meta = stage_full_first_pair()
+            res = self._run(enabled=False)
+            self.assertEqual([p.name for p in res.delegate], [p_meta.name, p_full.name])
+
+        # 2. handed_over on 403 jobs.insert delegates newer metadata_only before older full.
+        with self.subTest(case="handed_over_403_jobs_insert"):
+            self._fresh()
+            p_full, p_meta = stage_full_first_pair()
+            self.server.faults["upload"].append(_NO_JOBS)
+            res = self._run(force=True)
+            self.assertEqual([p.name for p in res.delegate], [p_meta.name, p_full.name])
+
+        # 3. handed_over on invalid job delegates newer metadata_only before older full.
+        with self.subTest(case="handed_over_invalid_job"):
+            self._fresh()
+            p_full, p_meta = stage_full_first_pair()
+            self.server.reply_done = True
+            self.server.next_job_errors = [("invalid", "bad row")]
+            res = self._run(force=True)
+            self.assertEqual([p.name for p in res.delegate], [p_meta.name, p_full.name])
+
+        # 4. _unlocated on 403/404 datasets.get defers older full and delegates only meta first.
+        for label, ds_fault in (
+            ("unlocated_403_datasets_get", ("status", 403, _error(403, "denied", "accessDenied"))),
+            ("unlocated_404_datasets_get", ("status", 404, _error(404, _DATASET_404, "notFound"))),
+        ):
+            with self.subTest(case=label):
+                self._fresh()
+                p_full, p_meta = stage_full_first_pair()
+                self.server.faults["dataset"].append(ds_fault)
+                res = self._run(force=True)
+                self.assertEqual([p.name for p in res.delegate], [p_meta.name])
+                self.assertIn(p_full.name, self._pending_names())
+
+        # 5. _unlocated with batch=meta and pending_delegates=[streaming full] delegates meta first.
+        with self.subTest(case="unlocated_with_streaming_pending_delegate"):
+            self._fresh()
+            p_full, p_meta = stage_full_first_pair(full_streaming=True)
+            self.server.faults["dataset"].append(
+                ("status", 403, _error(403, "denied", "accessDenied"))
+            )
+            res = self._run(force=True)
+            self.assertEqual([p.name for p in res.delegate], [p_meta.name, p_full.name])
+
+        # 6. downgrade_only=True preserves original slot order when no downgrade edges exist.
+        with self.subTest(case="downgrade_only_preserves_unrelated_order"):
+            self._fresh()
+            r_a = _row("ev-unrel-a", content=json.dumps({"text": "A"}))
+            r_b = _row("ev-unrel-b", content=json.dumps({"text": "B"}))
+            p_a = self.dest / f"replay-{0:032x}.json"
+            p_b = self.dest / f"replay-{1:032x}.json"
+            p_a.write_bytes(
+                json.dumps(
+                    dict(self._envelope_dict([r_a]), quarantined_at=2000.0)
+                ).encode("utf-8")
+            )
+            p_b.write_bytes(
+                json.dumps(
+                    dict(self._envelope_dict([r_b]), quarantined_at=1000.0)
+                ).encode("utf-8")
+            )
+            res = self._run(enabled=False)
+            self.assertEqual([p.name for p in res.delegate], [p_a.name, p_b.name])
+
+    def test_write_split_pending_preserves_filename_provenance_across_oscillation(self) -> None:
+        full_a = _row(
+            "ev-split-prov",
+            content=json.dumps({"text": "SECRET_SPLIT_A"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        full_b = _row(
+            "ev-split-prov",
+            content=json.dumps({"text": "SECRET_SPLIT_B"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        meta_v1 = _row(
+            "ev-split-prov",
+            content=None,
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+        full_post = _row(
+            "ev-split-prov",
+            content=json.dumps({"text": "FULL_POST_SPLIT"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+
+        for kind in ("timestamped_dl_ns", "hex_dl_ended_copy"):
+            with self.subTest(kind=kind):
+                self._fresh()
+                self.server.reply_done = True
+                if kind == "timestamped_dl_ns":
+                    t_900_ns = int(900.0 * 1_000_000_000)
+                    src_name = f"dl-{t_900_ns:020d}-1-00000000.json"
+                    src_env = dict(
+                        self._envelope_dict([full_a, full_b]),
+                        quarantined_at=None,
+                    )
+                    src_path = self.dest / src_name
+                    src_path.write_bytes(json.dumps(src_env).encode("utf-8"))
+                else:
+                    self.clock.wall = 900.0
+                    self._envelope("seed_split.json", [full_a])
+                    self.server.next_job_errors = [_ACCESS_DENIED]
+                    self.assertEqual(self._run(force=True), _DONE)
+                    dl_dir = spool.dead_letter_dir(self.dest)
+                    src_dl = next(p for p in dl_dir.iterdir() if p.name.startswith("dl-"))
+                    src_name = src_dl.name
+                    src_env = json.loads(src_dl.read_bytes())
+                    src_env["quarantined_at"] = None
+                    src_env["rows"] = [full_a, full_b]
+                    src_dl.unlink()
+                    src_path = self.dest / src_name
+                    src_path.write_bytes(json.dumps(src_env).encode("utf-8"))
+
+                # Trigger _screen(..., sealing=True) split while denying upload with 429 so
+                # the batch drops and does not load; then drop the original source file.
+                self.server.faults["upload"].append(
+                    ("status", 429, _error(429, "rate limit", "rateLimitExceeded"))
+                )
+                self._run(force=True)
+                split_files = [
+                    p
+                    for p in self.dest.iterdir()
+                    if p.name.startswith("replay-s-") and p.name.endswith(".json")
+                ]
+                self.assertEqual(len(split_files), 1, self._pending_names())
+                split_path = split_files[0]
+                split_env = json.loads(split_path.read_bytes())
+                self.assertIn(src_name, split_env.get("replayed_origins") or [])
+
+                # Remove original file and manifest, then load metadata_only (t_1000) and
+                # post-reenable full_post (t_1100) so latest_is_meta == False.
+                if src_path.exists():
+                    src_path.unlink()
+                manifest_path = self.dest / batch_exporter.MANIFEST_FILENAME
+                if manifest_path.exists():
+                    manifest_path.unlink()
+                saved_split = split_path.read_bytes()
+                split_path.unlink()
+                self.clock.wall = 1000.0
+                self._envelope("m_osc.json", [meta_v1])
+                self.assertEqual(self._run(force=True), _DONE)
+                self.clock.wall = 1100.0
+                self._envelope("f_osc.json", [full_post])
+                self.assertEqual(self._run(force=True), _DONE)
+
+                # Put the split overflow file back and process: pre-downgrade SECRET_SPLIT_B
+                # must be suppressed via preserved filename provenance in replayed_origins.
+                split_path.write_bytes(saved_split)
+                res = self._run(force=True)
+                self.assertEqual(res, _DONE)
+                self.assertEqual(res.rows_already_loaded, 1)
+                with self.server.lock:
+                    got = [r.get("content") for r in self.server.table]
+                self.assertEqual(got, [None, {"text": "FULL_POST_SPLIT"}])
+
 
 if __name__ == "__main__":
     unittest.main()
