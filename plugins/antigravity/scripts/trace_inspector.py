@@ -781,7 +781,16 @@ class _RowBuilder:
         self.done = 0
         self._turn = 0
         self._queue: list[str] = []
+        self._planner_calls: dict[str, list[dict[str, str]]] = {}
+        self._emitted_tools: set[int] = set()
         self._fn, self._kwargs, self._is_tool = _converter()
+        try:
+            fn_params = inspect.signature(self._fn).parameters
+        except (TypeError, ValueError):
+            fn_params = {}
+        self._takes_planner_state = (
+            "planner_tool_calls" in fn_params and "emitted_tool_steps" in fn_params
+        )
         self._incremental = self._is_tool is not None
 
     def extend(self, steps: list[dict[str, Any]], end: int) -> list[dict[str, Any]]:
@@ -858,11 +867,20 @@ class _RowBuilder:
                     groups.append((turn, []))
                 groups[-1][1].append(step)
             for number, group in groups:
+                extra_state = (
+                    {
+                        "planner_tool_calls": self._planner_calls,
+                        "emitted_tool_steps": self._emitted_tools,
+                    }
+                    if self._takes_planner_state
+                    else {}
+                )
                 rows = self._fn(
                     group,
                     self.cfg,
                     self.conversation_id,
                     pending_planner_tool_names=self._queue,
+                    **extra_state,
                     **_turn_ids(self.conversation_id, number),
                     **self._kwargs,
                 )
@@ -1032,6 +1050,179 @@ class _TranscriptCursor:
 # --- source discovery ---------------------------------------------------------------
 
 
+_INSPECT_COMMAND_TOOLS = frozenset({
+    "run_command",
+    "bash",
+    "shell",
+    "execute_command",
+    "command_status",
+})
+
+
+class _HookCall:
+    """Tracks one live hook tool execution (`TOOL_STARTING` and/or provisional `TOOL_COMPLETED`)."""
+
+    __slots__ = (
+        "inv",
+        "step",
+        "span_id",
+        "tool_name",
+        "tool_call_id",
+        "start_key",
+        "end_key",
+        "provisional_row",
+        "exit_code",
+        "failed",
+        "turn_start_at",
+        "prev_turn_at",
+        "earlier_end_at",
+        "started",
+        "passed",
+        "matched",
+    )
+
+    def __init__(
+        self,
+        *,
+        inv: str,
+        step: int,
+        span_id: str,
+        tool_name: str,
+        tool_call_id: str,
+        turn_start_at: float,
+        prev_turn_at: float,
+        earlier_end_at: float,
+        started: bool,
+        start_key: tuple[Any, ...] | None = None,
+        end_key: tuple[Any, ...] | None = None,
+        provisional_row: dict[str, Any] | None = None,
+        exit_code: int | None = None,
+        failed: bool = False,
+    ) -> None:
+        self.inv = inv
+        self.step = step
+        self.span_id = span_id
+        self.tool_name = tool_name
+        self.tool_call_id = tool_call_id
+        self.start_key = start_key
+        self.end_key = end_key
+        self.provisional_row = provisional_row
+        self.exit_code = exit_code
+        self.failed = failed
+        self.turn_start_at = turn_start_at
+        self.prev_turn_at = prev_turn_at
+        self.earlier_end_at = earlier_end_at
+        self.started = started
+        self.passed = False
+        self.matched = False
+
+    @property
+    def min_at(self) -> float:
+        if self.start_key and self.end_key:
+            return min(float(self.start_key[0]), float(self.end_key[0]))
+        if self.start_key:
+            return float(self.start_key[0])
+        if self.end_key:
+            return float(self.end_key[0])
+        return 0.0
+
+    @property
+    def max_at(self) -> float:
+        t0 = float(self.start_key[0]) if self.start_key else 0.0
+        t1 = float(self.end_key[0]) if self.end_key else 0.0
+        return max(t0, t1)
+
+    @property
+    def hook_floor(self) -> tuple[Any, ...]:
+        if self.start_key and self.end_key:
+            return max(self.start_key, self.end_key)
+        return self.end_key or self.start_key or ()
+
+
+def _tools_compatible(a: str, b: str) -> bool:
+    if not a or a == "unknown" or not b or b == "unknown":
+        return True
+    if a == b:
+        return True
+    if {a, b} == {"view_file", "read_file"}:
+        return True
+    return False
+
+
+def _call_matches_tx_step(
+    call: _HookCall,
+    *,
+    step_at: float,
+    s_inv: str,
+    s_span: str,
+    s_tool: str,
+    s_id: str,
+    s_code: int | None,
+    s_failed: bool,
+    next_call_at: float | None,
+) -> bool:
+    if call.matched:
+        return False
+    if call.tool_call_id and s_id and call.tool_call_id != s_id:
+        return False
+    id_match = bool(call.tool_call_id and s_id and call.tool_call_id == s_id)
+    span_match = bool(call.span_id and s_span and call.span_id == s_span)
+    if not id_match and not span_match and not _tools_compatible(call.tool_name, s_tool):
+        return False
+
+    if call.end_key is not None:
+        if call.exit_code is not None:
+            if s_code is not None and s_code != call.exit_code:
+                return False
+            if call.exit_code != 0 and not s_failed:
+                return False
+            if call.exit_code == 0 and s_failed:
+                return False
+        elif call.failed:
+            if not s_failed:
+                return False
+        else:
+            cmd_like = (
+                call.tool_name in _INSPECT_COMMAND_TOOLS
+                or s_tool in _INSPECT_COMMAND_TOOLS
+            )
+            if s_failed and not cmd_like:
+                return False
+
+    if id_match or span_match:
+        return True
+
+    has_subsec = step_at != math.floor(step_at)
+    same_inv = bool(call.inv and s_inv and call.inv == s_inv)
+    if call.turn_start_at > 0.0:
+        if step_at + 1e-9 < math.floor(call.turn_start_at):
+            return False
+    if call.start_key is not None and not same_inv:
+        start_at = float(call.start_key[0])
+        start_bound = start_at if has_subsec else math.floor(start_at)
+        if step_at + 1e-9 < start_bound:
+            return False
+    if call.end_key is not None and not same_inv:
+        if step_at > float(call.end_key[0]) + 1e-9:
+            return False
+    if call.earlier_end_at > 0.0:
+        bound = call.earlier_end_at if has_subsec else math.floor(call.earlier_end_at)
+        if step_at + 1e-9 < bound:
+            return False
+    if next_call_at is not None and next_call_at > 0.0:
+        if math.floor(step_at) >= math.floor(next_call_at) and math.floor(next_call_at) > math.floor(call.max_at):
+            if call.inv and s_inv and call.inv != s_inv:
+                return False
+            if not call.inv or not s_inv or s_inv != call.inv:
+                return False
+        elif call.inv and s_inv and call.inv != s_inv and math.floor(step_at) >= math.floor(next_call_at):
+            return False
+    if call.passed and call.tool_call_id and not s_id:
+        if call.inv and s_inv and call.inv != s_inv:
+            return False
+    return True
+
+
 def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[str, Any]]:
     """Rows in the order they happened, without the provisional rows that were replaced.
 
@@ -1041,50 +1232,338 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     turn or of its tool call, the provisional row it replaces, or, for a model reply,
     the tool calls created before it. Rows only move later, and keep their timestamp.
 
-    As in the SQL views, a provisional TOOL_COMPLETED row (transcript_pending) is left
-    out once the session has the transcript row of the same step_index.
+    A provisional TOOL_COMPLETED row (transcript_pending) is left out only when a
+    compatible non-denied transcript TOOL_COMPLETED row for that specific call is
+    present, so reused step indices across turns or rotated transcripts never hide
+    unrelated provisional rows or drag earlier-turn rows into later turns.
     """
-    # By invocation: the key of its INVOCATION_STARTING row, and the first step after that.
-    begun: dict[str, tuple[tuple[Any, ...], int]] = {}
-    # By invocation and step: the key of the last hook row of a tool call.
-    hooked: dict[tuple[str, int], tuple[Any, ...]] = {}
-    replaced: set[int] = set()
+    begun: dict[str, tuple[tuple[Any, ...], int, float]] = {}
+    inv_prev_hook: dict[str, float] = {}
+    turn_rank: dict[str, int] = {}
+    calls_by_step: dict[int, list[_HookCall]] = {}
+    active_call: dict[int, _HookCall | None] = {}
+    hook_llms_by_inv: dict[str, list[tuple[int, tuple[Any, ...], int]]] = {}
     placed: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-    steps: list[tuple[tuple[Any, ...], int, str, bool, bool, dict[str, Any]]] = []
-    for key, row in sorted(items, key=lambda item: item[0]):
+    tx_steps: list[tuple[tuple[Any, ...], int, str, bool, bool, dict[str, Any], _HookCall | None]] = []
+    provisional_calls: list[_HookCall] = []
+    last_hook_at = 0.0
+
+    def _note_inv(inv_id: str, cur_prev: float) -> None:
+        if inv_id:
+            turn_rank.setdefault(inv_id, len(turn_rank))
+            inv_prev_hook.setdefault(inv_id, cur_prev)
+
+    sorted_items = sorted(items, key=lambda item: item[0])
+    for key, row in sorted_items:
         attrs = _parse_json_col(row.get("attributes"))
         attrs = attrs if isinstance(attrs, dict) else {}
-        inv = row.get("invocation_id")
-        inv = inv if isinstance(inv, str) else ""
-        step = _strict_int(attrs.get("step_index"))
+        content = _parse_json_col(row.get("content"))
+        content = content if isinstance(content, dict) else {}
+        raw_inv = row.get("invocation_id")
+        inv = raw_inv if isinstance(raw_inv, str) else ""
+        raw_step = _strict_int(attrs.get("step_index"))
+        step = raw_step if raw_step is not None and raw_step >= 0 else None
         kind = row.get("event_type")
+        denied = attrs.get("denied") is True
         ended = kind == "TOOL_COMPLETED"
         provisional = ended and attrs.get("transcript_pending") is True
+        is_llm = kind in ("LLM_RESPONSE", "LLM_ERROR")
+        hook_llm = is_llm and (
+            attrs.get("transcript_pending") is True or attrs.get("source") == "hook"
+        )
+        raw_span = row.get("span_id")
+        span_id = raw_span if isinstance(raw_span, str) else ""
+        tool_name = str(attrs.get("tool_name") or content.get("tool") or "").strip().lower()
+        raw_cid = attrs.get("tool_call_id") or content.get("tool_call_id")
+        tool_call_id = raw_cid if isinstance(raw_cid, str) else ""
+        exit_code = _strict_int(attrs.get("exit_code"))
+        if exit_code is None:
+            exit_code = _strict_int(content.get("exit_code"))
+        failed = (
+            row.get("status") == "ERROR"
+            or bool(row.get("error_message"))
+            or (exit_code is not None and exit_code != 0)
+        )
+
         if kind == "INVOCATION_STARTING":
-            begun.setdefault(inv, (key, _strict_int(attrs.get("initial_num_steps")) or 0))
-        if step is not None and (provisional or kind == "TOOL_STARTING"):
-            hooked[inv, step] = key
-        if step is None or not (ended or kind in ("LLM_RESPONSE", "LLM_ERROR")):
+            init_raw = _strict_int(attrs.get("initial_num_steps"))
+            init_steps = init_raw if init_raw is not None and init_raw >= 0 else 0
+            if inv and inv not in begun:
+                begun[inv] = (key, init_steps, last_hook_at)
+            _note_inv(inv, last_hook_at)
+            last_hook_at = max(last_hook_at, float(key[0]))
             placed.append((key, row))
             continue
-        if ended and not provisional:
-            replaced.add(step)
-        steps.append((key, step, inv, ended, provisional, row))
-    # In the order the steps were created, so a reply finds the tool calls before it.
-    steps.sort(key=lambda item: (item[0][0], item[1]))
-    last_end: dict[str, tuple[Any, ...]] = {}
-    for key, step, inv, ended, provisional, row in steps:
-        if provisional and step in replaced:
+
+        if kind in ("TOOL_STARTING", "INVOCATION_COMPLETED") or provisional or hook_llm:
+            _note_inv(inv, last_hook_at)
+
+        if hook_llm:
+            last_hook_at = max(last_hook_at, float(key[0]))
+            if step is not None:
+                hook_llms_by_inv.setdefault(inv, []).append(
+                    (step, key, math.floor(float(key[0])))
+                )
+            placed.append((key, row))
             continue
-        start, first_step = begun.get(inv, ((), 0))
-        # An empty key is before every other one, and a longer one is right after its start.
-        floor = start if step >= first_step else ()
-        floor = max(floor, hooked.get((inv, step), ()) if ended else last_end.get(inv, ()))
+
+        if kind == "TOOL_STARTING" and step is not None:
+            cur = active_call.get(step)
+            can_attach = (
+                cur is not None
+                and not cur.started
+                and cur.end_key is not None
+                and (
+                    (bool(span_id) and span_id == cur.span_id)
+                    or (bool(tool_call_id) and tool_call_id == cur.tool_call_id)
+                    or (
+                        not tool_call_id
+                        and not cur.tool_call_id
+                        and (not inv or not cur.inv or inv == cur.inv)
+                        and _tools_compatible(tool_name, cur.tool_name)
+                    )
+                )
+            )
+            if can_attach and cur is not None:
+                cur.started = True
+                cur.start_key = key
+                if span_id and not cur.span_id:
+                    cur.span_id = span_id
+                if tool_name and (not cur.tool_name or cur.tool_name == "unknown"):
+                    cur.tool_name = tool_name
+                if tool_call_id and not cur.tool_call_id:
+                    cur.tool_call_id = tool_call_id
+                active_call[step] = None
+            else:
+                if cur is not None:
+                    cur.passed = True
+                step_calls = calls_by_step.setdefault(step, [])
+                earlier_end = step_calls[-1].max_at if step_calls else 0.0
+                b_entry = begun.get(inv)
+                t_start = float(b_entry[0][0]) if b_entry is not None else 0.0
+                p_turn = b_entry[2] if b_entry is not None else inv_prev_hook.get(inv, 0.0)
+                new_c = _HookCall(
+                    inv=inv,
+                    step=step,
+                    span_id=span_id,
+                    tool_name=tool_name,
+                    tool_call_id=tool_call_id,
+                    turn_start_at=t_start,
+                    prev_turn_at=p_turn,
+                    earlier_end_at=earlier_end,
+                    started=True,
+                    start_key=key,
+                )
+                step_calls.append(new_c)
+                active_call[step] = new_c
+            last_hook_at = max(last_hook_at, float(key[0]))
+            placed.append((key, row))
+            continue
+
+        if provisional and step is not None:
+            cur = active_call.get(step)
+            can_attach = (
+                cur is not None
+                and cur.started
+                and cur.end_key is None
+                and (
+                    (bool(span_id) and span_id == cur.span_id)
+                    or (bool(tool_call_id) and bool(cur.tool_call_id) and tool_call_id == cur.tool_call_id)
+                    or (
+                        (not tool_call_id or not cur.tool_call_id)
+                        and (not inv or not cur.inv or inv == cur.inv)
+                        and _tools_compatible(tool_name, cur.tool_name)
+                    )
+                )
+            )
+            if can_attach and cur is not None:
+                cur.end_key = key
+                cur.provisional_row = row
+                cur.exit_code = exit_code
+                cur.failed = failed
+                if span_id and not cur.span_id:
+                    cur.span_id = span_id
+                if tool_name and (not cur.tool_name or cur.tool_name == "unknown"):
+                    cur.tool_name = tool_name
+                if tool_call_id and not cur.tool_call_id:
+                    cur.tool_call_id = tool_call_id
+                if inv and not cur.inv:
+                    cur.inv = inv
+                provisional_calls.append(cur)
+                active_call[step] = None
+            else:
+                if cur is not None:
+                    cur.passed = True
+                step_calls = calls_by_step.setdefault(step, [])
+                earlier_end = step_calls[-1].max_at if step_calls else 0.0
+                b_entry = begun.get(inv)
+                t_start = float(b_entry[0][0]) if b_entry is not None else 0.0
+                p_turn = b_entry[2] if b_entry is not None else inv_prev_hook.get(inv, 0.0)
+                new_c = _HookCall(
+                    inv=inv,
+                    step=step,
+                    span_id=span_id,
+                    tool_name=tool_name,
+                    tool_call_id=tool_call_id,
+                    turn_start_at=t_start,
+                    prev_turn_at=p_turn,
+                    earlier_end_at=earlier_end,
+                    started=False,
+                    end_key=key,
+                    provisional_row=row,
+                    exit_code=exit_code,
+                    failed=failed,
+                )
+                step_calls.append(new_c)
+                provisional_calls.append(new_c)
+                active_call[step] = new_c
+            last_hook_at = max(last_hook_at, float(key[0]))
+            continue
+
+        if kind == "INVOCATION_COMPLETED":
+            last_hook_at = max(last_hook_at, float(key[0]))
+
+        if step is None or not (ended or is_llm):
+            placed.append((key, row))
+            continue
+
+        _note_inv(inv, last_hook_at)
+        tx_steps.append((key, step, inv, ended, denied, row, None))
+
+    # Match authoritative non-denied transcript TOOL_COMPLETED rows to compatible _HookCalls.
+    matched_tx: list[tuple[tuple[Any, ...], int, str, bool, bool, dict[str, Any], _HookCall | None]] = []
+    for key, step, inv, ended, denied, row, _ in tx_steps:
+        matched_call: _HookCall | None = None
+        if ended and not denied:
+            step_calls = calls_by_step.get(step)
+            if step_calls:
+                attrs = _parse_json_col(row.get("attributes"))
+                attrs = attrs if isinstance(attrs, dict) else {}
+                content = _parse_json_col(row.get("content"))
+                content = content if isinstance(content, dict) else {}
+                s_span = row.get("span_id") if isinstance(row.get("span_id"), str) else ""
+                s_tool = str(attrs.get("tool_name") or content.get("tool") or "").strip().lower()
+                raw_cid = attrs.get("tool_call_id") or content.get("tool_call_id")
+                s_id = raw_cid if isinstance(raw_cid, str) else ""
+                s_code = _strict_int(attrs.get("exit_code"))
+                if s_code is None:
+                    s_code = _strict_int(content.get("exit_code"))
+                s_failed = (
+                    row.get("status") == "ERROR"
+                    or bool(row.get("error_message"))
+                    or (s_code is not None and s_code != 0)
+                )
+                step_at = float(key[0])
+                # Prefer exact span_id or tool_call_id match first, then same-inv compatible call, then any compatible call.
+                candidates: list[tuple[int, int, _HookCall]] = []
+                for idx_c, cand in enumerate(step_calls):
+                    nxt_at = (
+                        step_calls[idx_c + 1].max_at
+                        if idx_c + 1 < len(step_calls)
+                        else None
+                    )
+                    if not _call_matches_tx_step(
+                        cand,
+                        step_at=step_at,
+                        s_inv=inv,
+                        s_span=s_span,
+                        s_tool=s_tool,
+                        s_id=s_id,
+                        s_code=s_code,
+                        s_failed=s_failed,
+                        next_call_at=nxt_at,
+                    ):
+                        continue
+                    exact_rank = (
+                        0
+                        if (
+                            (s_span and cand.span_id == s_span)
+                            or (s_id and cand.tool_call_id == s_id)
+                        )
+                        else (1 if (inv and cand.inv == inv) else 2)
+                    )
+                    candidates.append((exact_rank, idx_c, cand))
+                if candidates:
+                    candidates.sort(key=lambda item: (item[0], item[1]))
+                    matched_call = candidates[0][2]
+                    matched_call.matched = True
+        matched_tx.append((key, step, inv, ended, denied, row, matched_call))
+
+    # Any provisional call that was NOT replaced stays in the timeline and acts as a tool boundary in its turn.
+    unreplaced_by_inv: dict[str, list[tuple[int, tuple[Any, ...], int]]] = {}
+    for pcall in provisional_calls:
+        if not pcall.matched and pcall.end_key is not None and pcall.provisional_row is not None:
+            p_key = pcall.end_key
+            if pcall.start_key is not None and p_key < pcall.start_key:
+                p_key = pcall.start_key + p_key
+            placed.append((p_key, pcall.provisional_row))
+            unreplaced_by_inv.setdefault(pcall.inv, []).append(
+                (pcall.step, p_key, math.floor(float(pcall.end_key[0])))
+            )
+
+    # Sort transcript steps by whole-second creation bucket, turn order, step index, then raw key.
+    matched_tx.sort(
+        key=lambda item: (
+            math.floor(float(item[0][0])),
+            turn_rank.get(item[2], 0),
+            item[1],
+            item[0],
+        )
+    )
+
+    last_tool_by_inv: dict[str, tuple[int, tuple[Any, ...]]] = {}
+    last_llm_by_inv: dict[str, tuple[int, tuple[Any, ...]]] = {}
+
+    for key, step, inv, ended, denied, row, mcall in matched_tx:
+        raw_sec = math.floor(float(key[0]))
+        b_entry = begun.get(inv)
+        floor: tuple[Any, ...] = ()
+        if b_entry is not None:
+            start_key, first_step, prev_turn_at = b_entry
+            start_sec = math.floor(float(start_key[0]))
+            if step >= first_step:
+                if first_step > 0 or prev_turn_at > 0.0 or raw_sec >= start_sec:
+                    floor = start_key
+            elif prev_turn_at > 0.0 and raw_sec >= start_sec:
+                floor = start_key
+
+        if ended:
+            if mcall is not None:
+                floor = max(floor, mcall.hook_floor)
+            prior_llm = last_llm_by_inv.get(inv)
+            if prior_llm is not None and prior_llm[0] < step:
+                floor = max(floor, prior_llm[1])
+            same_epoch = b_entry is None or step >= b_entry[1]
+            for h_step, h_key, h_sec in hook_llms_by_inv.get(inv, ()):
+                if h_step < step and ((bool(inv) and same_epoch) or h_sec <= raw_sec):
+                    floor = max(floor, h_key)
+        else:
+            prior_tool = last_tool_by_inv.get(inv)
+            if prior_tool is not None and prior_tool[0] < step:
+                floor = max(floor, prior_tool[1])
+            for u_step, u_key, u_sec in unreplaced_by_inv.get(inv, ()):
+                if u_step < step and u_sec <= raw_sec:
+                    floor = max(floor, u_key)
+
         if key < floor:
             key = floor + key
+
         if ended:
-            last_end[inv] = max(last_end.get(inv, ()), key)
+            prev_t = last_tool_by_inv.get(inv)
+            if prev_t is None or key >= prev_t[1]:
+                last_tool_by_inv[inv] = (
+                    max(step, prev_t[0]) if prev_t is not None and key == prev_t[1] else step,
+                    key,
+                )
+        else:
+            prev_l = last_llm_by_inv.get(inv)
+            if prev_l is None or key >= prev_l[1]:
+                last_llm_by_inv[inv] = (
+                    max(step, prev_l[0]) if prev_l is not None and key == prev_l[1] else step,
+                    key,
+                )
         placed.append((key, row))
+
     return [row for _, row in sorted(placed, key=lambda item: item[0])]
 
 
@@ -1132,7 +1611,7 @@ class _Selection:
         warnings: list[str],
         *,
         known: frozenset[str] = frozenset(),
-        baseline: frozenset[str] | None = None,
+        baseline: frozenset[Any] | None = None,
         epoch: int = 0,
         hidden: int = 0,
     ) -> None:
@@ -1453,7 +1932,7 @@ class _SourceReader:
         self._explicit_conv: str | None = None
         self._track = track_baseline
         self._first = True
-        self._baseline_keys: dict[str, frozenset[str]] = {}
+        self._baseline_keys: dict[str, frozenset[Any]] = {}
         self._baseline_sizes: dict[str, tuple[int | None, int, str | None] | None] = {}
 
     def _activate(self, cursor: _TranscriptCursor | None) -> None:
@@ -1473,10 +1952,12 @@ class _SourceReader:
     def _record_baseline(
         self, spools: tuple[dict[str, _Group], ...], states: dict[str, _StateInfo]
     ) -> None:
-        keys: dict[str, set[str]] = {}
+        keys: dict[str, set[Any]] = {}
         for groups in spools:
             for sid, group in groups.items():
-                keys.setdefault(sid, set()).update(_row_key(row) for _, row in group.items)
+                keys.setdefault(sid, set()).update(
+                    (_SeenRows.row_sig(row), _row_key(row)) for _, row in group.items
+                )
         self._baseline_keys = {sid: frozenset(found) for sid, found in keys.items()}
         self._baseline_sizes = {
             str(info.transcript): _baseline_size(info.transcript)
@@ -2357,6 +2838,115 @@ def _tail_bounds(args: Any) -> tuple[bool, float, float | None, int | None]:
     return once, interval, max_wait, count
 
 
+class _SeenRows:
+    """Deduplicates `tail` rows across transcript epochs, spool calls, and source switches."""
+
+    def __init__(self) -> None:
+        self.tokens: set[tuple[Any, ...]] = set()
+        self._spool_outcomes: set[tuple[str, str, str, int | None]] = set()
+        self._pending_spool_bind: dict[tuple[str, str], list[tuple[str, int | None, str]]] = {}
+
+    @staticmethod
+    def is_spooled_kind(kind: str) -> bool:
+        return kind in ("dry_run_spool", "spool", "envelope")
+
+    @staticmethod
+    def row_sig(row: Mapping[str, Any]) -> tuple[str, str, str, str, int | None]:
+        raw_inv = row.get("invocation_id")
+        inv = raw_inv if isinstance(raw_inv, str) else ""
+        raw_span = row.get("span_id")
+        span = raw_span if isinstance(raw_span, str) else ""
+        raw_status = row.get("status")
+        status = raw_status if isinstance(raw_status, str) else ""
+        parsed_attrs = _parse_json_col(row.get("attributes"))
+        attrs = parsed_attrs if isinstance(parsed_attrs, dict) else {}
+        parsed_content = _parse_json_col(row.get("content"))
+        content = parsed_content if isinstance(parsed_content, dict) else {}
+        raw_cid = attrs.get("tool_call_id") or content.get("tool_call_id")
+        cid = raw_cid if isinstance(raw_cid, str) else ""
+        ec = _strict_int(attrs.get("exit_code"))
+        if ec is None:
+            ec = _strict_int(content.get("exit_code"))
+        return (inv, span, cid, status, ec)
+
+    def token(
+        self,
+        sid: str,
+        *,
+        spooled: bool,
+        epoch: int,
+        sig: tuple[str, str, str, str, int | None],
+        rk: str,
+    ) -> tuple[Any, ...]:
+        if spooled:
+            return ("spool", sid, rk, sig)
+        return ("tx", sid, epoch, rk)
+
+    def mark(
+        self,
+        sid: str,
+        *,
+        spooled: bool,
+        epoch: int,
+        sig: tuple[str, str, str, str, int | None],
+        rk: str,
+    ) -> None:
+        tok = self.token(sid, spooled=spooled, epoch=epoch, sig=sig, rk=rk)
+        self.tokens.add(tok)
+        _, _, cid, status, ec = sig
+        outcome_key = (sid, rk, status, ec)
+        pair = (sid, rk)
+        if spooled:
+            self._spool_outcomes.add(outcome_key)
+            pending = self._pending_spool_bind.get(pair)
+            if pending:
+                for idx_p, (p_status, p_ec, p_cid) in enumerate(pending):
+                    if p_status == status and p_ec == ec and p_cid in ("", cid):
+                        pending.pop(idx_p)
+                        break
+        elif outcome_key not in self._spool_outcomes:
+            self._pending_spool_bind.setdefault(pair, []).append((status, ec, cid))
+
+    def check_or_mark(
+        self,
+        sid: str,
+        *,
+        spooled: bool,
+        epoch: int,
+        sig: tuple[str, str, str, str, int | None],
+        rk: str,
+    ) -> bool:
+        """Returns True if already seen, else marks as seen and returns False."""
+        tok = self.token(sid, spooled=spooled, epoch=epoch, sig=sig, rk=rk)
+        if tok in self.tokens:
+            return True
+        _, _, cid, status, ec = sig
+        outcome_key = (sid, rk, status, ec)
+        pair = (sid, rk)
+        if spooled:
+            pending = self._pending_spool_bind.get(pair)
+            if pending:
+                for idx_p, (p_status, p_ec, p_cid) in enumerate(pending):
+                    if p_status == status and p_ec == ec and p_cid in ("", cid):
+                        pending.pop(idx_p)
+                        self._spool_outcomes.add(outcome_key)
+                        self.tokens.add(tok)
+                        return True
+            self._spool_outcomes.add(outcome_key)
+            self.tokens.add(tok)
+            return False
+        if epoch == 0 and (
+            outcome_key in self._spool_outcomes
+            or (not status and ec is None and any(s == sid and r == rk for s, r, _, _ in self._spool_outcomes))
+        ):
+            self.tokens.add(tok)
+            return True
+        if outcome_key not in self._spool_outcomes:
+            self._pending_spool_bind.setdefault(pair, []).append((status, ec, cid))
+        self.tokens.add(tok)
+        return False
+
+
 class _TailRun:
     """Output and counters for one `tail` run."""
 
@@ -2375,7 +2965,8 @@ class _TailRun:
         self.session_id: str | None = None
         self.source: dict[str, Any] = {"kind": "none", "paths": []}
         self.seen_sessions: set[str] = set()
-        self.seen_keys: set[tuple[str, int, str]] = set()
+        self._seen = _SeenRows()
+        self.seen_keys: set[tuple[Any, ...]] = self._seen.tokens
         self.backlog_events = 0
         self.new_events = 0
         self.polls = 0
@@ -2436,23 +3027,48 @@ class _TailRun:
         self.source = {"kind": selection.kind, "paths": list(selection.paths)}
         self.session_id = sid
         matched = _matched_rows(selection.rows, self.opts.event_types)
-        # The epoch tells the rows of a transcript that started over from those
-        # of its earlier copy, whose ids they repeat.
-        keys = [(sid, selection.epoch, _row_key(row)) for row in matched]
+        spooled = _SeenRows.is_spooled_kind(selection.kind)
+        epoch = selection.epoch
+        row_meta = [(_SeenRows.row_sig(row), _row_key(row)) for row in matched]
         if sid not in self.seen_sessions:
             self.seen_sessions.add(sid)
             # Rows that existed when tail started are context: show the last
             # --limit of them. Rows added since are new, so a session that starts
             # (or resumes) while tail runs reports them as new events.
-            old: frozenset[str] | None
+            old: frozenset[Any] | None
             if initial:
                 old = None
             elif sid in self._known_at_start:
                 old = selection.baseline  # None when unknown: treat all as context.
             else:
                 old = frozenset()
-            context = [i for i, key in enumerate(keys) if old is None or key[2] in old]
-            self.seen_keys.update(keys[i] for i in context)
+            context = [
+                i
+                for i, (sig_i, rk_i) in enumerate(row_meta)
+                if old is None or ((sig_i, rk_i) in old if spooled else rk_i in old)
+            ]
+            for i in context:
+                sig_i, rk_i = row_meta[i]
+                self._seen.mark(sid, spooled=spooled, epoch=epoch, sig=sig_i, rk=rk_i)
+            if old:
+                if spooled:
+                    present_sigs = set(row_meta)
+                    for b_item in old:
+                        if (
+                            b_item not in present_sigs
+                            and isinstance(b_item, tuple)
+                            and len(b_item) == 2
+                        ):
+                            self._seen.mark(
+                                sid, spooled=True, epoch=epoch, sig=b_item[0], rk=b_item[1]
+                            )
+                else:
+                    present_rks = {rk for _, rk in row_meta}
+                    for b_rk in old:
+                        if isinstance(b_rk, str) and b_rk not in present_rks:
+                            self._seen.mark(
+                                sid, spooled=False, epoch=epoch, sig=("", "", "", "", None), rk=b_rk
+                            )
             limit = self.opts.limit
             if limit > 0:
                 for i in context[-limit:]:
@@ -2460,13 +3076,14 @@ class _TailRun:
         elif selection.baseline:
             # Rows that were there when tail started are never new, even when they
             # only show up later (older dry-run rows once live rows drain).
-            self.seen_keys.update(key for key in keys if key[2] in selection.baseline)
-        for idx, (row, key) in enumerate(zip(matched, keys), 1):
+            for sig_i, rk_i in row_meta:
+                if (sig_i, rk_i) in selection.baseline if spooled else rk_i in selection.baseline:
+                    self._seen.mark(sid, spooled=spooled, epoch=epoch, sig=sig_i, rk=rk_i)
+        for idx, (row, (sig_i, rk_i)) in enumerate(zip(matched, row_meta), 1):
             if count is not None and self.new_events >= count:
                 break
-            if key in self.seen_keys:
+            if self._seen.check_or_mark(sid, spooled=spooled, epoch=epoch, sig=sig_i, rk=rk_i):
                 continue
-            self.seen_keys.add(key)
             self._emit(row, idx, backlog=False)
 
     def _emit(self, row: Mapping[str, Any], index: int, *, backlog: bool) -> None:

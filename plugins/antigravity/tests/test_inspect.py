@@ -4185,5 +4185,561 @@ class InspectAndTailTests(unittest.TestCase):
             )
 
 
+class TestInspectProvisionalLeftovers(unittest.TestCase):
+    """Regression tests for inspect/tail provisional replacement and reused step ordering."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.tmpdir = self.root / "tmp"
+        self.tmpdir.mkdir()
+        self.workspace = self.root / "work" / "demo-app"
+        self.workspace.mkdir(parents=True)
+        self.config_path = self.home / "missing-bqaa.json"
+        self.spool_dir = self.root / "spool"
+        self.state_dir = self.root / "state"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _env(self) -> dict[str, str]:
+        env = {
+            "HOME": str(self.home),
+            "TMPDIR": str(self.tmpdir),
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "BQAA_SPOOL_DIR": str(self.spool_dir),
+            "BQAA_STATE_DIR": str(self.state_dir),
+            "BQAA_CONFIG_PATH": str(self.config_path),
+            "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+        }
+        if os.name == "nt":
+            env["USERPROFILE"] = str(self.home)
+            env["TEMP"] = str(self.tmpdir)
+            env["TMP"] = str(self.tmpdir)
+            env["PYTHONUTF8"] = "1"
+        return env
+
+    def _main(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        common = ["--workspace", str(self.workspace), "--config", str(self.config_path)]
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = bqaa_agy.main([*argv, *common])
+        return rc, out.getvalue(), err.getvalue()
+
+    def _main_json(self, argv: list[str]) -> dict[str, Any]:
+        rc, out, err = self._main([*argv, "--json"])
+        self.assertEqual(rc, 0, err or out)
+        return json.loads(out)
+
+    def _enqueue(self, rows: list[dict[str, Any]], *, dry_run: bool = True) -> list[Path]:
+        return spool.enqueue_rows(_FixtureCfg(self.spool_dir, dry_run=dry_run), rows)
+
+    def _write_transcript(self, conv: str, steps: list[dict[str, Any]]) -> Path:
+        logs = self.root / "brain" / conv / ".system_generated" / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        path = logs / "transcript_full.jsonl"
+        path.write_bytes(
+            b"".join(json.dumps(step).encode("utf-8") + b"\n" for step in steps)
+        )
+        return path
+
+    def _write_state(
+        self,
+        conversation_id: str,
+        transcript_path: str,
+        *,
+        updated_at: float,
+        **extra: Any,
+    ) -> Path:
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = self.state_dir / f"conv-{state._conv_digest(conversation_id)}.json"
+        data: dict[str, Any] = {
+            "version": 1,
+            "conversation_id": conversation_id,
+            "transcript_path": transcript_path,
+            "updated_at": updated_at,
+            "privacy_mode": "full",
+            "trace_id": "",
+        }
+        data.update(extra)
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def _write_dry_envelope(self, rows: list[dict[str, Any]], name: str) -> Path:
+        dest = self.spool_dir / "dry-run" / "dest-0000000000000000"
+        dest.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (self.spool_dir / "dry-run").chmod(0o700)
+        self.spool_dir.chmod(0o700)
+        envelope = {"version": 1, "destination": {}, "enqueued_at": 1.0, "rows": rows}
+        path = dest / name
+        path.write_text(json.dumps(envelope), encoding="utf-8")
+        return path
+
+    def _follow(
+        self, argv: list[str], on_first_sleep: Callable[[], None]
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        ti = _trace_inspector()
+        calls: list[float] = []
+
+        def fake_sleep(seconds: float) -> None:
+            calls.append(seconds)
+            if len(calls) > 1:
+                raise AssertionError("tail kept polling after the expected events")
+            on_first_sleep()
+
+        with mock.patch.object(ti, "_sleep", side_effect=fake_sleep):
+            rc, out, err = self._main(["tail", "--json", "--interval", "0.01", *argv])
+        self.assertEqual(rc, 0, err)
+        lines = [json.loads(line) for line in out.splitlines() if line.strip()]
+        self.assertEqual(lines[-1]["kind"], "summary")
+        return [line for line in lines if line["kind"] == "event"], lines[-1]
+
+    def test_hook_fallback_llm_response_stays_before_subsequent_tool_steps(self) -> None:
+        rows_hooked = [
+            _live_row("begin", "INVOCATION_STARTING", "21:39:10.500000", initial_num_steps=1),
+            _live_row(
+                "hook-llm",
+                "LLM_RESPONSE",
+                "21:39:14.031797",
+                step_index=1,
+                source="hook",
+                transcript_pending=True,
+            ),
+            _live_row(
+                "tool-start",
+                "TOOL_STARTING",
+                "21:39:14.250668",
+                step_index=2,
+                tool_name="run_command",
+                tool_call_id="tc-1",
+            ),
+            _live_row(
+                "tool-end",
+                "TOOL_COMPLETED",
+                "21:39:11",
+                step_index=2,
+                tool_name="run_command",
+                tool_call_id="tc-1",
+                exit_code=2,
+            ),
+        ]
+        self._write_dry_envelope(rows_hooked, "outbox-1-hook-llm.json")
+        payload = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in payload["events"]],
+            ["begin", "hook-llm", "tool-start", "tool-end"],
+        )
+        self.assertEqual(payload["provisional_hidden"], 0)
+
+        rows_unhooked = [
+            _live_row("begin", "INVOCATION_STARTING", "21:39:10.500000", initial_num_steps=1),
+            _live_row(
+                "hook-llm",
+                "LLM_RESPONSE",
+                "21:39:14.031797",
+                step_index=1,
+                source="hook",
+                transcript_pending=True,
+            ),
+            _live_row(
+                "unhooked-end",
+                "TOOL_COMPLETED",
+                "21:39:11",
+                step_index=2,
+                tool_name="run_command",
+                exit_code=2,
+            ),
+            _live_row(
+                "denied-end",
+                "TOOL_COMPLETED",
+                "21:39:14",
+                step_index=3,
+                denied=True,
+                exit_code=1,
+            ),
+        ]
+        self._write_dry_envelope(rows_unhooked, "outbox-1-hook-llm.json")
+        payload_unhooked = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in payload_unhooked["events"]],
+            ["begin", "hook-llm", "unhooked-end", "denied-end"],
+        )
+        self.assertEqual(payload_unhooked["provisional_hidden"], 0)
+
+    def test_reused_step_across_turns_keeps_unreplaced_provisional_error_visible(
+        self,
+    ) -> None:
+        rows = [
+            _live_row("begin1", "INVOCATION_STARTING", "18:58:52.100000", inv="inv-1", initial_num_steps=1),
+            _live_row("start1", "TOOL_STARTING", "18:58:53.200000", inv="inv-1", step_index=2, tool_name="run_command", tool_call_id="tc-1"),
+            _live_row("prov1", "TOOL_COMPLETED", "18:58:53.800000", inv="inv-1", step_index=2, tool_name="run_command", tool_call_id="tc-1", transcript_pending=True),
+            _live_row("end1-tx", "TOOL_COMPLETED", "18:58:53", inv="inv-1", step_index=2, tool_name="run_command", tool_call_id="tc-1", exit_code=0),
+            _live_row("done1", "INVOCATION_COMPLETED", "18:58:55.000000", inv="inv-1"),
+            # Late Turn 1 step flushed alongside restarted Turn 2 (initial_num_steps=0).
+            _live_row("late1-llm", "LLM_RESPONSE", "18:58:54", inv="inv-1", step_index=3),
+            _live_row("begin2", "INVOCATION_STARTING", "18:59:10.100000", inv="inv-2", initial_num_steps=0),
+            _live_row("start2", "TOOL_STARTING", "18:59:10.500000", inv="inv-2", step_index=2, tool_name="run_command", tool_call_id="tc-2"),
+            _live_row("prov2-err", "TOOL_COMPLETED", "18:59:11.200000", inv="inv-2", step_index=2, tool_name="run_command", tool_call_id="tc-2", exit_code=2, transcript_pending=True),
+            _live_row("done2", "INVOCATION_COMPLETED", "18:59:12.000000", inv="inv-2"),
+        ]
+        self._write_dry_envelope(rows, "outbox-1-reused-step.json")
+        payload = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in payload["events"]],
+            ["begin1", "start1", "end1-tx", "late1-llm", "done1", "begin2", "start2", "prov2-err", "done2"],
+        )
+        self.assertEqual(payload["provisional_hidden"], 1)
+        prov2 = next(e for e in payload["events"] if e["event_id"] == "prov2-err")
+        self.assertEqual((prov2["status"], prov2["exit_code"], prov2["provisional"]), ("ERROR", 2, True))
+
+    def test_imported_older_step_and_drained_prior_turn_never_hide_or_reorder_provisional(
+        self,
+    ) -> None:
+        # (a) Drained Turn 1 + older imported row must neither hide Turn 2's
+        # provisional row (ERROR or OK) nor move inside Turn 2.
+        for prov_code in (2, None):
+            with self.subTest(prov_code=prov_code):
+                extra = {"exit_code": prov_code} if prov_code is not None else {}
+                rows = [
+                    _live_row("begin2", "INVOCATION_STARTING", "11:00:00.100000", inv="inv-2", initial_num_steps=1),
+                    _live_row("start2", "TOOL_STARTING", "11:00:00.500000", inv="inv-2", step_index=2, tool_name="run_command", tool_call_id="tc-2"),
+                    _live_row("prov2", "TOOL_COMPLETED", "11:00:01.200000", inv="inv-2", step_index=2, tool_name="run_command", tool_call_id="tc-2", transcript_pending=True, **extra),
+                    _live_row("end2", "INVOCATION_COMPLETED", "11:00:02.000000", inv="inv-2"),
+                    _live_row("old-import", "TOOL_COMPLETED", "10:00:00", inv="inv-import-1", step_index=2, tool_name="run_command", exit_code=0),
+                ]
+                self._write_dry_envelope(rows, "outbox-1-drained.json")
+                payload = self._main_json(["inspect"])
+                self.assertEqual(
+                    [e["event_id"] for e in payload["events"]],
+                    ["old-import", "begin2", "start2", "prov2", "end2"],
+                )
+                self.assertEqual(payload["provisional_hidden"], 0)
+
+        # (b) Interrupted Turn 1 (only INVOCATION_STARTING) still advances last_hook_at
+        # so Turn 1's older step does not move into Turn 2; and a same-second older OK
+        # imported step stays before a fast-failing provisional ERROR.
+        rows_b = [
+            _live_row("begin1", "INVOCATION_STARTING", "00:00:00.500000", inv="inv-1", initial_num_steps=0),
+            _live_row("t1-tool", "TOOL_COMPLETED", "00:00:02", inv="inv-import-1", step_index=3, tool_name="run_command", exit_code=0),
+            _live_row("begin2", "INVOCATION_STARTING", "00:00:20.100000", inv="inv-2", initial_num_steps=0),
+            _live_row("samesec-ok-import", "TOOL_COMPLETED", "00:00:22", inv="inv-import-2", step_index=3, tool_name="run_command", exit_code=0),
+            _live_row("start2", "TOOL_STARTING", "00:00:22.200000", inv="inv-2", step_index=3, tool_name="run_command", tool_call_id="tc-fail"),
+            _live_row("prov2-fail", "TOOL_COMPLETED", "00:00:22.800000", inv="inv-2", step_index=3, tool_name="run_command", tool_call_id="tc-fail", exit_code=2, transcript_pending=True),
+        ]
+        self._write_dry_envelope(rows_b, "outbox-1-drained.json")
+        payload_b = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in payload_b["events"]],
+            ["begin1", "t1-tool", "begin2", "samesec-ok-import", "start2", "prov2-fail"],
+        )
+        latest_tool = self._main_json(["inspect", "--event-type", "TOOL_COMPLETED", "--limit", "1"])["events"]
+        self.assertEqual(len(latest_tool), 1)
+        self.assertEqual((latest_tool[0]["event_id"], latest_tool[0]["status"]), ("prov2-fail", "ERROR"))
+
+    def test_denied_step_and_out_of_order_tool_starting_preserve_provisional_matching(
+        self,
+    ) -> None:
+        rows = [
+            _live_row("begin1", "INVOCATION_STARTING", "00:00:09.100000", inv="inv-1", initial_num_steps=1),
+            # Out-of-order provisional completion arriving before its TOOL_STARTING.
+            _live_row("prov1", "TOOL_COMPLETED", "00:00:10.400000", inv="inv-1", step_index=2, tool_name="run_command", exit_code=2, transcript_pending=True),
+            _live_row("start1-late", "TOOL_STARTING", "00:00:10.100000", inv="inv-1", step_index=2, tool_name="run_command"),
+            _live_row("end1", "INVOCATION_COMPLETED", "00:00:10.500000", inv="inv-1"),
+            _live_row("begin2", "INVOCATION_STARTING", "00:00:10.600000", inv="inv-2", initial_num_steps=1),
+            # Denied step at step_index=2 must never hide Turn 1's provisional row.
+            _live_row("denied2", "TOOL_COMPLETED", "00:00:10", inv="inv-2", step_index=2, denied=True, exit_code=1),
+            # Second call at step_index=2 in Turn 2 remains distinct after start1-late closed Call 1.
+            _live_row("start2", "TOOL_STARTING", "00:00:11.100000", inv="inv-2", step_index=2, tool_name="run_command", tool_call_id="tc-2"),
+            _live_row("prov2", "TOOL_COMPLETED", "00:00:11.400000", inv="inv-2", step_index=2, tool_name="run_command", tool_call_id="tc-2", transcript_pending=True),
+        ]
+        self._write_dry_envelope(rows, "outbox-1-denied-ooo.json")
+        payload = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in payload["events"]],
+            ["begin1", "start1-late", "prov1", "end1", "begin2", "denied2", "start2", "prov2"],
+        )
+        self.assertEqual(payload["provisional_hidden"], 0)
+
+        # Once Call 1's authoritative transcript row arrives, ONLY prov1 is hidden.
+        rows.append(
+            _live_row("tx1", "TOOL_COMPLETED", "00:00:10", inv="inv-1", step_index=2, tool_name="run_command", exit_code=2)
+        )
+        self._write_dry_envelope(rows, "outbox-1-denied-ooo.json")
+        payload_after = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in payload_after["events"]],
+            ["begin1", "start1-late", "tx1", "end1", "begin2", "denied2", "start2", "prov2"],
+        )
+        self.assertEqual(payload_after["provisional_hidden"], 1)
+
+        # Once Call 2's ID-less transcript row also arrives in the same second, it
+        # matches Call 2 (not already-matched Call 1), hiding prov2 as well.
+        rows_both = [
+            _live_row("begin1", "INVOCATION_STARTING", "00:00:10.050000", inv="inv-1", initial_num_steps=1),
+            _live_row("start1", "TOOL_STARTING", "00:00:10.150000", inv="inv-1", step_index=2, tool_name="run_command"),
+            _live_row("prov1-ok", "TOOL_COMPLETED", "00:00:10.300000", inv="inv-1", step_index=2, tool_name="run_command", exit_code=0, transcript_pending=True),
+            _live_row("tx1-ok", "TOOL_COMPLETED", "00:00:10", inv="", step_index=2, tool_name="run_command", exit_code=0),
+            _live_row("begin2", "INVOCATION_STARTING", "00:00:10.500000", inv="inv-2", initial_num_steps=1),
+            _live_row("start2", "TOOL_STARTING", "00:00:10.650000", inv="inv-2", step_index=2, tool_name="run_command"),
+            _live_row("prov2-ok", "TOOL_COMPLETED", "00:00:10.800000", inv="inv-2", step_index=2, tool_name="run_command", exit_code=0, transcript_pending=True),
+            _live_row("tx2-ok", "TOOL_COMPLETED", "00:00:10", inv="", step_index=2, tool_name="run_command", exit_code=0),
+        ]
+        self._write_dry_envelope(rows_both, "outbox-1-denied-ooo.json")
+        payload_both = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in payload_both["events"]],
+            ["begin1", "start1", "tx1-ok", "begin2", "start2", "tx2-ok"],
+        )
+        self.assertEqual(payload_both["provisional_hidden"], 2)
+
+    def test_tail_reports_reused_step_failure_across_state_spool_and_envelope(
+        self,
+    ) -> None:
+        # (a) state -> spool live transition: Turn 1's step 2 (seen in state backlog)
+        # is not re-emitted when spooled, while Turn 2's reused step 2 ERROR (sharing
+        # the deterministic event_id for step 2 on a newer invocation) IS emitted.
+        conv = "sess-tail-reused"
+        tx = self._write_transcript(
+            conv,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-29T18:00:00Z", "content": "hi"},
+                {"step_index": 2, "type": "RUN_COMMAND", "created_at": "2026-12-29T18:00:01Z", "exit_code": 0, "status": "DONE", "content": "ok"},
+            ],
+        )
+        self._write_state(conv, str(tx), updated_at=_epoch("2026-12-29T18:00:02Z"))
+        reused_tx_id = schema.deterministic_event_id(conv, "TOOL_COMPLETED", 2, "tool")
+        reused_prov_id = schema.deterministic_event_id(conv, "TOOL_COMPLETED", 2, "hook_fallback")
+
+        def go_live_to_spool() -> None:
+            self._write_state(
+                conv,
+                "",
+                updated_at=_epoch("2026-12-29T18:01:02Z"),
+                dry_run=False,
+                privacy_mode="metadata_only",
+                transcript_path_hash="ab" * 32,
+            )
+            self._enqueue(
+                [
+                    schema.make_row(
+                        event_type="TOOL_COMPLETED",
+                        session_id=conv,
+                        invocation_id=f"{conv}:inv-1",
+                        trace_id=_TRACE,
+                        span_id="1111111111111111",
+                        content={"tool": "run_command", "result": "ok", "exit_code": 0},
+                        attributes={"tool_name": "run_command", "step_index": 2, "exit_code": 0},
+                        status="OK",
+                        event_id=reused_tx_id,
+                        timestamp="2026-12-29T18:00:01.000000Z",
+                    ),
+                    schema.make_row(
+                        event_type="TOOL_COMPLETED",
+                        session_id=conv,
+                        invocation_id=f"{conv}:inv-2",
+                        trace_id=_OLD_TRACE,
+                        span_id="2222222222222222",
+                        content={"tool": "run_command", "result": "fail", "exit_code": 2},
+                        attributes={
+                            "tool_name": "run_command",
+                            "step_index": 2,
+                            "exit_code": 2,
+                        },
+                        status="ERROR",
+                        error_message="Command exited with code 2",
+                        event_id=reused_tx_id,
+                        timestamp="2026-12-29T18:01:01.500000Z",
+                    ),
+                ],
+                dry_run=False,
+            )
+
+        events, summary = self._follow(["--count", "1", "--limit", "0"], go_live_to_spool)
+        self.assertEqual(summary["new_events"], 1)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(
+            (events[0]["event_id"], events[0]["invocation_id"], events[0]["status"], events[0]["exit_code"]),
+            (reused_tx_id, f"{conv}:inv-2", "ERROR", 2),
+        )
+
+        # (b) Direct --transcript <envelope.json> also keys seen-row tokens by
+        # invocation_id when step_index=2 reuses the same deterministic event_id.
+        env_file = self._write_dry_envelope(
+            [_live_row(reused_prov_id, "TOOL_COMPLETED", "18:00:01.200000", inv="inv-1", step_index=2, tool_name="run_command", exit_code=0, transcript_pending=True)],
+            "outbox-1-env-tail.json",
+        )
+
+        def append_turn2_to_envelope() -> None:
+            doc = json.loads(env_file.read_text(encoding="utf-8"))
+            doc["rows"].append(
+                _live_row(
+                    reused_prov_id,
+                    "TOOL_COMPLETED",
+                    "18:01:02.400000",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="run_command",
+                    exit_code=2,
+                    transcript_pending=True,
+                )
+            )
+            env_file.write_text(json.dumps(doc), encoding="utf-8")
+
+        env_events, env_summary = self._follow(
+            ["--transcript", str(env_file), "--count", "1", "--limit", "0"],
+            append_turn2_to_envelope,
+        )
+        self.assertEqual(env_summary["new_events"], 1)
+        self.assertEqual(
+            (env_events[0]["event_id"], env_events[0]["invocation_id"], env_events[0]["status"], env_events[0]["exit_code"]),
+            (reused_prov_id, "inv-2", "ERROR", 2),
+        )
+
+        # (c) Even if Turn 1's spooled row already drained before tail switched
+        # from state to spool, Turn 2's reused-step ERROR is still emitted.
+        conv_drained = "sess-tail-drained"
+        tx_d = self._write_transcript(
+            conv_drained,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-29T18:05:00Z", "content": "hi"},
+                {"step_index": 2, "type": "RUN_COMMAND", "created_at": "2026-12-29T18:05:01Z", "exit_code": 0, "status": "DONE", "content": "ok"},
+            ],
+        )
+        self._write_state(conv_drained, str(tx_d), updated_at=_epoch("2026-12-29T18:05:02Z"))
+        drained_tx_id = schema.deterministic_event_id(conv_drained, "TOOL_COMPLETED", 2, "tool")
+
+        def go_live_only_turn2_remaining() -> None:
+            self._write_state(
+                conv_drained,
+                "",
+                updated_at=_epoch("2026-12-29T18:06:02Z"),
+                dry_run=False,
+                privacy_mode="metadata_only",
+                transcript_path_hash="cd" * 32,
+            )
+            self._enqueue(
+                [
+                    schema.make_row(
+                        event_type="TOOL_COMPLETED",
+                        session_id=conv_drained,
+                        invocation_id=f"{conv_drained}:inv-2",
+                        trace_id=_OLD_TRACE,
+                        span_id="3333333333333333",
+                        content={"tool": "run_command", "result": "fail", "exit_code": 2},
+                        attributes={"tool_name": "run_command", "step_index": 2, "exit_code": 2},
+                        status="ERROR",
+                        error_message="Command exited with code 2",
+                        event_id=drained_tx_id,
+                        timestamp="2026-12-29T18:06:01.500000Z",
+                    ),
+                ],
+                dry_run=False,
+            )
+
+        d_events, d_summary = self._follow(
+            ["--session", conv_drained, "--count", "1", "--limit", "0"],
+            go_live_only_turn2_remaining,
+        )
+        self.assertEqual(d_summary["new_events"], 1)
+        self.assertEqual(
+            (d_events[0]["event_id"], d_events[0]["status"], d_events[0]["exit_code"]),
+            (drained_tx_id, "ERROR", 2),
+        )
+
+        # (d) Multi-session spool switch: background session already known at Poll 1
+        # keeps Turn 1's spooled row in baseline while emitting Turn 2's reused-step ERROR.
+        front_sid = "sess-tail-front"
+        bg_sid = "sess-tail-bg"
+        bg_reused_id = schema.deterministic_event_id(bg_sid, "TOOL_COMPLETED", 2, "hook_fallback")
+        front_env = self._write_dry_envelope(
+            [{**_live_row("front-1", "TOOL_COMPLETED", "18:10:05.000000", inv="inv-1", step_index=1, tool_name="run_command", exit_code=0), "session_id": front_sid}],
+            "outbox-2-front.json",
+        )
+        bg_env = self._write_dry_envelope(
+            [{**_live_row(bg_reused_id, "TOOL_COMPLETED", "18:10:01.000000", inv="inv-1", step_index=2, tool_name="run_command", exit_code=0, transcript_pending=True), "session_id": bg_sid}],
+            "outbox-3-bg.json",
+        )
+
+        def switch_to_bg_turn2() -> None:
+            doc = json.loads(bg_env.read_text(encoding="utf-8"))
+            doc["rows"].append(
+                {
+                    **_live_row(
+                        bg_reused_id,
+                        "TOOL_COMPLETED",
+                        "18:11:02.000000",
+                        inv="inv-2",
+                        step_index=2,
+                        tool_name="run_command",
+                        exit_code=2,
+                        transcript_pending=True,
+                    ),
+                    "session_id": bg_sid,
+                }
+            )
+            bg_env.write_text(json.dumps(doc), encoding="utf-8")
+
+        _ = front_env
+        sw_events, sw_summary = self._follow(
+            ["--source", "dry-run", "--count", "1", "--limit", "0"],
+            switch_to_bg_turn2,
+        )
+        self.assertEqual(sw_summary["new_events"], 1)
+        self.assertEqual(
+            (sw_events[0]["session_id"], sw_events[0]["event_id"], sw_events[0]["status"], sw_events[0]["exit_code"]),
+            (bg_sid, bg_reused_id, "ERROR", 2),
+        )
+
+    def test_timeline_scales_sublinearly_per_row_on_two_thousand_reused_steps(self) -> None:
+        ti = _trace_inspector()
+        items: list[tuple[tuple[float, str, int], dict[str, Any]]] = []
+        seq = 0
+        turns = 350
+        for turn in range(turns):
+            inv = f"inv-{turn}"
+            base = 1_700_000_000.0 + turn * 10.0
+            turn_specs = [
+                (0.1, f"b-{turn}", "INVOCATION_STARTING", {"initial_num_steps": 0}),
+                (1.2, f"s-{turn}", "TOOL_STARTING", {"step_index": 2, "tool_name": "run_command", "tool_call_id": f"tc-{turn}"}),
+                (1.8, f"p-{turn}", "TOOL_COMPLETED", {"step_index": 2, "tool_name": "run_command", "tool_call_id": f"tc-{turn}", "exit_code": 2, "transcript_pending": True}),
+            ]
+            # Leave the final turn's provisional failure unreplaced so session-wide
+            # step-index hiding is also caught alongside O(N) runtime scaling.
+            if turn < turns - 1:
+                turn_specs.append(
+                    (1.0, f"t-{turn}", "TOOL_COMPLETED", {"step_index": 2, "tool_name": "run_command", "tool_call_id": f"tc-{turn}", "exit_code": 2})
+                )
+            for offset, eid, etype, extra in turn_specs:
+                row = schema.make_row(
+                    event_type=etype,
+                    session_id="sess-scale",
+                    invocation_id=inv,
+                    trace_id=_TRACE,
+                    span_id=f"{turn:016x}",
+                    content={"tool": "run_command"},
+                    attributes=extra,
+                    status="ERROR" if extra.get("exit_code") else "OK",
+                    event_id=eid,
+                    timestamp="2026-12-29T00:00:00Z",
+                )
+                items.append(((base + offset, "env.json", seq), row))
+                seq += 1
+
+        t0 = time.monotonic()
+        ordered = ti._timeline(items)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(len(ordered), turns * 3)
+        self.assertEqual(ordered[-1]["event_id"], f"p-{turns - 1}")
+        self.assertLess(elapsed, 1.2, f"_timeline({len(items)} rows) took {elapsed:.3f}s")
+        self.assertEqual(
+            [r["event_id"] for r in ordered[:6]],
+            ["b-0", "s-0", "t-0", "b-1", "s-1", "t-1"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
