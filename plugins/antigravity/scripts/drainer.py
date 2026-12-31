@@ -2267,10 +2267,11 @@ def drain_destination(
             )
             wait_started = time.monotonic()
             lock_wait = max(0.0, overall_deadline - wait_started)
+        lock_kwargs: dict[str, Any] = {"transport": "load_job"} if load_job else {}
         with acquire_dest_lock(
             dest_dir,
             wait_s=lock_wait if pass_num == 0 else 0.0,
-            transport="load_job" if load_job else "",
+            **lock_kwargs,
         ) as acquired:
             if waiting:
                 stats["lock_wait_s"] = round(max(0.0, time.monotonic() - wait_started), 3)
@@ -2795,7 +2796,11 @@ def drain_destination(
                 batch_blocked and stats["pending_remaining"] > 0 and not deadline_exceeded
             ):
                 stats["outcome"] = "error"
-            elif batch_waiting and (stats["pending_remaining"] > 0 or has_active_batch):
+            elif (
+                batch_waiting
+                and (stats["pending_remaining"] > 0 or has_active_batch)
+                and not (deadline_exceeded and _has_scheduled_load_job_retry(dest_dir, stats))
+            ):
                 # Rows wait for a load-job batch to come due or its job to end.
                 stats["outcome"] = "deferred"
             elif deadline_exceeded and (stats["pending_remaining"] > 0 or has_active_batch):

@@ -5242,6 +5242,9 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
         patcher = mock.patch.object(self.client, "insert_rows", insert_rows)
         patcher.start()
         self.addCleanup(patcher.stop)
+        lock = _lock(True)
+        lock.start()
+        self.addCleanup(lock.stop)
 
     def _drain_cfg(self, transport: str = "load_job", **overrides: Any) -> Any:
         values: dict[str, Any] = {
@@ -5272,8 +5275,7 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
 
     def _cli_env(self, base: Path, cfg_path: Path, spool_root: Path, **extra: str) -> dict[str, str]:
         return {
-            "HOME": str(base / "home"),
-            "TMPDIR": str(base / "tmp"),
+            **_base_environ(base),
             "BQAA_CONFIG_PATH": str(cfg_path),
             "BQAA_SPOOL_DIR": str(spool_root),
             "BQAA_ACCESS_TOKEN": "tok-r4-test",
@@ -5346,10 +5348,7 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
         for api_env in ({}, {"BQAA_BIGQUERY_API_BASE": api_base}):
             with self.subTest(api_env=api_env):
                 env = self._cli_env(base, cfg_path, spool_root, **api_env)
-                with (
-                    mock.patch.dict(os.environ, env, clear=True),
-                    mock.patch.object(config, "_HAS_EXCLUSIVE_LOCK", True),
-                ):
+                with mock.patch.dict(os.environ, env, clear=True):
                     cfg_a = config.resolve_config(
                         workspace_paths=[str(ws_a)], cwd=str(ws_a), env=env, config_path=str(cfg_path)
                     )
@@ -5811,17 +5810,52 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
             res_once = self._drain(self._drain_cfg("load_job"), once=True, deadline_s=5.0)
         self.assertEqual(res_once["outcome"], "deferred", res_once)
 
-        # Transient jobs.get backoff hitting deadline with 0 pending files must be "timeout" (not "idle").
+        # Transient jobs.get backoff hitting deadline with 0 pending files must be "timeout"
+        # even when the last backoff wakes inside the < MIN_REQUEST_BUDGET_S tail window.
         self.server.running_gets = 0
-        self.server.faults["job"].extend(
-            [("status", 500, exporter_tests._error(500, "backendError", "temporary"))] * 200
-        )
-        batch_exporter._MEMORY_BACKOFF.clear()
-        with mock.patch.object(drainer, "time", fake_time):
-            res_timeout = self._drain(
-                self._drain_cfg("load_job"), once=False, deadline_s=10.0, idle_exit_s=0.05
-            )
-        self.assertEqual(res_timeout["outcome"], "timeout", res_timeout)
+        for label, jitter_factor in (("normal_backoff", 0.5), ("tail_budget_window", 0.2)):
+            with self.subTest(case=label):
+                vclock[0] = 1000.0
+                self.server.faults["job"].clear()
+                self.server.faults["job"].extend(
+                    [("status", 500, exporter_tests._error(500, "backendError", "temporary"))] * 200
+                )
+                # Reset manifest retry clock for each deterministic subtest.
+                manifest = self._manifest()
+                manifest["retries"] = 0
+                manifest["next_attempt_at"] = 0.0
+                _write_private(self.dest / _MANIFEST, json.dumps(manifest))
+                batch_exporter._MEMORY_BACKOFF.clear()
+                with (
+                    mock.patch.object(drainer, "time", fake_time),
+                    mock.patch.object(
+                        batch_exporter.random,
+                        "uniform",
+                        side_effect=lambda lo, hi, f=jitter_factor: lo + (hi - lo) * f,
+                    ),
+                ):
+                    res_timeout = self._drain(
+                        self._drain_cfg("load_job"),
+                        once=False,
+                        deadline_s=10.0,
+                        idle_exit_s=0.05,
+                    )
+                self.assertEqual(res_timeout["outcome"], "timeout", res_timeout)
+
+    def test_insert_all_drain_omits_transport_kwarg_on_acquire_dest_lock(self) -> None:
+        self._envelope("a.json", exporter_tests._rows("a", 1))
+        seen_kwargs: list[dict[str, Any]] = []
+
+        @contextlib.contextmanager
+        def legacy_lock(dest_dir: Path, wait_s: float = 0.0) -> Any:
+            seen_kwargs.append({"dest_dir": dest_dir, "wait_s": wait_s})
+            yield True
+
+        with mock.patch.object(drainer, "acquire_dest_lock", side_effect=legacy_lock):
+            res = self._drain(self._drain_cfg("insert_all"), once=True)
+        self.assertEqual(res["outcome"], "ok", res)
+        self.assertEqual(len(seen_kwargs), 1)
+        self.assertEqual(self.sent, ["a-0"])
 
     def test_mid_screen_concurrent_change_recovers_cleanly_without_partial_outcome(self) -> None:
         env_path = self._envelope("a.json", exporter_tests._rows("a", 1))
