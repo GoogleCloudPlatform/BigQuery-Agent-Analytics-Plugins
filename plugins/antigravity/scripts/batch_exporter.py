@@ -242,7 +242,7 @@ import stat
 import time
 import types
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Iterable, Mapping, Sequence
 from urllib.parse import quote, urlencode
 
 try:
@@ -980,7 +980,7 @@ def _norm_latency_meta(value: Any) -> Any:
     if isinstance(value, str):
         try:
             value = json.loads(value)
-        except ValueError:
+        except (ValueError, RecursionError):
             return value
     if isinstance(value, Mapping):
         return {k: value[k] for k in sorted(value) if isinstance(k, str)}
@@ -1001,9 +1001,16 @@ def _row_meta_digest(row: Any) -> str:
             isinstance(err, str) and bool(err),
             _norm_latency_meta(row.get("latency_ms")),
         ]
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
-        "utf-8", "surrogatepass"
-    )
+    try:
+        encoded = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        ).encode("utf-8", "surrogatepass")
+    except (RecursionError, TypeError, ValueError):
+        encoded = json.dumps(
+            [payload[0], payload[1], payload[2], None],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8", "surrogatepass")
     return hashlib.sha256(encoded).hexdigest()[:ROW_META_DIGEST_HEX]
 
 
@@ -4257,6 +4264,13 @@ class _Run:
                         return _DEFERRED
                     follow.append(_Turned(row_id, rows[at], lines[at], blocking, joins=False))
                     continue
+                if (
+                    delegated_texts
+                    and row_id
+                    and (dest_table, row_id, _row_text(rows[at], lines[at])) in delegated_texts
+                ):
+                    shed_delegated = True
+                    continue
                 keep.append(at)
                 continue
             turned = _Turned(row_id, rows[at], lines[at], found)
@@ -4337,6 +4351,13 @@ class _Run:
                         return _DEFERRED
                     follow.append(dataclasses.replace(turned, found=blocking_cand, joins=False))
                 else:
+                    if (
+                        delegated_texts
+                        and row_id
+                        and (dest_table, row_id, _row_text(rows[at], lines[at])) in delegated_texts
+                    ):
+                        shed_delegated = True
+                        continue
                     keep.append(at)  # every uncertain row was dealt with: this version is a new row
         overflow: list[int] = []
         if sealing and _loadable([lines[at] for at in keep]):
@@ -5665,24 +5686,30 @@ class _Run:
                     ).hexdigest()
                 if kept_rows:
                     released.update(
-                        self._live_delegated_texts(
-                            actual_path,
-                            dict(envelope, rows=kept_rows),
-                            destination,
-                            rows=kept_rows,
-                            lines=kept_lines,
-                            ids=kept_ids,
-                        )
+                        (dest_table, row_id, _row_text(row, line))
+                        for row, line, row_id in zip(kept_rows, kept_lines, kept_ids)
+                        if row_id
                     )
                 if actual_path.name not in seen_delegate:
                     seen_delegate.add(actual_path.name)
                     kept_delegate.append(actual_path)
                 continue
-            released.update(
-                self._live_delegated_texts(
-                    path, envelope, destination, rows=rows, lines=lines, ids=ids
+            expected_digest = self.delegated_digests.get(name)
+            if not self.ended or (
+                expected_digest is not None
+                and hashlib.sha256(raw).hexdigest() == expected_digest
+            ):
+                released.update(
+                    (dest_table, row_id, _row_text(row, line))
+                    for row, line, row_id in zip(rows, lines, ids)
+                    if row_id
                 )
-            )
+            else:
+                released.update(
+                    self._live_delegated_texts(
+                        path, envelope, destination, rows=rows, lines=lines, ids=ids
+                    )
+                )
             if name not in seen_delegate:
                 seen_delegate.add(name)
                 kept_delegate.append(path)
@@ -5866,8 +5893,9 @@ class _Run:
                             if deferred_ids is not None:
                                 deferred_ids.update(unloaded)
                         return None
+                    orig_name = path.name
                     path, rows, _kept_lines, _kept_ids = kept
-                    envelope = dict(envelope, rows=rows)
+                    envelope = _with_filename_origin(envelope, orig_name, rows)
                     if not rows:
                         self._delegate(path)
                         return None
@@ -5948,7 +5976,12 @@ class _Run:
             if blocked_ids is not None:
                 blocked_ids.update(non_empty_ids)
             live_texts = self._live_delegated_texts(
-                actual_path, envelope, destination, rows=rows, lines=lines, ids=ids
+                actual_path,
+                _with_filename_origin(envelope, path.name, rows),
+                destination,
+                rows=rows,
+                lines=lines,
+                ids=ids,
             )
             self._delegate(actual_path, non_empty_ids, live_texts)
             return None

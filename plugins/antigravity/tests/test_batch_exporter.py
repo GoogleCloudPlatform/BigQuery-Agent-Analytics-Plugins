@@ -20698,6 +20698,59 @@ class ChangedContentTest(_ExporterTestBase):
                 ],
             )
 
+        with self.subTest(case="cross_outbox_metadata_only_status_only_correction"):
+            self._fresh()
+            self.server.reply_done = True
+            self._envelope(f"20261230T061000Z-ob1-b000-{'1' * 16}.json", [full_ok])
+            self.assertEqual(self._run(force=True), _DONE)
+            meta_status_only = _row(
+                "ev-corr-1",
+                content=None,
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+                status="ERROR",
+                error_message=None,
+            )
+            self._envelope(f"20261230T061100Z-ob2-b000-{'2' * 16}.json", [meta_status_only])
+            res_status = self._run(force=True)
+            self.assertEqual(res_status, _DONE)
+            self.assertEqual(res_status.rows_already_loaded, 0)
+            with self.server.lock:
+                self.assertEqual(
+                    [(r["status"], r.get("error_message")) for r in self.server.table],
+                    [("OK", None), ("ERROR", None)],
+                )
+
+        with self.subTest(case="cross_outbox_metadata_only_latency_only_correction"):
+            self._fresh()
+            self.server.reply_done = True
+            full_lat = _row(
+                "ev-corr-lat",
+                content=json.dumps({"text": "NORMAL_RESPONSE"}),
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+                status="OK",
+                error_message=None,
+                latency_ms=json.dumps({"total_ms": 100}),
+            )
+            meta_lat_only = _row(
+                "ev-corr-lat",
+                content=None,
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+                status="OK",
+                error_message=None,
+                latency_ms=json.dumps({"total_ms": 250}),
+            )
+            self._envelope(f"20261230T062000Z-ob1-b000-{'1' * 16}.json", [full_lat])
+            self.assertEqual(self._run(force=True), _DONE)
+            self._envelope(f"20261230T062100Z-ob2-b000-{'2' * 16}.json", [meta_lat_only])
+            res_lat = self._run(force=True)
+            self.assertEqual(res_lat, _DONE)
+            self.assertEqual(res_lat.rows_already_loaded, 0)
+            with self.server.lock:
+                self.assertEqual(
+                    [r.get("latency_ms") for r in self.server.table],
+                    [{"total_ms": 100}, {"total_ms": 250}],
+                )
+
         with self.subTest(case="metadata_only_to_full_downgrade_remains_strict"):
             self._fresh()
             self.server.reply_done = True
@@ -21214,6 +21267,245 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertEqual(res.delegate, (dry_first, retry_f, dry_after, load_other))
             self.assertEqual(len(json.loads(retry_f.read_text(encoding="utf-8"))["rows"]), 1)
             self.assertEqual(len(json.loads(dry_after.read_text(encoding="utf-8"))["rows"]), 1)
+
+    def test_cross_transport_dedup_with_prior_uncertain_history(self) -> None:
+        """Exact duplicates are shed across transports even when event_id has uncertain history."""
+        v1 = self._version("V1_UNCERTAIN", event_id="ev-unc-xdup")
+        v2 = self._version("V2_FOLLOWUP", event_id="ev-unc-xdup")
+
+        with self.subTest(case="resolved_uncertain_v1_then_copending_v2_stream_and_load"):
+            self._fresh()
+            seed = self._envelope("00_seed_v1.json", [v1])
+            self._end_uncertain(seed)
+            for copy in self._uncertain_files():
+                copy.unlink()
+            stream_f = self._envelope("01_stream.json", [v2], attempts=1)
+            loadable_f = self._envelope("02_loadable.json", [v2], attempts=0)
+            res = self._run(force=True)
+            self.assertEqual(res.delegate, (stream_f,))
+            self.assertFalse(loadable_f.exists())
+            with self.server.lock:
+                self.assertEqual(self.server.table, [])
+
+        with self.subTest(case="authorized_uncertain_replay_stream_and_load_copending"):
+            self._fresh()
+            seed = self._envelope("00_seed_v1.json", [v1])
+            self._end_uncertain(seed)
+            (lu_copy,) = self._uncertain_files()
+            lu_env = json.loads(lu_copy.read_text(encoding="utf-8"))
+            lu_copy.unlink()
+            stream_env = dict(lu_env, attempts=1)
+            stream_f = self.dest / lu_copy.name
+            spool._write_bytes_atomic(self.dest, stream_f.name, batch_exporter._envelope_bytes(stream_env))
+            dup_load_env = dict(lu_env, attempts=0, replayed_from=lu_copy.name)
+            dup_load_f = self.dest / f"replay-{1:032x}.json"
+            spool._write_bytes_atomic(
+                self.dest, dup_load_f.name, batch_exporter._envelope_bytes(dup_load_env)
+            )
+            res = self._run(force=True)
+            self.assertEqual(res.delegate, (stream_f,))
+            self.assertFalse(dup_load_f.exists())
+            with self.server.lock:
+                self.assertEqual(self.server.table, [])
+
+        with self.subTest(case="unauthorized_uncertain_stream_never_sheds_authorized_replay"):
+            self._fresh()
+            seed = self._envelope("00_seed_v1.json", [v1])
+            self._end_uncertain(seed)
+            (lu_copy,) = self._uncertain_files()
+            lu_env = json.loads(lu_copy.read_text(encoding="utf-8"))
+            lu_copy.unlink()
+            self._envelope("00_unauth_stream.json", [v1], attempts=1)
+            auth_replay_env = dict(lu_env, attempts=0, replayed_from=lu_copy.name)
+            spool._write_bytes_atomic(
+                self.dest, f"replay-{2:032x}.json", batch_exporter._envelope_bytes(auth_replay_env)
+            )
+            res = self._until_quiet(force=True)
+            self.assertEqual(res.delegate, ())
+            with self.server.lock:
+                self.assertEqual([r["event_id"] for r in self.server.table], ["ev-unc-xdup"])
+
+    def test_latency_meta_recursion_error_and_nested_key_order(self) -> None:
+        """Deeply nested latency_ms JSON delegates without RecursionError and hashes canonically."""
+        full_ok = _row(
+            "ev-lat-rec",
+            content=json.dumps({"text": "NORMAL"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            status="OK",
+            latency_ms=json.dumps({"total_ms": 100}),
+        )
+
+        for case_name, bad_latency in (
+            ("deep_list", "[" * 10000 + "]" * 10000),
+            ("deep_object", '{"a":' * 10000 + "1" + "}" * 10000),
+        ):
+            with self.subTest(case=case_name):
+                self._fresh()
+                self.server.reply_done = True
+                self._envelope("00_full.json", [full_ok])
+                self.assertEqual(self._run(force=True), _DONE)
+                meta_bad = _row(
+                    "ev-lat-rec",
+                    content=None,
+                    attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+                    status="OK",
+                    latency_ms=bad_latency,
+                )
+                bad_f = self._envelope("01_meta_bad.json", [meta_bad])
+                res = self._run(force=True)
+                self.assertEqual(res.delegate, (bad_f,))
+
+        with self.subTest(case="nested_dict_key_order_invariant"):
+            self._fresh()
+            self.server.reply_done = True
+            full_nested = _row(
+                "ev-lat-nested",
+                content=json.dumps({"text": "NORMAL"}),
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+                status="OK",
+                latency_ms=json.dumps({"outer": {"b": 2, "a": 1}, "total_ms": 100}),
+            )
+            meta_same_reordered = _row(
+                "ev-lat-nested",
+                content=None,
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+                status="OK",
+                latency_ms=json.dumps({"total_ms": 100, "outer": {"a": 1, "b": 2}}),
+            )
+            meta_changed_nested = _row(
+                "ev-lat-nested",
+                content=None,
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+                status="OK",
+                latency_ms=json.dumps({"total_ms": 100, "outer": {"a": 1, "b": 3}}),
+            )
+            self._envelope(f"20261230T070000Z-ob1-b000-{'1' * 16}.json", [full_nested])
+            self.assertEqual(self._run(force=True), _DONE)
+            self._envelope(f"20261230T070100Z-ob2-b000-{'2' * 16}.json", [meta_same_reordered])
+            res_dup = self._run(force=True)
+            self.assertEqual(res_dup, _DONE)
+            self.assertEqual(res_dup.rows_already_loaded, 1)
+            self._envelope(f"20261230T070200Z-ob3-b000-{'3' * 16}.json", [meta_changed_nested])
+            res_new = self._run(force=True)
+            self.assertEqual(res_new, _DONE)
+            self.assertEqual(res_new.rows_already_loaded, 0)
+            with self.server.lock:
+                self.assertEqual(
+                    [r.get("latency_ms") for r in self.server.table],
+                    [
+                        {"outer": {"b": 2, "a": 1}, "total_ms": 100},
+                        {"total_ms": 100, "outer": {"a": 1, "b": 3}},
+                    ],
+                )
+
+    def test_eperm_spill_on_streaming_retry_preserves_filename_origin(self) -> None:
+        """Spilling a dl-<ns> streaming retry preserves filename-derived origin so V2 cannot overtake V1."""
+        seed_dup = _row("ev-spill-seed", content=json.dumps({"text": "SEED_DUP"}))
+        meta_loaded = _row(
+            "ev-spill-target",
+            content=None,
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+        full_v1 = _row(
+            "ev-spill-target",
+            content=json.dumps({"text": "POST_SWITCH_V1"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        full_v2 = _row(
+            "ev-spill-target",
+            content=json.dumps({"text": "LATER_V2"}),
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        occ_row = _row("ev-spill-occ", content=json.dumps({"text": "OCCUPIER"}))
+
+        for spill_mode in ("occupied_target", "eperm"):
+            with self.subTest(mode=spill_mode):
+                self._fresh()
+                self.server.reply_done = True
+                # Load a metadata_only batch at wall=t0.
+                self._envelope("000_meta.json", [meta_loaded])
+                self.assertEqual(self._run(force=True), _DONE)
+                t_after_ns = int((self.clock.wall + 50.0) * 1_000_000_000)
+                dl_name = f"dl-{t_after_ns:020d}-1-00000001.json"
+
+                seed_f = self._envelope("00_seed_dup.json", [seed_dup], attempts=1)
+                # Filename-only origin: quarantined_at is None, no replayed_from/replayed_origins.
+                self._envelope(
+                    dl_name,
+                    [seed_dup, full_v1],
+                    attempts=1,
+                    quarantined_at=None,
+                )
+                v2_f = self._envelope("zz_v2_loadable.json", [full_v2], attempts=0)
+
+                real_link = os.link
+                real_rename = os.rename
+                collided = False
+
+                def hooked_link(src: Any, dst: Any) -> None:
+                    nonlocal collided
+                    if spill_mode == "eperm":
+                        raise OSError(errno.EPERM, "hard links unsupported")
+                    if not collided and Path(dst).name == dl_name:
+                        collided = True
+                        self._envelope(dl_name, [occ_row], age=0.0)
+                    real_link(src, dst)
+
+                def hooked_rename(src: Any, dst: Any) -> None:
+                    nonlocal collided
+                    if spill_mode == "occupied_target" and not collided and Path(dst).name == dl_name:
+                        collided = True
+                        self._envelope(dl_name, [occ_row], age=0.0)
+                    real_rename(src, dst)
+
+                with (
+                    mock.patch.object(os, "link", side_effect=hooked_link),
+                    mock.patch.object(os, "rename", side_effect=hooked_rename),
+                ):
+                    res = self._run(force=True)
+
+                # V2 MUST stay deferred behind the spilled post-switch V1 stream (NOT loaded yet).
+                self.assertIn(v2_f.name, self._pending_names())
+                with self.server.lock:
+                    self.assertEqual(
+                        [r.get("content") for r in self.server.table],
+                        [None],
+                    )
+                self.assertIn(seed_f, res.delegate)
+                spilled_delegates = [p for p in res.delegate if p != seed_f]
+                self.assertEqual(len(spilled_delegates), 1, res.delegate)
+                spilled_env = json.loads(spilled_delegates[0].read_text(encoding="utf-8"))
+                self.assertEqual([r["event_id"] for r in spilled_env["rows"]], ["ev-spill-target"])
+                self.assertIn(dl_name, spilled_env.get("replayed_origins", []))
+
+    def test_batch_exporter_type_hints_resolve(self) -> None:
+        """Runtime typing.get_type_hints resolves batch_exporter helper signatures."""
+        import ast
+        import builtins
+        import typing
+
+        self.assertIs(batch_exporter.Collection, typing.Collection)
+        self.assertIs(batch_exporter.Iterable, typing.Iterable)
+        hints_delegate = typing.get_type_hints(
+            batch_exporter._Run._delegate, globalns=vars(batch_exporter)
+        )
+        self.assertIn("row_texts", hints_delegate)
+        fns = (
+            batch_exporter._Run._screen,
+            batch_exporter._Run._delegate,
+            batch_exporter._Run._live_delegated_texts,
+            batch_exporter._Run._shed_delegated_duplicates,
+        )
+        ns = set(vars(batch_exporter)) | set(dir(builtins))
+        for fn in fns:
+            for expr in fn.__annotations__.values():
+                if isinstance(expr, str):
+                    tree = ast.parse(expr, mode="eval")
+                    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+                    self.assertEqual(names - ns, set(), f"Unresolved annotation names in {fn}")
+            if sys.version_info >= (3, 10):
+                hints = typing.get_type_hints(fn, globalns=vars(batch_exporter))
+                self.assertIsInstance(hints, dict)
 
 
 if __name__ == "__main__":
