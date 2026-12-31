@@ -586,9 +586,9 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual([r["event_id"] for r in dl_env["rows"]], ["evt-bad"])
 
     def test_slow_drip_header_and_body_enforces_total_wall_clock_deadline(self) -> None:
-        # Drip 1 byte every 0.15s in status line + headers + body (would take > 6s
-        # if per-recv timeout were reset on each byte). Must abort well under 1.2s
-        # with timeout_s=0.5!
+        # Drip 1 byte every 0.03s in status line + headers (~2.2s for 72 bytes)
+        # and chunked body (~1.3s for 43 bytes) if per-recv timeout were reset
+        # on each byte. Must abort well under 1.0s with timeout_s=0.2!
         def _run_drip_server(
             payload: bytes,
         ) -> tuple[socket.socket, int, threading.Thread, threading.Event]:
@@ -2921,7 +2921,11 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         once_calls = [0]
 
         def _deny_once(p: Path, *args: Any, **kwargs: Any) -> None:
-            if p == corrupt_once:
+            if p == corrupt_once or (
+                p.parent == dest_once
+                and p.name.startswith(drainer._CORRUPT_CLAIM_PREFIX)
+                and p.name.endswith(corrupt_once.name)
+            ):
                 once_calls[0] += 1
                 raise PermissionError(errno.EACCES, "Permission denied", str(p))
             return real_unlink(p, *args, **kwargs)
@@ -2946,7 +2950,11 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         daemon_calls = [0]
 
         def _deny_daemon(p: Path, *args: Any, **kwargs: Any) -> None:
-            if p == corrupt_daemon:
+            if p == corrupt_daemon or (
+                p.parent == dest_daemon
+                and p.name.startswith(drainer._CORRUPT_CLAIM_PREFIX)
+                and p.name.endswith(corrupt_daemon.name)
+            ):
                 daemon_calls[0] += 1
                 raise PermissionError(errno.EACCES, "Permission denied", str(p))
             return real_unlink(p, *args, **kwargs)
