@@ -2403,6 +2403,7 @@ class _Run:
         self.did_work = False
         self.rows_already_loaded = 0
         self.delegated_digests: dict[str, str] = {}
+        self.staged_delegates: list[Path] = []
         self.visited: set[str] = set()
         self.relocated_from: dict[str, str] = {}
         self.stop_sealing = False
@@ -3351,12 +3352,30 @@ class _Run:
                                 )
                             ):
                                 matched_pre_switch_dl = True
-                        elif (
-                            cross_mode_at is None
-                            or pos[0] > cross_mode_at
-                            or (
-                                pos[0] == cross_mode_at
-                                and (cross_mode_seq is None or pos[1] > cross_mode_seq)
+                        elif cross_mode_at is None or (
+                            (
+                                quarantined_at > cross_mode_at
+                                or (
+                                    quarantined_at == cross_mode_at
+                                    and (
+                                        pos[0] > cross_mode_at
+                                        or (
+                                            pos[0] == cross_mode_at
+                                            and (
+                                                cross_mode_seq is None
+                                                or pos[1] > cross_mode_seq
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                            if quarantined_at is not None
+                            else (
+                                pos[0] > cross_mode_at
+                                or (
+                                    pos[0] == cross_mode_at
+                                    and (cross_mode_seq is None or pos[1] > cross_mode_seq)
+                                )
                             )
                         ):
                             return True, False
@@ -3784,10 +3803,15 @@ class _Run:
                         continue
                     if _authorizes_aside(cand):
                         continue
-                    where_cand = (id(cand.entry), False)
+                    check_pending = not row_is_meta and cand.metadata_only
+                    where_cand = (id(cand.entry), check_pending)
                     if where_cand not in places:
                         places[where_cand] = self._places(
-                            cand.batch, cand.entry, destination, pending=False
+                            cand.batch,
+                            cand.entry,
+                            destination,
+                            pending=check_pending,
+                            exclude_name=path.name if check_pending else None,
                         )
                     held_cand = places[where_cand].get(row_id, set())
                     if row_text in held_cand:
@@ -3804,12 +3828,21 @@ class _Run:
                     if already_held:
                         continue
                     if blocking is not None:
+                        if (
+                            not row_is_meta
+                            and blocking.metadata_only
+                            and sealing
+                            and taken
+                            and row_id in taken
+                        ):
+                            taken.update(r_id for r_id in ids if r_id)
+                            return _DEFERRED
                         follow.append(_Turned(row_id, rows[at], lines[at], blocking, joins=False))
                         continue
                     keep.append(at)
                 continue
             if any(
-                _authorizes_uncertain(envelope, each.batch, each.entry)
+                _authorizes_aside(each)
                 for each in ([found] if same else listed.aside[row_id])
                 if each.batch["outcome"] == "uncertain"
             ):
@@ -3819,6 +3852,15 @@ class _Run:
                 if already_held:
                     continue
                 if blocking is not None:
+                    if (
+                        not row_is_meta
+                        and blocking.metadata_only
+                        and sealing
+                        and taken
+                        and row_id in taken
+                    ):
+                        taken.update(r_id for r_id in ids if r_id)
+                        return _DEFERRED
                     follow.append(_Turned(row_id, rows[at], lines[at], blocking, joins=False))
                     continue
                 keep.append(at)
@@ -3831,7 +3873,11 @@ class _Run:
             where = (id(found.entry), on_purpose or not same)
             if where not in places:
                 places[where] = self._places(
-                    found.batch, found.entry, destination, pending=where[1]
+                    found.batch,
+                    found.entry,
+                    destination,
+                    pending=where[1],
+                    exclude_name=path.name if where[1] else None,
                 )
             held = places[where].get(row_id, set())
             if turned.text in held:
@@ -3850,7 +3896,11 @@ class _Run:
                     where_cand = (id(cand.entry), True)
                     if where_cand not in places:
                         places[where_cand] = self._places(
-                            cand.batch, cand.entry, destination, pending=True
+                            cand.batch,
+                            cand.entry,
+                            destination,
+                            pending=True,
+                            exclude_name=path.name,
                         )
                     held_cand = places[where_cand].get(row_id, set())
                     if turned.text in held_cand:
@@ -3861,6 +3911,15 @@ class _Run:
                 if already_held:
                     continue
                 if blocking_cand is not None:
+                    if (
+                        not row_is_meta
+                        and blocking_cand.metadata_only
+                        and sealing
+                        and taken
+                        and row_id in taken
+                    ):
+                        taken.update(r_id for r_id in ids if r_id)
+                        return _DEFERRED
                     follow.append(dataclasses.replace(turned, found=blocking_cand, joins=False))
                 else:
                     keep.append(at)  # every uncertain row was dealt with: this version is a new row
@@ -3896,7 +3955,7 @@ class _Run:
             return path, rows, lines, ids
         followed = 0
         if follow:
-            followed = self._follow(envelope, destination, follow)
+            followed = self._follow(envelope, destination, follow, exclude_name=path.name)
         split_written: list[Path] = []
         create_split: Callable[[], tuple[Path, bool]] | None = None
         if overflow:
@@ -4092,6 +4151,8 @@ class _Run:
         envelope: Mapping[str, Any],
         destination: Sequence[Any],
         rows: Sequence[_Turned],
+        *,
+        exclude_name: str | None = None,
     ) -> int:
         """Put rows of an uncertain batch that turn up after it was listed into its copies.
 
@@ -4163,7 +4224,9 @@ class _Run:
                 # Rows already listed as copied that came a second time and got a copy again.
                 again = {turned.row_id for turned in group if turned.again}
                 grown += sum(1 for row_id in added_ids if row_id in again)
-            grown += self._park_other(m, batch, entry, envelope, destination, group)
+            grown += self._park_other(
+                m, batch, entry, envelope, destination, group, exclude_name=exclude_name
+            )
         self._count("rows_uncertain", grown)
         return grown
 
@@ -4175,6 +4238,8 @@ class _Run:
         envelope: Mapping[str, Any],
         destination: Sequence[Any],
         rows: Sequence[_Turned],
+        *,
+        exclude_name: str | None = None,
     ) -> int:
         """Write the rows whose content is in no copy yet into a file of their own.
 
@@ -4187,7 +4252,7 @@ class _Run:
         writes no second file. Returns how many rows it wrote. Raises
         ``OSError`` as ``_places`` does, or when the file cannot be written.
         """
-        held = self._places(batch, entry, destination)
+        held = self._places(batch, entry, destination, exclude_name=exclude_name)
         layers: list[list[tuple[str, bytes, Any]]] = []
         layer_ids: list[set[str]] = []
         seen_texts: set[bytes] = set()
@@ -4227,7 +4292,7 @@ class _Run:
                 folder,
                 _parked_uncertain_name(part, m["job_id"], parked_at),
                 _uncertain_envelope(
-                    envelope, [row for _, _, row in layer], reason, now, m, part
+                    envelope, [row for _, _, row in layer], reason, parked_at, m, part
                 ),
             )
         self.did_work = True
@@ -4274,6 +4339,7 @@ class _Run:
         destination: Sequence[Any],
         *,
         pending: bool = True,
+        exclude_name: str | None = None,
     ) -> dict[str, set[bytes]]:
         """The rows of an uncertain batch that a copy holds now: the content of each, by id.
 
@@ -4328,7 +4394,7 @@ class _Run:
                     if env_dest is not None and tuple(env_dest[:3]) == dest_key:
                         held.append(envelope)
         for name, raw in self._resent() if pending else ():
-            if name in self.gone:
+            if name in self.gone or (exclude_name is not None and name == exclude_name):
                 continue
             envelope = _parse_object(raw)
             if envelope is None or not _authorizes_uncertain(envelope, batch, entry):
@@ -4600,11 +4666,14 @@ class _Run:
                         deferred_ids.update(dep.row_ids)
                     continue
             sealed = self._write_seal(batch)
-            if sealed is not None:
+            if sealed is _DELEGATED:
                 for dep in pending_delegates:
                     self._delegate(dep.path)
-            if sealed is not _DELEGATED:
+            elif sealed is not None:
+                self.staged_delegates = [dep.path for dep in pending_delegates]
                 return sealed
+            else:
+                return None
         return None
 
     def _due(self, files: Sequence[tuple[int, float]], after_batch: bool) -> bool:
@@ -4844,7 +4913,8 @@ class _Run:
         rest: list[Path] = []
         pending_delegates: list[_PendingDelegate] = []
         size = 0
-        blocked: set[str] = set(blocked_ids) if blocked_ids else set()
+        batch_ids: set[str] = set()
+        blocked: set[str] = blocked_ids if blocked_ids is not None else set()
         taken: set[str] = set(blocked)  # row ids in ``batch`` or skipped earlier
         for index, path in enumerate(todo):
             expected_destination = batch[0].destination if batch else None
@@ -4854,6 +4924,7 @@ class _Run:
                 expected_destination=expected_destination,
                 taken=taken,
                 blocked_ids=blocked,
+                batch_ids=batch_ids,
                 remaining_bytes=remaining_bytes,
             )
             if self.stop_sealing:
@@ -4880,6 +4951,7 @@ class _Run:
                 return batch, True, rest + [item.path] + todo[index + 1 :], pending_delegates
             batch.append(item)
             size += len(item.part)
+            batch_ids.update(ids)
             taken.update(ids)
         return batch, False, rest, pending_delegates
 
@@ -4893,6 +4965,7 @@ class _Run:
         expected_destination: tuple[str, str, str, bool, int | None] | None = None,
         taken: set[str] | None = None,
         blocked_ids: set[str] | None = None,
+        batch_ids: set[str] | None = None,
         remaining_bytes: int | None = None,
     ) -> Any:
         """Read one candidate; delegate it if a load job should not carry it.
@@ -4942,6 +5015,27 @@ class _Run:
             self._delegate(path)
             return None
         if expected_destination is not None and destination != expected_destination:
+            if taken is not None and destination[:3] == expected_destination[:3]:
+                listed = self._listed_rows()
+                lines = _lines(rows)
+                row_ids = _row_ids(destination, rows, lines)
+                pending_prefix = _outbox_batch_prefix(path.name)
+                on_purpose = "replayed_from" in envelope or "quarantined_at" in envelope
+                origin_at = self._envelope_origin(envelope)[0] if on_purpose else None
+                for row, line, row_id in zip(rows, lines, row_ids):
+                    if not row_id:
+                        continue
+                    if not self._is_loaded(
+                        row_id,
+                        line,
+                        pending_prefix,
+                        listed,
+                        row=row,
+                        on_purpose=on_purpose,
+                        envelope=envelope,
+                        origin_at=origin_at,
+                    ):
+                        taken.add(row_id)
             return _DEFERRED
         kept = self._screen(
             path,
@@ -4958,13 +5052,24 @@ class _Run:
             return None  # no row is left to send, or the next call reads the file again
         actual_path, rows, lines, ids = kept
         if not _loadable(lines):
-            if blocked_ids and any(row_id and row_id in blocked_ids for row_id in ids):
-                blocked_ids.update(row_id for row_id in ids if row_id)
+            non_empty_ids = tuple(row_id for row_id in ids if row_id)
+            if blocked_ids and any(row_id in blocked_ids for row_id in non_empty_ids):
+                blocked_ids.update(non_empty_ids)
                 if taken is not None:
-                    taken.update(row_id for row_id in ids if row_id)
+                    taken.update(non_empty_ids)
                 return _DEFERRED
-            if taken and any(row_id and row_id in taken for row_id in ids):
-                return _PendingDelegate(actual_path, tuple(row_id for row_id in ids if row_id))
+            if taken and any(
+                row_id in taken and (not batch_ids or row_id not in batch_ids)
+                for row_id in non_empty_ids
+            ):
+                taken.update(non_empty_ids)
+                return _DEFERRED
+            if batch_ids and any(row_id in batch_ids for row_id in non_empty_ids):
+                return _PendingDelegate(actual_path, non_empty_ids)
+            if taken is not None:
+                taken.update(non_empty_ids)
+            if blocked_ids is not None:
+                blocked_ids.update(non_empty_ids)
             self._delegate(actual_path)
             return None
         part = b"".join(lines)
@@ -5200,6 +5305,10 @@ class _Run:
             return "wait"
         if payload is None:
             return self._drop(m)  # sealed: no job exists under this id
+        if self.staged_delegates:
+            for dep_path in self.staged_delegates:
+                self._delegate(dep_path)
+            self.staged_delegates.clear()
         if self._backing_off(m):
             return "wait"
         if not self._origin_ok(len(m["files"])) or self._short_of_time():
@@ -5643,6 +5752,7 @@ class _Run:
 
     def _drop(self, m: Mapping[str, Any], message: str = "") -> str:
         _drop_manifest(self.dest)
+        self.staged_delegates.clear()
         self.did_work = True
         self.stop_sealing = True  # its files are sealed again on the next call
         self.dropped = True  # and that call is due now: see _finish
