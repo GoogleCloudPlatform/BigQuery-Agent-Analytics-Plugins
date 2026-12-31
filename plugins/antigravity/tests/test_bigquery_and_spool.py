@@ -589,7 +589,9 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         # Drip 1 byte every 0.15s in status line + headers + body (would take > 6s
         # if per-recv timeout were reset on each byte). Must abort well under 1.2s
         # with timeout_s=0.5!
-        def _run_drip_server(payload: bytes) -> tuple[socket.socket, int, threading.Thread]:
+        def _run_drip_server(
+            payload: bytes,
+        ) -> tuple[socket.socket, int, threading.Thread, threading.Event]:
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             srv.bind(("127.0.0.1", 0))

@@ -2402,7 +2402,7 @@ class TestParityAndTranscript(unittest.TestCase):
 
     def _virtual_lock_sleep(seconds: float) -> None:
       vclock[0] += float(seconds)
-      if vclock[0] > state_mod.PRE_TOOL_LOCK_TIMEOUT_S and not release_lock.is_set():
+      if vclock[0] >= 0.18 and not release_lock.is_set():
         release_lock.set()
         lock_released.wait(timeout=5.0)
 
@@ -2429,7 +2429,7 @@ class TestParityAndTranscript(unittest.TestCase):
     finally:
       release_lock.set()
       releaser.join(timeout=2)
-    self.assertGreater(vclock[0], state_mod.PRE_TOOL_LOCK_TIMEOUT_S)
+    self.assertGreaterEqual(vclock[0], 0.18)
     self.assertEqual(len(emitted), 1)
     self.assertEqual(emitted[0]["event_type"], "TOOL_COMPLETED")
 

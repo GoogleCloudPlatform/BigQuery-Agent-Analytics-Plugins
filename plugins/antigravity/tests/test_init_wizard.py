@@ -5721,6 +5721,7 @@ class TestInitWizard(unittest.TestCase):
                 "--json",
             ],
             env=dry_env,
+            in_process=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(os.stat(ws_tmp).st_mtime_ns, old_ns)

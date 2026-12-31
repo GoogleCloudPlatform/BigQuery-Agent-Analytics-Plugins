@@ -2171,85 +2171,85 @@ class TestLiveBqExecution(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             log_file = root / "bq_calls.jsonl"
-            ready_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            ready_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            ready_sock.bind(("127.0.0.1", 0))
-            ready_sock.listen(4)
-            ready_port = ready_sock.getsockname()[1]
-            stub_py = root / "fake_bq.py"
-            stub_py.write_text(
-                "import json, signal, socket, sys\n"
-                "from pathlib import Path\n"
-                f"log_path = Path({str(log_file)!r})\n"
-                "argv = sys.argv[1:]\n"
-                "with log_path.open('a', encoding='utf-8') as fh:\n"
-                "    fh.write(json.dumps(argv) + '\\n')\n"
-                "if 'query' in argv:\n"
-                f"    with socket.create_connection(('127.0.0.1', {ready_port}), timeout=5) as s:\n"
-                "        s.sendall(b'R')\n"
-                "    signal.pause()\n"
-                "print(json.dumps({'statistics': {'totalBytesProcessed': '0'}}))\n",
-                encoding="utf-8",
-            )
-            stub_bq = root / "fake_bq"
-            stub_bq.write_text(
-                "#!/bin/sh\n"
-                f"exec {shlex.quote(sys.executable)} -B {shlex.quote(str(stub_py))} \"$@\"\n",
-                encoding="utf-8",
-            )
-            stub_bq.chmod(0o755)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as ready_sock:
+                ready_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                ready_sock.bind(("127.0.0.1", 0))
+                ready_sock.listen(4)
+                ready_port = ready_sock.getsockname()[1]
+                stub_py = root / "fake_bq.py"
+                stub_py.write_text(
+                    "import json, signal, socket, sys\n"
+                    "from pathlib import Path\n"
+                    f"log_path = Path({str(log_file)!r})\n"
+                    "argv = sys.argv[1:]\n"
+                    "with log_path.open('a', encoding='utf-8') as fh:\n"
+                    "    fh.write(json.dumps(argv) + '\\n')\n"
+                    "if 'query' in argv:\n"
+                    f"    with socket.create_connection(('127.0.0.1', {ready_port}), timeout=5) as s:\n"
+                    "        s.sendall(b'R')\n"
+                    "    signal.pause()\n"
+                    "print(json.dumps({'statistics': {'totalBytesProcessed': '0'}}))\n",
+                    encoding="utf-8",
+                )
+                stub_bq = root / "fake_bq"
+                stub_bq.write_text(
+                    "#!/bin/sh\n"
+                    f"exec {shlex.quote(sys.executable)} -B {shlex.quote(str(stub_py))} \"$@\"\n",
+                    encoding="utf-8",
+                )
+                stub_bq.chmod(0o755)
 
-            proc = subprocess.Popen(
-                [
-                    bash_bin,
-                    "-c",
-                    'exec "$1" -B "$2" --project demo-proj --sql-dir "$3" '
-                    '--bootstrap-ephemeral --split-datasets --bq-bin "$4" --json',
-                    "_",
-                    sys.executable,
-                    str(_CLI_PATH),
-                    str(_SQL_DIR),
-                    str(stub_bq),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
+                proc = subprocess.Popen(
+                    [
+                        bash_bin,
+                        "-c",
+                        'exec "$1" -B "$2" --project demo-proj --sql-dir "$3" '
+                        '--bootstrap-ephemeral --split-datasets --bq-bin "$4" --json',
+                        "_",
+                        sys.executable,
+                        str(_CLI_PATH),
+                        str(_SQL_DIR),
+                        str(stub_bq),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
 
-            def _watch_early_exit() -> None:
-                proc.wait()
+                def _watch_early_exit() -> None:
+                    proc.wait()
+                    try:
+                        with socket.create_connection(("127.0.0.1", ready_port), timeout=1.0) as s:
+                            s.sendall(b"X")
+                    except OSError:
+                        pass
+
+                watcher = threading.Thread(target=_watch_early_exit, daemon=True)
+                watcher.start()
                 try:
-                    with socket.create_connection(("127.0.0.1", ready_port), timeout=1.0) as s:
-                        s.sendall(b"X")
-                except OSError:
-                    pass
+                    ready_sock.settimeout(10.0)
+                    try:
+                        conn, _ = ready_sock.accept()
+                    except (socket.timeout, TimeoutError):
+                        self.fail("Timed out waiting for stub bq query to start")
+                    with conn:
+                        conn.settimeout(2.0)
+                        tag = conn.recv(1)
+                    if tag != b"R":
+                        stdout, stderr = proc.communicate(timeout=5)
+                        self.fail(
+                            f"Process exited before query started (rc={proc.returncode}): "
+                            f"stdout={stdout!r} stderr={stderr!r}"
+                        )
 
-            watcher = threading.Thread(target=_watch_early_exit, daemon=True)
-            watcher.start()
-            try:
-                ready_sock.settimeout(10.0)
-                try:
-                    conn, _ = ready_sock.accept()
-                except TimeoutError:
-                    self.fail("Timed out waiting for stub bq query to start")
-                with conn:
-                    conn.settimeout(2.0)
-                    tag = conn.recv(1)
-                if tag != b"R":
-                    stdout, stderr = proc.communicate(timeout=5)
-                    self.fail(
-                        f"Process exited before query started (rc={proc.returncode}): "
-                        f"stdout={stdout!r} stderr={stderr!r}"
-                    )
-
-                proc.terminate()
-                stdout, stderr = proc.communicate(timeout=15)
-            finally:
-                ready_sock.close()
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                watcher.join(timeout=2.0)
+                    proc.terminate()
+                    stdout, stderr = proc.communicate(timeout=15)
+                finally:
+                    ready_sock.close()
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    watcher.join(timeout=2.0)
 
             self.assertEqual(
                 proc.returncode,

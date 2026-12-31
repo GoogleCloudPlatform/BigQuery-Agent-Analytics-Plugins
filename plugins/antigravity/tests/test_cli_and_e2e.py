@@ -14016,6 +14016,7 @@ class CliAndE2ETests(unittest.TestCase):
                         "USERPROFILE": "",
                         "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
                     },
+                    in_process=False,
                 )
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 parsed = json.loads(proc.stdout)

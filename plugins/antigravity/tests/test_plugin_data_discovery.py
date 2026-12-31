@@ -2062,35 +2062,48 @@ class PluginDataDiscoveryTest(unittest.TestCase):
 
         def _virtual_status_sleep(seconds: float) -> None:
             vclock[0] += float(seconds)
-            if vclock[0] > drainer._LOCKED_STATUS_LOCK_WAIT_S and not release_status_lock.is_set():
+            if vclock[0] >= 0.35 and not release_status_lock.is_set():
                 release_status_lock.set()
                 status_lock_released.wait(timeout=5.0)
 
         virtual_time = types.SimpleNamespace(
             monotonic=lambda: vclock[0], time=time.time, sleep=_virtual_status_sleep
         )
+        lock_outcomes: list[bool] = []
+        orig_acquire_status_lock = drainer._acquire_status_lock
+
+        @contextlib.contextmanager
+        def _spy_status_lock(*args: Any, **kwargs: Any):
+            with orig_acquire_status_lock(*args, **kwargs) as got:
+                lock_outcomes.append(bool(got))
+                yield got
+
         try:
             with mock.patch.object(drainer, "time", virtual_time):
-                with drainer.acquire_dest_lock(dest, wait_s=0.0) as lease_wait:
-                    self.assertTrue(lease_wait)
-                    wrote_wait = drainer._persist_drain_status(
-                        dest,
-                        {
-                            "outcome": "ok",
-                            "rows_sent": 9,
-                            "rows_dead_lettered": 0,
-                            "files_drained": 1,
-                            "files_retried": 0,
-                            "pending_remaining": 0,
-                            "pending_count_complete": True,
-                            "scan_timed_out": False,
-                            "last_error": None,
-                        },
-                        dest_lock_release=lease_wait.release,
-                    )
-                    self.assertTrue(wrote_wait)
-                    self.assertTrue(lease_wait.released)
-            self.assertGreater(vclock[0], drainer._LOCKED_STATUS_LOCK_WAIT_S)
+                with mock.patch.object(
+                    drainer, "_acquire_status_lock", side_effect=_spy_status_lock
+                ):
+                    with drainer.acquire_dest_lock(dest, wait_s=0.0) as lease_wait:
+                        self.assertTrue(lease_wait)
+                        wrote_wait = drainer._persist_drain_status(
+                            dest,
+                            {
+                                "outcome": "ok",
+                                "rows_sent": 9,
+                                "rows_dead_lettered": 0,
+                                "files_drained": 1,
+                                "files_retried": 0,
+                                "pending_remaining": 0,
+                                "pending_count_complete": True,
+                                "scan_timed_out": False,
+                                "last_error": None,
+                            },
+                            dest_lock_release=lease_wait.release,
+                        )
+                        self.assertTrue(wrote_wait)
+                        self.assertTrue(lease_wait.released)
+            self.assertEqual(lock_outcomes, [True])
+            self.assertGreaterEqual(vclock[0], 0.35)
         finally:
             release_status_lock.set()
             t_hold.join(timeout=5.0)
