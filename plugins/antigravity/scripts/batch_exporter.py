@@ -618,6 +618,7 @@ class _ListedRows:
     loaded_legacy_prefixes: dict[str, set[str]] = dataclasses.field(default_factory=dict)
     loaded_non_meta_struct_digests: dict[str, set[str]] = dataclasses.field(default_factory=dict)
     loaded_non_meta_without_struct: set[str] = dataclasses.field(default_factory=set)
+    loaded_metadata_only_from_replay: set[str] = dataclasses.field(default_factory=set)
 
 
 def _is_int(value: Any) -> bool:
@@ -2127,7 +2128,19 @@ def _shed_published(claim: Path, published: Path) -> bool:
     if not left and not mine.get("pending_dead_letters"):
         os.unlink(str(claim))
         return True
-    _spool._write_bytes_atomic(claim.parent, claim.name, _envelope_bytes(dict(mine, rows=left)))
+    payload = _envelope_bytes(dict(mine, rows=left))
+    stem = hashlib.sha256(claim.name.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    staged: Path | None = _spool._stage_bytes_temp(claim.parent, stem, payload)
+    try:
+        os.replace(str(staged), str(claim))
+        staged = None
+        _spool._fsync_dir(claim.parent)
+    finally:
+        if staged is not None:
+            try:
+                os.unlink(str(staged))
+            except OSError:
+                pass
     return False
 
 
@@ -3289,6 +3302,7 @@ class _Run:
             loaded_non_meta_without_struct: set[str] = set()
             loaded_metadata_only: set[str] = set()
             loaded_metadata_only_pos: dict[str, tuple[float, int]] = {}
+            loaded_metadata_only_from_replay: set[str] = set()
             loaded_non_metadata_only_pos: dict[str, tuple[float, int]] = {}
             aside_origin_seq: dict[tuple[str, str, float], int] = {}
             ended_uncertain_pos: dict[str, dict[str, tuple[float, int, bool]]] = {}
@@ -3347,6 +3361,10 @@ class _Run:
                                     prev_pos = loaded_metadata_only_pos.get(mid)
                                     if prev_pos is None or pos > prev_pos:
                                         loaded_metadata_only_pos[mid] = pos
+                                        if has_origin:
+                                            loaded_metadata_only_from_replay.add(mid)
+                                        else:
+                                            loaded_metadata_only_from_replay.discard(mid)
                         for idx, row_id in enumerate(ids):
                             if entry_digests is None:
                                 loaded_any.add(row_id)
@@ -3374,6 +3392,10 @@ class _Run:
                                     prev_pos = loaded_metadata_only_pos.get(row_id)
                                     if prev_pos is None or pos > prev_pos:
                                         loaded_metadata_only_pos[row_id] = pos
+                                        if has_origin:
+                                            loaded_metadata_only_from_replay.add(row_id)
+                                        else:
+                                            loaded_metadata_only_from_replay.discard(row_id)
                                     meta_prefixes = loaded_meta_prefixes.setdefault(row_id, set())
                                     if entry_prefix is not None:
                                         meta_prefixes.add(entry_prefix)
@@ -3540,6 +3562,7 @@ class _Run:
                 loaded_legacy_prefixes=loaded_legacy_prefixes,
                 loaded_non_meta_struct_digests=loaded_non_meta_struct_digests,
                 loaded_non_meta_without_struct=loaded_non_meta_without_struct,
+                loaded_metadata_only_from_replay=loaded_metadata_only_from_replay,
             )
         return self.ended_rows
 
@@ -3632,19 +3655,30 @@ class _Run:
                             if _is_finite(found_origin)
                             else found_completed_at
                         )
-                        if (
-                            quarantined_at is None
-                            or cross_mode_at is None
-                            or quarantined_at > cross_mode_at
-                            or (
-                                quarantined_at == cross_mode_at
-                                and (
-                                    found_at > cross_mode_at
-                                    or (
-                                        found_at == cross_mode_at
-                                        and (
-                                            cross_mode_seq is None
-                                            or found.origin_seq > cross_mode_seq
+                        if cross_mode_at is None or (
+                            (
+                                found_at > cross_mode_at
+                                or (
+                                    found_at == cross_mode_at
+                                    and (
+                                        cross_mode_seq is None
+                                        or found.origin_seq > cross_mode_seq
+                                    )
+                                )
+                            )
+                            if quarantined_at is None
+                            else (
+                                quarantined_at > cross_mode_at
+                                or (
+                                    quarantined_at == cross_mode_at
+                                    and (
+                                        found_at > cross_mode_at
+                                        or (
+                                            found_at == cross_mode_at
+                                            and (
+                                                cross_mode_seq is None
+                                                or found.origin_seq > cross_mode_seq
+                                            )
                                         )
                                     )
                                 )
@@ -3868,7 +3902,7 @@ class _Run:
                 return False
             post_load_quarantined = quarantined_at is not None and (
                 quarantined_at > meta_at
-                if matched_pre_switch_dl
+                if (matched_pre_switch_dl or row_id in listed.loaded_metadata_only_from_replay)
                 else quarantined_at >= meta_at
             )
             on_purpose_allowed = (
@@ -5290,6 +5324,17 @@ class _Run:
                 set[tuple[tuple[str, str, str], str]],
             ]
         ] = []
+        def _meta_order_key(
+            origin_at: float | None, origin_seq: int
+        ) -> tuple[float, int, int] | None:
+            if origin_at is None:
+                return None
+            return (
+                origin_at,
+                1 if origin_seq < 0 else 0,
+                0 if origin_seq < 0 else origin_seq,
+            )
+
         # Downgrade comparison keys are 3-tuples ``(origin_at, unseq_rank, seq)``.
         # Unsequenced external ``metadata_only`` replays (``origin_seq < 0``) get
         # ``unseq_rank = 1`` so same-tick ambiguity with sequenced load-job dead-letters
@@ -5328,15 +5373,7 @@ class _Run:
             entry_idx = len(entries)
             seen_meta_rows: set[tuple[tuple[str, str, str], str]] = set()
             row_infos: list[tuple[tuple[str, str, str], str, bool, bool]] = []
-            meta_key = (
-                (
-                    origin_at,
-                    1 if origin_seq < 0 else 0,
-                    0 if origin_seq < 0 else origin_seq,
-                )
-                if origin_at is not None
-                else None
-            )
+            meta_key = _meta_order_key(origin_at, origin_seq)
             for row, line, row_id in zip(rows, lines, ids):
                 if not row_id:
                     continue
@@ -5394,15 +5431,7 @@ class _Run:
             own_key = (
                 (origin_at, 0, origin_seq) if origin_at is not None else (-math.inf, 0, -1)
             )
-            own_meta_key = (
-                (
-                    origin_at,
-                    1 if origin_seq < 0 else 0,
-                    0 if origin_seq < 0 else origin_seq,
-                )
-                if origin_at is not None
-                else None
-            )
+            own_meta_key = _meta_order_key(origin_at, origin_seq)
             seen_consumer_rows: set[tuple[tuple[str, str, str], str]] = set()
             for dest_table, row_id, is_meta, authorizes_active_uncertain in row_infos:
                 if is_meta or authorizes_active_uncertain:
@@ -5472,13 +5501,81 @@ class _Run:
                         elif not emitted[nxt]:
                             heapq.heappush(heap, (priorities[nxt], nxt))
 
+        def _pick_source_scc_node() -> int:
+            """Pick the highest-priority real node in a source SCC of the remaining graph."""
+            active: set[int] = {idx for idx in range(n) if not emitted[idx]}
+            active.update(vid for vid in range(n, len(adj)) if in_deg[vid] > 0)
+            index_of: dict[int, int] = {}
+            lowlink: dict[int, int] = {}
+            on_stack: set[int] = set()
+            tarjan_stack: list[int] = []
+            comp_of: dict[int, int] = {}
+            next_index = 0
+            num_comps = 0
+
+            for start in sorted(active):
+                if start in index_of:
+                    continue
+                index_of[start] = lowlink[start] = next_index
+                next_index += 1
+                tarjan_stack.append(start)
+                on_stack.add(start)
+                call_stack: list[tuple[int, int]] = [(start, 0)]
+                while call_stack:
+                    u, edge_i = call_stack[-1]
+                    neighbors = adj[u]
+                    if edge_i < len(neighbors):
+                        call_stack[-1] = (u, edge_i + 1)
+                        w = neighbors[edge_i]
+                        if w not in active:
+                            continue
+                        if w not in index_of:
+                            index_of[w] = lowlink[w] = next_index
+                            next_index += 1
+                            tarjan_stack.append(w)
+                            on_stack.add(w)
+                            call_stack.append((w, 0))
+                        elif w in on_stack and index_of[w] < lowlink[u]:
+                            lowlink[u] = index_of[w]
+                    else:
+                        call_stack.pop()
+                        if call_stack:
+                            parent = call_stack[-1][0]
+                            if lowlink[u] < lowlink[parent]:
+                                lowlink[parent] = lowlink[u]
+                        if lowlink[u] == index_of[u]:
+                            while True:
+                                member = tarjan_stack.pop()
+                                on_stack.remove(member)
+                                comp_of[member] = num_comps
+                                if member == u:
+                                    break
+                            num_comps += 1
+
+            has_incoming = [False] * num_comps
+            for u in active:
+                cu = comp_of[u]
+                for w in adj[u]:
+                    if w in active:
+                        cw = comp_of[w]
+                        if cw != cu:
+                            has_incoming[cw] = True
+
+            source_real = [
+                idx
+                for idx in range(n)
+                if not emitted[idx] and not has_incoming[comp_of[idx]]
+            ]
+            candidates = (
+                source_real if source_real else [idx for idx in range(n) if not emitted[idx]]
+            )
+            return min(candidates, key=lambda idx: priorities[idx])
+
         while len(ordered_indices) < n:
             if not heap:
-                # Defensive cycle breaker: pick the earliest unemitted real node.
-                remaining = min(
-                    (idx for idx in range(n) if not emitted[idx]),
-                    key=lambda idx: priorities[idx],
-                )
+                # Defensive cycle breaker: pick the earliest real node inside a source SCC
+                # so downstream pre-downgrade leaves never jump ahead of an upstream cycle.
+                remaining = _pick_source_scc_node()
                 heapq.heappush(heap, (priorities[remaining], remaining))
             _prio, idx = heapq.heappop(heap)
             if emitted[idx]:
@@ -5712,11 +5809,15 @@ class _Run:
             lines = _lines(rows)
             ids = _row_ids(destination, rows, lines)
             dest_table = (str(destination[0]), str(destination[1]), str(destination[2]))
+            expected_digest = self.delegated_digests.get(name)
+            digest_matched = (
+                expected_digest is not None
+                and hashlib.sha256(raw).hexdigest() == expected_digest
+            )
             if released and any(
                 row_id and (dest_table, row_id, _row_text(row, line)) in released
                 for row, line, row_id in zip(rows, lines, ids)
             ):
-                had_digest = name in self.delegated_digests
                 kept = self._screen(
                     path, raw, envelope, destination, sealing=False, delegated_texts=released
                 )
@@ -5726,16 +5827,18 @@ class _Run:
                         updated_waits.add(name)
                     continue
                 actual_path, kept_rows, kept_lines, kept_ids = kept
-                if actual_path.name != name:
+                if actual_path.name != name or not digest_matched:
                     self.delegated_digests.pop(name, None)
-                if had_digest:
+                if digest_matched:
                     final_raw = _envelope_bytes(
                         _with_filename_origin(envelope, path.name, kept_rows)
                     )
                     self.delegated_digests[actual_path.name] = hashlib.sha256(
                         final_raw
                     ).hexdigest()
-                if kept_rows:
+                if kept_rows and (
+                    digest_matched or (expected_digest is None and not manifest_held)
+                ):
                     released.update(
                         (dest_table, row_id, _row_text(row, line))
                         for row, line, row_id in zip(kept_rows, kept_lines, kept_ids)
@@ -5745,17 +5848,17 @@ class _Run:
                     seen_delegate.add(actual_path.name)
                     kept_delegate.append(actual_path)
                 continue
-            expected_digest = self.delegated_digests.get(name)
-            if not self.ended or (
-                expected_digest is not None
-                and hashlib.sha256(raw).hexdigest() == expected_digest
+            if not digest_matched:
+                self.delegated_digests.pop(name, None)
+            if digest_matched or (
+                expected_digest is None and not self.ended and not manifest_held
             ):
                 released.update(
                     (dest_table, row_id, _row_text(row, line))
                     for row, line, row_id in zip(rows, lines, ids)
                     if row_id
                 )
-            else:
+            elif expected_digest is None and not manifest_held:
                 released.update(
                     self._live_delegated_texts(
                         path, envelope, destination, rows=rows, lines=lines, ids=ids

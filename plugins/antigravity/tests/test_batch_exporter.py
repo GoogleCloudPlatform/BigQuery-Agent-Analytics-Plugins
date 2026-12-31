@@ -17320,7 +17320,10 @@ class ChangedContentTest(_ExporterTestBase):
                 got = [(r.get("event_id"), r.get("content")) for r in self.server.table]
             self.assertEqual(got, [("ev-chain-B", None), ("ev-chain-A", None)])
 
-        # Mutual same-tick cross-row pair: must terminate cleanly and preserve all rows.
+        # Mutual same-tick cross-row pair: must terminate cleanly; once the first
+        # file loads its metadata_only row at t0, the second file's same-tick full
+        # copy for that same row fails closed toward privacy while both metadata_only
+        # rows load cleanly.
         with self.subTest(case="mutual_same_tick_cross_row_deterministic"):
             self._fresh()
             self.server.reply_done = True
@@ -17333,11 +17336,17 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertEqual(self._pending_names(), [])
             with self.server.lock:
                 got = [(r.get("event_id"), r.get("content")) for r in self.server.table]
-            self.assertEqual(len(got), 4)
+            self.assertEqual(len(got), 3)
             self.assertIn(("ev-chain-A", None), got)
-            self.assertIn(("ev-chain-A", {"text": "A_SECRET"}), got)
             self.assertIn(("ev-chain-B", None), got)
-            self.assertIn(("ev-chain-B", {"text": "B_SECRET"}), got)
+            self.assertEqual(
+                sum(
+                    1
+                    for item in (("ev-chain-A", {"text": "A_SECRET"}), ("ev-chain-B", {"text": "B_SECRET"}))
+                    if item in got
+                ),
+                1,
+            )
 
         # Scaling: N=500 dense same-row replays x E=2000 ended dead_letter batches must
         # run in linearithmic time with zero O(V^2) or O(R*E) blowup.
@@ -21913,13 +21922,17 @@ class ChangedContentTest(_ExporterTestBase):
 
     def test_tight_name_max_enametoolong_in_move_aside_and_give_back(self) -> None:
         """Tight POSIX NAME_MAX (143 B) ENAMETOOLONG falls back in _move_aside and _give_back."""
+        real_open = os.open
         real_replace = os.replace
         real_link = os.link
         real_rename = os.rename
 
         def _check_name_max(dst: Any, limit: int) -> None:
+            if not isinstance(dst, (str, bytes, os.PathLike)):
+                return
             name = os.path.basename(os.fspath(dst))
-            if len(name.encode("utf-8", "surrogatepass")) > limit:
+            raw_name = name if isinstance(name, bytes) else name.encode("utf-8", "surrogatepass")
+            if len(raw_name) > limit:
                 raise OSError(errno.ENAMETOOLONG, "File name too long", os.fspath(dst))
 
         with self.subTest(case="rewrite_queue_unblocked_under_143_byte_name_max"):
@@ -21931,6 +21944,10 @@ class ChangedContentTest(_ExporterTestBase):
             innocent = _row("ev-innocent", content=json.dumps({"text": "INNOCENT"}))
             self._envelope(long_name, [v1, v2])
             self._envelope("99_innocent.json", [innocent])
+
+            def capped_open(path: Any, *args: Any, **kwargs: Any) -> int:
+                _check_name_max(path, 143)
+                return real_open(path, *args, **kwargs)
 
             def capped_replace(src: Any, dst: Any) -> None:
                 _check_name_max(dst, 143)
@@ -21945,6 +21962,7 @@ class ChangedContentTest(_ExporterTestBase):
                 real_rename(src, dst)
 
             with (
+                mock.patch.object(os, "open", side_effect=capped_open),
                 mock.patch.object(os, "replace", side_effect=capped_replace),
                 mock.patch.object(os, "link", side_effect=capped_link),
                 mock.patch.object(os, "rename", side_effect=capped_rename),
@@ -21956,6 +21974,54 @@ class ChangedContentTest(_ExporterTestBase):
                     sorted(r["content"]["text"] for r in self.server.table),
                     ["INNOCENT", "LONG_V1", "LONG_V2"],
                 )
+
+        with self.subTest(case="shed_published_uses_hashed_temp_under_143_byte_name_max"):
+            self._fresh()
+            # 110 B pending file -> 139 B claim; an unhashed .<claim>.<pid>.<hex>.tmp would exceed 143 B.
+            long_name = "a" * 105 + ".json"
+            r1 = _row("ev-shed-nmax-1", content=json.dumps({"text": "SHED_OVERLAP"}))
+            r2 = _row("ev-shed-nmax-2", content=json.dumps({"text": "SHED_REMAIN"}))
+            self._envelope(long_name, [r1, r2])
+
+            def capped_open(path: Any, *args: Any, **kwargs: Any) -> int:
+                _check_name_max(path, 143)
+                return real_open(path, *args, **kwargs)
+
+            def capped_replace(src: Any, dst: Any) -> None:
+                _check_name_max(dst, 143)
+                real_replace(src, dst)
+
+            def capped_link(src: Any, dst: Any) -> None:
+                _check_name_max(dst, 143)
+                real_link(src, dst)
+
+            def capped_rename(src: Any, dst: Any) -> None:
+                _check_name_max(dst, 143)
+                real_rename(src, dst)
+
+            with (
+                mock.patch.object(os, "open", side_effect=capped_open),
+                mock.patch.object(os, "replace", side_effect=capped_replace),
+                mock.patch.object(os, "link", side_effect=capped_link),
+                mock.patch.object(os, "rename", side_effect=capped_rename),
+            ):
+                claim = batch_exporter._move_aside(self.dest, long_name)
+                self.assertIsNotNone(claim)
+                assert claim is not None
+                self.assertLessEqual(len(claim.name.encode("utf-8")), 143)
+                # Concurrent partial-overlap write under long_name forces _shed_published rewrite.
+                concurrent = self._envelope(long_name, [r1])
+                concurrent_bytes = concurrent.read_bytes()
+                restored = batch_exporter._give_back(claim, long_name)
+            self.assertFalse(claim.exists())
+            self.assertTrue(restored.exists())
+            self.assertNotEqual(restored.name, long_name)
+            self.assertEqual(concurrent.read_bytes(), concurrent_bytes)
+            restored_env = json.loads(restored.read_text(encoding="utf-8"))
+            self.assertEqual(
+                [json.loads(r["content"])["text"] for r in restored_env["rows"]],
+                ["SHED_REMAIN"],
+            )
 
         with self.subTest(case="move_aside_ascii_utf8_and_cleanup_tag_fallbacks"):
             self._fresh()
@@ -22547,6 +22613,44 @@ class ChangedContentTest(_ExporterTestBase):
             )
             res = self._run(enabled=False, force=True)
             self.assertEqual(res.delegate, (p_meta, p_full))
+            # In load_job mode (enabled=True), loading the external metadata_only replay first
+            # must also suppress the same-tick external full replay (no full leak).
+            self.server.reply_done = True
+            self.clock.wall = t0 + 10.0
+            self.assertEqual(self._run(force=True), _DONE)
+            with self.server.lock:
+                a_contents = [
+                    r.get("content") for r in self.server.table if r["event_id"] == "ev-ord-a"
+                ]
+            self.assertEqual(a_contents, [None])
+
+            # Superseding a replay-loaded metadata_only row with a newer live (non-replay)
+            # metadata_only load clears replay provenance so a same-tick post-load full
+            # quarantine at the live load's timestamp still loads.
+            self.clock.wall = t0 + 20.0
+            meta_a_live = _row(
+                "ev-ord-a",
+                content=None,
+                attributes=json.dumps(
+                    {"model": "test-model", "privacy_mode": "metadata_only", "rev": "live"}
+                ),
+            )
+            self._envelope("02_live_meta.json", [meta_a_live])
+            self.assertEqual(self._run(force=True), _DONE)
+            t_live = t0 + 20.0
+            t_live_ns = int(t_live * 1_000_000_000)
+            self._envelope(
+                "03_post_live_full.json",
+                [full_a],
+                replayed_from=f"dl-{t_live_ns:020d}-1-00000003.json",
+                quarantined_at=t_live,
+            )
+            self.assertEqual(self._run(force=True), _DONE)
+            with self.server.lock:
+                a_contents_after = [
+                    r.get("content") for r in self.server.table if r["event_id"] == "ev-ord-a"
+                ]
+            self.assertEqual(a_contents_after, [None, None, {"text": "TOP_SECRET_A"}])
 
         with self.subTest(case="same_file_mixed_meta_and_full_no_self_cycle"):
             self._fresh()
@@ -22566,6 +22670,326 @@ class ChangedContentTest(_ExporterTestBase):
             )
             res = self._run(enabled=False, force=True)
             self.assertEqual(res.delegate, (p_both, p_old))
+
+        with self.subTest(case="same_tick_cycle_source_scc_precedes_older_full_leaf"):
+            t_old = 900.0
+            t_old_ns = int(t_old * 1_000_000_000)
+            # 1. load_job mode (enabled=True): U <-> V cycle at t=1000 blocks older W at t=900.
+            self._fresh()
+            self.server.reply_done = True
+            self._envelope(
+                "99_old_full_a.json",
+                [full_a],
+                replayed_from=f"dl-{t_old_ns:020d}-1-00000001.json",
+                quarantined_at=t_old,
+            )
+            self._envelope(
+                "01_u.json",
+                [meta_a, full_b],
+                replayed_from=f"dl-{t0_ns:020d}-1-00000002.json",
+                quarantined_at=t0,
+            )
+            self._envelope(
+                "02_v.json",
+                [meta_b, full_a],
+                replayed_from=f"dl-{t0_ns:020d}-1-00000003.json",
+                quarantined_at=t0,
+            )
+            self.clock.wall = t0 + 10.0
+            self.assertEqual(self._run(force=True), _DONE)
+            with self.server.lock:
+                a_contents = [
+                    r.get("content") for r in self.server.table if r["event_id"] == "ev-ord-a"
+                ]
+            self.assertEqual(a_contents, [None])
+
+            # 2. downgrade_only=True (enabled=False): W has lowest slot_idx=0, yet U in the
+            #    source SCC must still precede W so older full_a never delegates ahead of meta_a.
+            self._fresh()
+            w0 = self._envelope(
+                "00_old_full_a.json",
+                [full_a],
+                replayed_from=f"dl-{t_old_ns:020d}-1-00000001.json",
+                quarantined_at=t_old,
+            )
+            u0 = self._envelope(
+                "01_u.json",
+                [meta_a, full_b],
+                replayed_from=f"dl-{t0_ns:020d}-1-00000002.json",
+                quarantined_at=t0,
+            )
+            v0 = self._envelope(
+                "02_v.json",
+                [meta_b, full_a],
+                replayed_from=f"dl-{t0_ns:020d}-1-00000003.json",
+                quarantined_at=t0,
+            )
+            res_deg = self._run(enabled=False, force=True)
+            self.assertLess(res_deg.delegate.index(u0), res_deg.delegate.index(w0))
+            self.assertEqual(set(res_deg.delegate), {w0, u0, v0})
+
+        with self.subTest(case="legacy_untimestamped_lu_replayed_via_spool_while_uncertain_active"):
+            full_v1 = _row(
+                "ev-lu-act",
+                content=json.dumps({"text": "UNC_V1"}),
+                attributes=full_attrs,
+            )
+            full_v2 = _row(
+                "ev-lu-act",
+                content=json.dumps({"text": "PARKED_SECRET_V2"}),
+                attributes=full_attrs,
+            )
+            meta_c = _row("ev-lu-act", content=None, attributes=meta_attrs)
+
+            # 1. Pre-downgrade active uncertain + metadata_only loaded afterwards +
+            #    spool.replay_dead_letters on legacy lu-<32hex>: full_v2 suppressed.
+            self._fresh()
+            self.clock.wall = 900.0
+            self._end_uncertain(self._envelope("00_unc.json", [full_v1]))
+            unc_batch = self._record()["batches"][-1]
+            unc_job_id = unc_batch["job_id"]
+            unc_completed_at = float(unc_batch["completed_at"])
+            self.clock.wall = unc_completed_at + 100.0
+            self.server.reply_done = True
+            self._envelope(
+                "01_meta_down.json",
+                [meta_c],
+                replayed_from="dl-external-meta.json",
+                replayed_job_ids=[unc_job_id],
+            )
+            self.assertEqual(self._run(force=True), _DONE)
+            dl_dir = spool.dead_letter_dir(self.dest)
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            (dl_dir / f"lu-{'a' * 32}.json").write_bytes(
+                json.dumps(
+                    dict(
+                        self._envelope_dict([full_v2]),
+                        quarantined_at=unc_completed_at + 50.0,
+                        job_id=unc_job_id,
+                    )
+                ).encode("utf-8")
+            )
+            self.clock.wall = unc_completed_at + 150.0
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 1)
+            with self.server.lock:
+                self.assertEqual(
+                    [r.get("content") for r in self.server.table if r["event_id"] == "ev-lu-act"],
+                    [None],
+                )
+
+            # 2. Post-downgrade active uncertain AFTER metadata_only loaded:
+            #    spool.replay_dead_letters on legacy lu-<32hex> STILL loads full_v2.
+            self._fresh()
+            self.clock.wall = 1000.0
+            self.server.reply_done = True
+            self._envelope("00_meta_first.json", [meta_c])
+            self.assertEqual(self._run(force=True), _DONE)
+            self.clock.wall = 1050.0
+            self._end_uncertain(
+                self._envelope(
+                    "01_post_unc.json",
+                    [full_v1],
+                    replayed_from="dl-post-switch.json",
+                    quarantined_at=1050.0,
+                )
+            )
+            post_unc_batch = self._record()["batches"][-1]
+            post_unc_job_id = post_unc_batch["job_id"]
+            post_unc_completed_at = float(post_unc_batch["completed_at"])
+            dl_dir = spool.dead_letter_dir(self.dest)
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            (dl_dir / f"lu-{'b' * 32}.json").write_bytes(
+                json.dumps(
+                    dict(
+                        self._envelope_dict([full_v2]),
+                        quarantined_at=post_unc_completed_at + 10.0,
+                        job_id=post_unc_job_id,
+                    )
+                ).encode("utf-8")
+            )
+            self.clock.wall = post_unc_completed_at + 50.0
+            self.server.reply_done = True
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            self.assertEqual(self._run(force=True), _DONE)
+            with self.server.lock:
+                self.assertEqual(
+                    [r.get("content") for r in self.server.table if r["event_id"] == "ev-lu-act"],
+                    [None, {"text": "PARKED_SECRET_V2"}],
+                )
+
+            # 3. Directly pin active-uncertain _authorizes_uncertain timestamp comparison
+            #    when quarantined_at is None (without relying on ended_uncertain_pos fallback).
+            full_v2_line = batch_exporter._lines([full_v2])[0]
+            assert full_v2_line is not None
+            dest_tuple = (
+                _DESTINATION["project"],
+                _DESTINATION["dataset"],
+                _DESTINATION["table"],
+            )
+            full_v2_row_id = batch_exporter._row_ids(dest_tuple, [full_v2], [full_v2_line])[0]
+            active_aside = batch_exporter._Aside(
+                batch={"outcome": "uncertain", "job_id": "job-post", "completed_at": 1050.0},
+                entry={"name": "01_post_unc.json", "rows_sha256": "deadbeef", "row_ids": full_v2_row_id},
+                late=False,
+                digests=frozenset({"0000000000000000"}),
+                prefix=None,
+                origin_seq=2,
+            )
+            isolated_listed = batch_exporter._ListedRows(
+                loaded_any=set(),
+                loaded_digests={},
+                loaded_prefixes={},
+                aside={full_v2_row_id: [active_aside]},
+            )
+            lu_env = {"replayed_from": f"lu-{'c' * 32}.json", "replayed_job_ids": ["job-post"]}
+            self.assertEqual(
+                batch_exporter._Run._matches_cross_privacy_aside(
+                    full_v2_row_id,
+                    full_v2_line,
+                    None,
+                    lu_env,
+                    isolated_listed,
+                    cross_mode_at=1000.0,
+                    cross_mode_seq=1,
+                    quarantined_at=None,
+                    row=full_v2,
+                ),
+                (True, False),
+            )
+            self.assertEqual(
+                batch_exporter._Run._matches_cross_privacy_aside(
+                    full_v2_row_id,
+                    full_v2_line,
+                    None,
+                    lu_env,
+                    isolated_listed,
+                    cross_mode_at=1100.0,
+                    cross_mode_seq=3,
+                    quarantined_at=None,
+                    row=full_v2,
+                ),
+                (False, True),
+            )
+
+    def test_shed_delegated_duplicates_concurrent_overwrite_never_forges_digest(
+        self,
+    ) -> None:
+        """Concurrently overwritten delegated files never forge digests or shed siblings."""
+        row_x = _row("ev-cd-x", content=json.dumps({"text": "DUP_X"}))
+        row_y = _row("ev-cd-y", content=json.dumps({"text": "SAFE_Y"}))
+        row_w = _row("ev-cd-w", content=json.dumps({"text": "SIBLING_W"}))
+        row_z = _row("ev-cd-z", content=json.dumps({"text": "IN_FLIGHT_Z"}))
+
+        with self.subTest(case="shed_branch_concurrent_overwrite_with_in_flight_row"):
+            self._fresh()
+            self.server.reply_done = False
+            self.server.running_gets = 999
+            f_d1 = self._envelope("01_d1.json", [row_x], attempts=1)
+            f_d2 = self._envelope("02_d2.json", [row_x, row_y], attempts=1)
+            f_d3 = self._envelope("03_d3.json", [row_w], attempts=1)
+            self._envelope("04_load.json", [row_z], attempts=0)
+
+            orig_shed = batch_exporter._Run._shed_delegated_duplicates
+
+            def race_shed(
+                runner: Any,
+                delegate: Any,
+                manifest_held: Any,
+                waits: Any,
+                *,
+                everything: bool = False,
+            ) -> Any:
+                self._envelope("02_d2.json", [row_x, row_w, row_z], attempts=1)
+                return orig_shed(
+                    runner, delegate, manifest_held, waits, everything=everything
+                )
+
+            with mock.patch.object(
+                batch_exporter._Run, "_shed_delegated_duplicates", race_shed
+            ):
+                res = self._run(force=True)
+
+            self.assertIn(f_d1, res.delegate)
+            self.assertIn(f_d2, res.delegate)
+            self.assertIn(f_d3, res.delegate)
+            self.assertNotIn(f_d2.name, res.delegated_digests)
+            self.assertTrue(f_d3.exists())
+            d3_env = json.loads(f_d3.read_text(encoding="utf-8"))
+            self.assertEqual([r["event_id"] for r in d3_env["rows"]], ["ev-cd-w"])
+
+            snap_d2 = batch_exporter.screen_envelope_for_streaming(
+                f_d2,
+                self.dest,
+                self.cfg,
+                extract_destination=drainer._extract_destination,
+                stats={},
+                expected_digest=res.delegated_digests.get(f_d2.name),
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+            )
+            self.assertEqual(snap_d2.action, "hold")
+
+            snap_d3 = batch_exporter.screen_envelope_for_streaming(
+                f_d3,
+                self.dest,
+                self.cfg,
+                extract_destination=drainer._extract_destination,
+                stats={},
+                expected_digest=res.delegated_digests.get(f_d3.name),
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+            )
+            self.assertEqual(snap_d3.action, "send")
+
+        with self.subTest(case="non_shed_branch_concurrent_overwrite_with_in_flight_row"):
+            self._fresh()
+            self.server.reply_done = False
+            self.server.running_gets = 999
+            f_d1 = self._envelope("01_d1.json", [row_y], attempts=1)
+            f_d2 = self._envelope("02_d2.json", [row_w], attempts=1)
+            self._envelope("03_load.json", [row_z], attempts=0)
+
+            orig_shed = batch_exporter._Run._shed_delegated_duplicates
+
+            def race_shed_first(
+                runner: Any,
+                delegate: Any,
+                manifest_held: Any,
+                waits: Any,
+                *,
+                everything: bool = False,
+            ) -> Any:
+                self._envelope("01_d1.json", [row_w, row_z], attempts=1)
+                return orig_shed(
+                    runner, delegate, manifest_held, waits, everything=everything
+                )
+
+            with mock.patch.object(
+                batch_exporter._Run, "_shed_delegated_duplicates", race_shed_first
+            ):
+                res = self._run(force=True)
+
+            self.assertIn(f_d1, res.delegate)
+            self.assertIn(f_d2, res.delegate)
+            self.assertNotIn(f_d1.name, res.delegated_digests)
+            self.assertTrue(f_d2.exists())
+            d2_env = json.loads(f_d2.read_text(encoding="utf-8"))
+            self.assertEqual([r["event_id"] for r in d2_env["rows"]], ["ev-cd-w"])
+
+            snap_d1 = batch_exporter.screen_envelope_for_streaming(
+                f_d1,
+                self.dest,
+                self.cfg,
+                extract_destination=drainer._extract_destination,
+                stats={},
+                expected_digest=res.delegated_digests.get(f_d1.name),
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+            )
+            self.assertEqual(snap_d1.action, "hold")
 
 
 if __name__ == "__main__":
