@@ -494,6 +494,14 @@ class _Item:
 
 
 @dataclasses.dataclass(frozen=True)
+class _PendingDelegate:
+    """Non-loadable file overlapping the current batch; delegated only if the batch seals."""
+
+    path: Path
+    row_ids: tuple[str, ...]
+
+
+@dataclasses.dataclass(frozen=True)
 class _Aside:
     """One row id of a listed file whose batch ended without a load."""
 
@@ -584,7 +592,7 @@ class _ListedRows:
     loaded_metadata_only_seq: dict[str, int] = dataclasses.field(default_factory=dict)
     loaded_non_metadata_only_seq: dict[str, int] = dataclasses.field(default_factory=dict)
     loaded_non_metadata_only_outbox_ids: set[str] = dataclasses.field(default_factory=set)
-    ended_uncertain_pos: dict[str, dict[str, tuple[float, int]]] = dataclasses.field(
+    ended_uncertain_pos: dict[str, dict[str, tuple[float, int, bool]]] = dataclasses.field(
         default_factory=dict
     )
     ended_copy_origins: dict[str, tuple[float, int]] = dataclasses.field(default_factory=dict)
@@ -3034,7 +3042,7 @@ class _Run:
             loaded_metadata_only_pos: dict[str, tuple[float, int]] = {}
             loaded_non_metadata_only_pos: dict[str, tuple[float, int]] = {}
             aside_origin_seq: dict[tuple[str, str, float], int] = {}
-            ended_uncertain_pos: dict[str, dict[str, tuple[float, int]]] = {}
+            ended_uncertain_pos: dict[str, dict[str, tuple[float, int, bool]]] = {}
             ended_copy_origins: dict[str, tuple[float, int]] = {}
             loaded_file_hashes: set[tuple[str, str]] = set()
             seen_digest_prefixes: dict[tuple[str, str], set[str]] = {}
@@ -3146,9 +3154,14 @@ class _Run:
                     for row_id, found in _asides(batch, entry, batch_seq=batch_seq).items():
                         aside.setdefault(row_id, []).append(found)
                         if batch["outcome"] == "uncertain":
-                            ended_uncertain_pos.setdefault(row_id, {})[batch["job_id"]] = (
+                            by_job = ended_uncertain_pos.setdefault(row_id, {})
+                            prev_u = by_job.get(batch["job_id"])
+                            by_job[batch["job_id"]] = (
                                 completed_at,
                                 batch_seq,
+                                found.metadata_only
+                                if prev_u is None
+                                else (prev_u[2] and found.metadata_only),
                             )
 
             def is_over(row_id: str, found: _Aside) -> bool:
@@ -3271,11 +3284,14 @@ class _Run:
         cross-mode watermark (preserving legacy un-timestamped ``lu-<32hex>``
         parked siblings while suppressing pre-downgrade timestamped parked rows).
         """
+        row_is_meta = _row_privacy_mode(row) == "metadata_only"
         digest = _row_digest(line) if line is not None else None
         sources = _envelope_replay_sources(envelope) if envelope is not None else ()
         matched_pre_switch_dl = False
         for found in listed.aside.get(row_id, ()):
             is_uncertain = found.batch["outcome"] == "uncertain"
+            if is_uncertain and not row_is_meta and found.metadata_only:
+                continue
             primary_match = (
                 digest is not None and found.digests is not None and digest in found.digests
             ) or (found.digests is None and found.lists(line, pending_prefix, row=row))
@@ -3325,24 +3341,51 @@ class _Run:
                 job_id = envelope.get("job_id")
                 if isinstance(job_id, str) and job_id:
                     pos = uncertain_pos.get(job_id)
-                    if pos is not None and (
-                        cross_mode_at is None
-                        or pos[0] > cross_mode_at
-                        or (
-                            pos[0] == cross_mode_at
-                            and (cross_mode_seq is None or pos[1] > cross_mode_seq)
-                        )
-                    ):
-                        return True, False
+                    if pos is not None:
+                        if not row_is_meta and pos[2]:
+                            if cross_mode_at is not None and (
+                                pos[0] < cross_mode_at
+                                or (
+                                    pos[0] == cross_mode_at
+                                    and (cross_mode_seq is None or pos[1] <= cross_mode_seq)
+                                )
+                            ):
+                                matched_pre_switch_dl = True
+                        elif (
+                            cross_mode_at is None
+                            or pos[0] > cross_mode_at
+                            or (
+                                pos[0] == cross_mode_at
+                                and (cross_mode_seq is None or pos[1] > cross_mode_seq)
+                            )
+                        ):
+                            return True, False
             replayed_jobs = envelope.get("replayed_job_ids")
             if isinstance(replayed_jobs, list) and (
                 "replayed_from" in envelope or "quarantined_at" in envelope
             ):
+                is_legacy_parked_lu = quarantined_at is None and any(
+                    isinstance(source, str)
+                    and source.startswith("lu-")
+                    and (base := _copy_base_name(source)) is not None
+                    and base not in listed.ended_copy_origins
+                    for source in sources
+                )
                 for job_id in replayed_jobs:
                     if not isinstance(job_id, str) or not job_id:
                         continue
                     pos = uncertain_pos.get(job_id)
                     if pos is None:
+                        continue
+                    if not row_is_meta and pos[2] and not is_legacy_parked_lu:
+                        if cross_mode_at is not None and (
+                            pos[0] < cross_mode_at
+                            or (
+                                pos[0] == cross_mode_at
+                                and (cross_mode_seq is None or pos[1] <= cross_mode_seq)
+                            )
+                        ):
+                            matched_pre_switch_dl = True
                         continue
                     if quarantined_at is None:
                         if (
@@ -3356,6 +3399,19 @@ class _Run:
                             return True, False
                     elif cross_mode_at is None or quarantined_at >= cross_mode_at:
                         return True, False
+        if not matched_pre_switch_dl and cross_mode_at is not None and sources:
+            for source in sources:
+                base = _copy_base_name(source)
+                origin = listed.ended_copy_origins.get(base) if base is not None else None
+                if origin is not None and (
+                    origin[0] < cross_mode_at
+                    or (
+                        origin[0] == cross_mode_at
+                        and (cross_mode_seq is None or origin[1] <= cross_mode_seq)
+                    )
+                ):
+                    matched_pre_switch_dl = True
+                    break
         return False, matched_pre_switch_dl
 
     @staticmethod
@@ -3431,7 +3487,8 @@ class _Run:
                 and (latest_is_meta or quarantined_at is not None or matched_pre_switch_dl)
             )
             if on_purpose_allowed or (
-                latest_is_meta
+                not on_purpose
+                and latest_is_meta
                 and outbox_allowed
                 and row_id in listed.loaded_metadata_only_outbox_ids
             ):
@@ -3465,7 +3522,8 @@ class _Run:
                 and (latest_is_non_meta or quarantined_at is not None or matched_pre_switch_dl)
             )
             if on_purpose_allowed or (
-                latest_is_non_meta
+                not on_purpose
+                and latest_is_non_meta
                 and outbox_allowed
                 and row_id in listed.loaded_non_metadata_only_outbox_ids
             ):
@@ -3710,6 +3768,12 @@ class _Run:
                 keep.append(at)  # in no batch, or another version of a row that failed
                 continue
             found, same = by
+            row_is_meta = _row_privacy_mode(rows[at]) == "metadata_only"
+
+            def _authorizes_aside(cand: _Aside) -> bool:
+                if not row_is_meta and cand.metadata_only:
+                    return False
+                return _authorizes_uncertain(envelope, cand.batch, cand.entry)
 
             def _unauthorized_uncertain_blocker(
                 row_text: bytes,
@@ -3718,7 +3782,7 @@ class _Run:
                 for cand in reversed(listed.aside.get(row_id, ())):
                     if cand.batch["outcome"] != "uncertain":
                         continue
-                    if _authorizes_uncertain(envelope, cand.batch, cand.entry):
+                    if _authorizes_aside(cand):
                         continue
                     where_cand = (id(cand.entry), False)
                     if where_cand not in places:
@@ -4517,7 +4581,7 @@ class _Run:
         todo = self._order_replays(todo)
         deferred_ids: set[str] = set()
         while todo:
-            batch, full, todo = self._collect(todo, blocked_ids=deferred_ids)
+            batch, full, todo, pending_delegates = self._collect(todo, blocked_ids=deferred_ids)
             if not batch:
                 break
             if not (asked or full):
@@ -4532,8 +4596,13 @@ class _Run:
                 if not self._due(batch_seen, after_batch):
                     for item in batch:
                         deferred_ids.update(_split_ids(item.row_ids))
+                    for dep in pending_delegates:
+                        deferred_ids.update(dep.row_ids)
                     continue
             sealed = self._write_seal(batch)
+            if sealed is not None:
+                for dep in pending_delegates:
+                    self._delegate(dep.path)
             if sealed is not _DELEGATED:
                 return sealed
         return None
@@ -4762,17 +4831,21 @@ class _Run:
 
     def _collect(
         self, todo: list[Path], *, blocked_ids: set[str] | None = None
-    ) -> tuple[list[_Item], bool, list[Path]]:
+    ) -> tuple[list[_Item], bool, list[Path], list[_PendingDelegate]]:
         """The next batch in name order: the files of one destination that fit.
 
         Returns the batch, whether a file of its destination no longer fitted,
-        and the paths left for a later batch (other destinations, what did
-        not fit, and a file that holds a row the batch already has).
+        the paths left for a later batch (other destinations, what did not fit,
+        and a file that holds a row the batch already has), and non-loadable
+        files overlapping the batch whose delegation is held until the batch
+        seals.
         """
         batch: list[_Item] = []
         rest: list[Path] = []
+        pending_delegates: list[_PendingDelegate] = []
         size = 0
-        taken: set[str] = set(blocked_ids) if blocked_ids else set()  # row ids in ``batch`` or skipped earlier
+        blocked: set[str] = set(blocked_ids) if blocked_ids else set()
+        taken: set[str] = set(blocked)  # row ids in ``batch`` or skipped earlier
         for index, path in enumerate(todo):
             expected_destination = batch[0].destination if batch else None
             remaining_bytes = (self.max_bytes - size) if batch else None
@@ -4780,15 +4853,19 @@ class _Run:
                 path,
                 expected_destination=expected_destination,
                 taken=taken,
+                blocked_ids=blocked,
                 remaining_bytes=remaining_bytes,
             )
             if self.stop_sealing:
-                return [], False, []
+                return [], False, [], []
             if item is _DEFERRED:
                 rest.append(path)
                 continue
+            if isinstance(item, _PendingDelegate):
+                pending_delegates.append(item)
+                continue
             if item is _BATCH_FULL:
-                return batch, True, rest + [path] + todo[index + 1 :]
+                return batch, True, rest + [path] + todo[index + 1 :], pending_delegates
             if item is None:
                 continue
             ids = _split_ids(item.row_ids)
@@ -4800,11 +4877,11 @@ class _Run:
                 rest.append(item.path)
                 continue
             if batch and size + len(item.part) > self.max_bytes:
-                return batch, True, rest + [item.path] + todo[index + 1 :]
+                return batch, True, rest + [item.path] + todo[index + 1 :], pending_delegates
             batch.append(item)
             size += len(item.part)
             taken.update(ids)
-        return batch, False, rest
+        return batch, False, rest, pending_delegates
 
     def _delegate(self, path: Path) -> None:
         self.delegated[path.name] = path
@@ -4815,6 +4892,7 @@ class _Run:
         *,
         expected_destination: tuple[str, str, str, bool, int | None] | None = None,
         taken: set[str] | None = None,
+        blocked_ids: set[str] | None = None,
         remaining_bytes: int | None = None,
     ) -> Any:
         """Read one candidate; delegate it if a load job should not carry it.
@@ -4880,6 +4958,13 @@ class _Run:
             return None  # no row is left to send, or the next call reads the file again
         actual_path, rows, lines, ids = kept
         if not _loadable(lines):
+            if blocked_ids and any(row_id and row_id in blocked_ids for row_id in ids):
+                blocked_ids.update(row_id for row_id in ids if row_id)
+                if taken is not None:
+                    taken.update(row_id for row_id in ids if row_id)
+                return _DEFERRED
+            if taken and any(row_id and row_id in taken for row_id in ids):
+                return _PendingDelegate(actual_path, tuple(row_id for row_id in ids if row_id))
             self._delegate(actual_path)
             return None
         part = b"".join(lines)

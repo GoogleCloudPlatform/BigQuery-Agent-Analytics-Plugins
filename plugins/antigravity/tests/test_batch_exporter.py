@@ -17179,6 +17179,62 @@ class ChangedContentTest(_ExporterTestBase):
                 ]
             self.assertEqual(models, ["test-model", "test-model", "live-model"])
 
+        # Outbox-named post-load quarantined replays must ALSO be preserved without an
+        # intervening mode switch (while pre-load quarantined replays remain suppressed).
+        with self.subTest(case="outbox_named_post_load_quarantined_replay_preserved_meta_to_full_no_switch"):
+            self._fresh()
+            self.server.reply_done = True
+            self._envelope(f"20261231T042000Z-bid0-b000-{'0' * 16}.json", [meta_v1])
+            self.assertEqual(self._run(force=True), _DONE)
+            meta_loaded_at = float(self.clock.wall)
+            self.clock.advance(100)
+            p_post = self._envelope(f"20261231T042200Z-bid2-b000-{'2' * 16}.json", [full_post])
+            env_post = json.loads(p_post.read_bytes())
+            env_post["quarantined_at"] = float(self.clock.wall)
+            p_post.write_bytes(json.dumps(env_post).encode("utf-8"))
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 0)
+            with self.server.lock:
+                contents = [r.get("content") for r in self.server.table]
+            self.assertEqual(contents, [None, {"text": "FULL_POST_DOWNGRADE"}])
+
+            # Pre-load quarantined outbox-named full replay must still be suppressed.
+            p_pre = self._envelope(f"20261231T042300Z-bid3-b000-{'3' * 16}.json", [full_secret])
+            env_pre = json.loads(p_pre.read_bytes())
+            env_pre["quarantined_at"] = meta_loaded_at - 50.0
+            p_pre.write_bytes(json.dumps(env_pre).encode("utf-8"))
+            res_pre = self._run(force=True)
+            self.assertEqual(res_pre, _DONE)
+            self.assertEqual(res_pre.rows_already_loaded, 1)
+            with self.server.lock:
+                contents = [r.get("content") for r in self.server.table]
+            self.assertEqual(contents, [None, {"text": "FULL_POST_DOWNGRADE"}])
+
+        with self.subTest(case="outbox_named_post_load_quarantined_replay_preserved_full_to_meta_no_switch"):
+            self._fresh()
+            self.server.reply_done = True
+            self._envelope(f"20261231T043000Z-bid0-b000-{'0' * 16}.json", [full_live])
+            self.assertEqual(self._run(force=True), _DONE)
+            self.clock.advance(100)
+            p_post = self._envelope(f"20261231T043200Z-bid2-b000-{'2' * 16}.json", [meta_live])
+            env_post = json.loads(p_post.read_bytes())
+            env_post["quarantined_at"] = float(self.clock.wall)
+            p_post.write_bytes(json.dumps(env_post).encode("utf-8"))
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 0)
+            with self.server.lock:
+                models = [
+                    (
+                        json.loads(r["attributes"])
+                        if isinstance(r.get("attributes"), str)
+                        else r.get("attributes", {})
+                    ).get("model")
+                    for r in self.server.table
+                ]
+            self.assertEqual(models, ["test-model", "live-model"])
+
     def test_multi_step_cross_row_downgrade_chain_topological_order(self) -> None:
         row_a_full = _row(
             "ev-chain-A",
@@ -17572,6 +17628,264 @@ class ChangedContentTest(_ExporterTestBase):
             run._index(ended)
             ordered = run._order_replays([p_full, p_meta])
             self.assertEqual([p.name for p in ordered], [p_meta.name, p_full.name])
+            # End-to-end execution must never upload the full secret ahead of meta_newer.
+            self.server.reply_done = True
+            self._until_quiet(force=True)
+            self.assertEqual(self._pending_names(), [])
+            with self.server.lock:
+                leaked = [r for r in self.server.table if r.get("content") is not None]
+            self.assertEqual(leaked, [])
+
+        with self.subTest(case="full_replay_naming_active_uncertain_meta_copy_suppressed_after_meta_load"):
+            self._fresh()
+            self.server.reply_done = True
+            self._end_uncertain(self._envelope("u_meta_active.json", [meta_v1]))
+            ended = json.loads(
+                (self.dest / batch_exporter.COMPLETED_FILENAME).read_bytes()
+            )["batches"]
+            unc_batch = ended[-1]
+            primary_copy_name = batch_exporter._uncertain_name(
+                unc_batch["files"][0], unc_batch["job_id"]
+            )
+            # Load a distinct metadata_only row so u_meta_active remains active in aside.
+            self.clock.advance(50)
+            meta_v2 = _row(
+                "ev-prov",
+                content=None,
+                attributes=json.dumps({"model": "v2-model", "privacy_mode": "metadata_only"}),
+            )
+            # Remove primary copy so meta_v2 loads cleanly, leaving meta_v2 loaded while
+            # restoring primary copy to simulate active unresolved uncertain metadata_only batch.
+            unc_path = batch_exporter.uncertain_dir(self.dest) / primary_copy_name
+            saved_unc = unc_path.read_bytes()
+            unc_path.unlink()
+            self._envelope("m_v2.json", [meta_v2])
+            self.assertEqual(self._run(force=True), _DONE)
+            unc_path.write_bytes(saved_unc)
+            p_full = self.dest / f"replay-{0:032x}.json"
+            p_full.write_bytes(
+                json.dumps(
+                    dict(self._envelope_dict([full_secret]), replayed_from=primary_copy_name)
+                ).encode("utf-8")
+            )
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 1)
+            with self.server.lock:
+                got = [r.get("content") for r in self.server.table]
+            self.assertEqual(got, [None])
+
+        with self.subTest(case="full_replay_naming_resolved_uncertain_meta_copy_suppressed_after_meta_load"):
+            for replay_kind in (
+                "replayed_job_ids_same_tick",
+                "replayed_from_only_same_tick",
+                "replayed_job_ids_post_load_uncertain",
+                "quarantined_job_id_post_load_uncertain",
+            ):
+                with self.subTest(replay_kind=replay_kind):
+                    self._fresh()
+                    self.server.reply_done = True
+                    if replay_kind in ("replayed_job_ids_same_tick", "replayed_from_only_same_tick"):
+                        self._end_uncertain(self._envelope("u_meta_res.json", [meta_v1]))
+                        ended = json.loads(
+                            (self.dest / batch_exporter.COMPLETED_FILENAME).read_bytes()
+                        )["batches"]
+                        unc_batch = ended[-1]
+                        unc_job_id = unc_batch["job_id"]
+                        primary_copy_name = batch_exporter._uncertain_name(
+                            unc_batch["files"][0], unc_job_id
+                        )
+                        released = self._released()
+                        self.assertEqual(len(released), 1)
+                        self.assertEqual(self._run(force=True), _DONE)
+                        if replay_kind == "replayed_job_ids_same_tick":
+                            env_full = dict(
+                                self._envelope_dict([full_secret]),
+                                replayed_from=primary_copy_name,
+                                replayed_job_ids=[unc_job_id],
+                            )
+                        else:
+                            env_full = dict(
+                                self._envelope_dict([full_secret]),
+                                replayed_from=primary_copy_name,
+                            )
+                    else:
+                        # Load meta_v1 at t0, then end an uncertain metadata_only batch (meta_v2)
+                        # at t1 > t0 so ended_uncertain_pos holds pos[0] = t1 > cross_mode_at = t0.
+                        meta_v2 = _row(
+                            "ev-prov",
+                            content=None,
+                            attributes=json.dumps(
+                                {"model": "v2-model", "privacy_mode": "metadata_only"}
+                            ),
+                        )
+                        self._envelope("m_v1_first.json", [meta_v1])
+                        self.assertEqual(self._run(force=True), _DONE)
+                        meta_loaded_at = float(self.clock.wall)
+                        self.clock.advance(50)
+                        self.server.reply_done = False
+                        u_file = self._envelope("u_meta_after.json", [meta_v2])
+                        self._end_uncertain(u_file)
+                        self.server.reply_done = True
+                        ended = json.loads(
+                            (self.dest / batch_exporter.COMPLETED_FILENAME).read_bytes()
+                        )["batches"]
+                        unc_batch = ended[-1]
+                        self.assertEqual(unc_batch["outcome"], "uncertain")
+                        unc_job_id = unc_batch["job_id"]
+                        primary_copy_name = batch_exporter._uncertain_name(
+                            unc_batch["files"][0], unc_job_id
+                        )
+                        (batch_exporter.uncertain_dir(self.dest) / primary_copy_name).unlink()
+                        if replay_kind == "replayed_job_ids_post_load_uncertain":
+                            env_full = dict(
+                                self._envelope_dict([full_secret]),
+                                replayed_from="dl-other.json",
+                                replayed_job_ids=[unc_job_id],
+                            )
+                        else:
+                            env_full = dict(
+                                self._envelope_dict([full_secret]),
+                                quarantined_at=meta_loaded_at - 10.0,
+                                job_id=unc_job_id,
+                            )
+                    p_full = self.dest / f"replay-{0:032x}.json"
+                    p_full.write_bytes(json.dumps(env_full).encode("utf-8"))
+                    res = self._run(force=True)
+                    self.assertEqual(res, _DONE)
+                    self.assertEqual(res.rows_already_loaded, 1)
+                    with self.server.lock:
+                        got = [r.get("content") for r in self.server.table]
+                    self.assertEqual(got, [None])
+
+        with self.subTest(case="meta_replay_naming_uncertain_full_copy_still_allowed"):
+            self._fresh()
+            self.server.reply_done = True
+            self._end_uncertain(self._envelope("u_full_only.json", [full_secret]))
+            ended = json.loads(
+                (self.dest / batch_exporter.COMPLETED_FILENAME).read_bytes()
+            )["batches"]
+            unc_batch = ended[-1]
+            primary_copy_name = batch_exporter._uncertain_name(
+                unc_batch["files"][0], unc_batch["job_id"]
+            )
+            unc_path = batch_exporter.uncertain_dir(self.dest) / primary_copy_name
+            saved_unc = unc_path.read_bytes()
+            unc_path.unlink()
+            self._envelope("f_v2_load.json", [full_v2])
+            self.assertEqual(self._run(force=True), _DONE)
+            unc_path.write_bytes(saved_unc)
+            p_meta = self.dest / f"replay-{0:032x}.json"
+            p_meta.write_bytes(
+                json.dumps(
+                    dict(self._envelope_dict([meta_v1]), replayed_from=primary_copy_name)
+                ).encode("utf-8")
+            )
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 0)
+            with self.server.lock:
+                got = [r.get("content") for r in self.server.table]
+            self.assertEqual(got, [{"text": "FULL_V2"}, None])
+
+    def test_multimodal_stale_full_replay_not_delegated_ahead_of_co_pending_meta(self) -> None:
+        full_mm = _row(
+            "ev-mm-deg",
+            content=json.dumps({"text": "SECRET_MM"}),
+            content_parts=[{"text": "SECRET_PART"}],
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+        )
+        meta_row = _row(
+            "ev-mm-deg",
+            content=None,
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+
+        def stage_pair(*, old_full_mtime: bool) -> tuple[Path, Path]:
+            self._fresh()
+            self.server.reply_done = True
+            t0 = float(self.clock.wall)
+            self.clock.advance(100)
+            t1 = float(self.clock.wall)
+            self.clock.advance(50)
+            p_full = self.dest / f"replay-{0:032x}.json"
+            p_meta = self.dest / f"replay-{1:032x}.json"
+            p_full.write_bytes(
+                json.dumps(
+                    dict(
+                        self._envelope_dict([full_mm]),
+                        replayed_from=f"dl-{int(t0 * 1_000_000_000):020d}-1-00000000.json",
+                        quarantined_at=t0,
+                    )
+                ).encode("utf-8")
+            )
+            p_meta.write_bytes(
+                json.dumps(
+                    dict(
+                        self._envelope_dict([meta_row]),
+                        replayed_from=f"dl-{int(t1 * 1_000_000_000):020d}-1-00000001.json",
+                        quarantined_at=t1,
+                    )
+                ).encode("utf-8")
+            )
+            if old_full_mtime:
+                old_t = self.clock.wall - float(self.cfg.load_job_interval_s) - 60.0
+                os.utime(p_full, (old_t, old_t))
+                os.utime(p_meta, (self.clock.wall, self.clock.wall))
+            return p_full, p_meta
+
+        with self.subTest(case="force_false_defers_co_pending_meta_without_delegating_full_mm"):
+            p_full, p_meta = stage_pair(old_full_mtime=True)
+            res = self._run(force=False)
+            self.assertEqual(res.delegate, (), res)
+            self.assertTrue(res.waiting, res)
+            self.assertEqual(set(self._pending_names()), {p_full.name, p_meta.name})
+            # Once due / forced, meta_row loads first and full_mm is suppressed without delegation.
+            self._until_quiet(force=True)
+            self.assertEqual(self._pending_names(), [])
+            with self.server.lock:
+                got = [r.get("content") for r in self.server.table]
+            self.assertEqual(got, [None])
+
+        with self.subTest(case="force_false_defers_across_auto_create_mismatch_without_delegating_full_mm"):
+            p_full, p_meta = stage_pair(old_full_mtime=True)
+            # p_full and p_other share auto_create_table=False while p_meta uses True:
+            # iteration 1 defers p_meta (populating blocked_ids); iteration 2 seals p_other
+            # and must still refuse to delegate p_full.
+            env_full = json.loads(p_full.read_bytes())
+            env_full["destination"]["auto_create_table"] = False
+            p_full.write_bytes(json.dumps(env_full).encode("utf-8"))
+            old_t = self.clock.wall - float(self.cfg.load_job_interval_s) - 60.0
+            os.utime(p_full, (old_t, old_t))
+            dest_no_create = dict(_DESTINATION, auto_create_table=False)
+            p_other = self._envelope(
+                "z-other-auto-false.json", [_row("ev-other-mm")], destination=dest_no_create
+            )
+            os.utime(p_other, (old_t, old_t))
+            res = self._run(force=False)
+            self.assertEqual(res.delegate, (), res)
+            self.assertEqual(set(self._pending_names()), {p_full.name, p_meta.name})
+            self._until_quiet(force=True)
+            self.assertEqual(self._pending_names(), [])
+            with self.server.lock:
+                got = [r.get("content") for r in self.server.table if r.get("event_id") == "ev-mm-deg"]
+            self.assertEqual(got, [None])
+
+        with self.subTest(case="transient_write_seal_error_does_not_delegate_co_pending_full_mm"):
+            p_full, p_meta = stage_pair(old_full_mtime=False)
+            self.server.faults["dataset"].append(
+                ("status", 500, _error(500, "backendError", "temporary"))
+            )
+            res = self._run(force=True)
+            self.assertEqual(res.delegate, (), res)
+            self.assertEqual(set(self._pending_names()), {p_full.name, p_meta.name})
+            # After transient datasets.get error clears, meta_row loads and full_mm is suppressed.
+            batch_exporter._MEMORY_BACKOFF.clear()
+            self._until_quiet(force=True)
+            self.assertEqual(self._pending_names(), [])
+            with self.server.lock:
+                got = [r.get("content") for r in self.server.table]
+            self.assertEqual(got, [None])
 
 
 if __name__ == "__main__":
