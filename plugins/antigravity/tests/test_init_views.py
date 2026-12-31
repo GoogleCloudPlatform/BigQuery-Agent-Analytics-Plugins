@@ -23,6 +23,7 @@ sys.dont_write_bytecode = True
 import argparse
 import errno
 import http.server
+import io
 import json
 import os
 import re
@@ -46,6 +47,8 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 import bigquery_rest  # noqa: E402
 import bqaa_agy  # noqa: E402
+import spool  # noqa: E402
+import state  # noqa: E402
 
 
 def _patch_passwd_home(pw_dir: Any) -> Any:
@@ -167,7 +170,11 @@ class LoopbackViewServer:
         self._server = http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), self._make_handler()
         )
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self._thread.start()
 
     @property
@@ -920,6 +927,13 @@ class InitViewsCliAndRestTests(unittest.TestCase):
         self.config_path = self.home / ".gemini" / "config" / "bqaa.json"
         self.spool_dir = self.root / "spool"
         self.server = LoopbackViewServer()
+        for patcher in (
+            mock.patch.object(os, "fsync", lambda _fd: None),
+            mock.patch.object(state, "_fsync_dir", lambda _path: None),
+            mock.patch.object(spool, "_fsync_dir", lambda _path: None),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def tearDown(self) -> None:
         self.server.close()
@@ -956,6 +970,7 @@ class InitViewsCliAndRestTests(unittest.TestCase):
         extra_env: dict[str, str] | None = None,
         include_token: bool = True,
         include_api_base: bool = True,
+        in_process: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         (self.root / "tmp").mkdir(exist_ok=True)
         env: dict[str, str] = {
@@ -983,20 +998,49 @@ class InitViewsCliAndRestTests(unittest.TestCase):
             env["BQAA_BIGQUERY_API_BASE"] = self.server.base_url
         if extra_env:
             env.update(extra_env)
-        return subprocess.run(
+        if not in_process or not self.workspace.is_dir():
+            return subprocess.run(
+                [sys.executable, "-B", str(_CLI_PATH), *args],
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=str(self.workspace),
+                check=False,
+            )
+        prev_cwd = os.getcwd()
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            os.chdir(str(self.workspace))
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(sys, "argv", [str(_CLI_PATH), *args]),
+                mock.patch("sys.stdout", out),
+                mock.patch("sys.stderr", err),
+            ):
+                try:
+                    rc = int(bqaa_agy.main(list(args)))
+                except SystemExit as exc:
+                    if exc.code is None:
+                        rc = 0
+                    elif isinstance(exc.code, int):
+                        rc = exc.code
+                    else:
+                        err.write(f"{exc.code}\n")
+                        rc = 1
+        finally:
+            os.chdir(prev_cwd)
+        return subprocess.CompletedProcess(
             [sys.executable, "-B", str(_CLI_PATH), *args],
-            capture_output=True,
-            text=True,
-            env=env,
-            cwd=str(self.workspace),
-            check=False,
+            rc,
+            out.getvalue(),
+            err.getvalue(),
         )
 
     def test_single_dataset_create_dependency_order_and_idempotent_update(self) -> None:
         self._write_config(gcp_project="demo-gcp", dataset="agent_analytics", table="agent_events")
 
         # 1. Fresh creation: POST 200 for all 5 views in exact dependency order.
-        proc1 = self._run_cli(["init-views", "--json"])
+        proc1 = self._run_cli(["init-views", "--json"], in_process=False)
         self.assertEqual(proc1.returncode, 0, proc1.stdout + proc1.stderr)
         data1 = json.loads(proc1.stdout)
         self.assertTrue(data1["ok"])

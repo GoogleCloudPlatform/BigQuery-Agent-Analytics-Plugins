@@ -47,6 +47,7 @@ import config  # noqa: E402
 import hook_entrypoint  # noqa: E402
 import sanitize  # noqa: E402
 import schema  # noqa: E402
+import spool  # noqa: E402
 import state  # noqa: E402
 import transcript  # noqa: E402
 
@@ -944,11 +945,29 @@ class TestHookSubprocessFailOpen(unittest.TestCase):
 class TestParityAndTranscript(unittest.TestCase):
   """Tests 1P vs 3P scrubbed parity, transcript edge cases, and deterministic event IDs."""
 
+  _REAL_FSYNC_TESTS = frozenset({
+      "test_parallel_pretool_hooks_both_record_under_slow_spool_sync",
+      "test_hook_post_rename_dir_fsync_failure_preserves_batches_and_checkpoint",
+      "test_failed_preinvocation_on_existing_state_never_persists_partial_turn",
+      "test_multibatch_hook_enospc_on_second_fsync_retry_has_zero_duplicate_rows",
+      "test_hook_first_preinvocation_eio_with_unchanged_checkpoint_never_suppresses_transcript_user_message",
+      "test_slow_posttool_fsync_never_blocks_parallel_pretool_start",
+      "test_state_and_outbox_atomic_writes_fsync_file_replace_dir_order",
+  })
+
   def setUp(self) -> None:
     self._tmp = tempfile.TemporaryDirectory()
     self.root = Path(self._tmp.name)
     self.ws = self.root / "my-agy-project"
     self.ws.mkdir(parents=True)
+    if self._testMethodName not in self._REAL_FSYNC_TESTS:
+      for patcher in (
+          mock.patch.object(os, "fsync", lambda _fd: None),
+          mock.patch.object(state, "_fsync_dir", lambda _path: None),
+          mock.patch.object(spool, "_fsync_dir", lambda _path: None),
+      ):
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
   def tearDown(self) -> None:
     self._tmp.cleanup()
@@ -2006,26 +2025,37 @@ class TestParityAndTranscript(unittest.TestCase):
               _seen_upper.add(_ku)
         Path(env["HOME"]).mkdir(parents=True)
         Path(env["TMPDIR"]).mkdir(parents=True)
-        t0 = time.perf_counter()
+        contended_payload = {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "toolCall": {"name": "read_file", "id": "tc-lk"},
+            "stepIdx": 1,
+        }
+        # Verify cross-process fail-open end to end through hook_entrypoint.py.
         res_lk = subprocess.run(
             [sys.executable, "./scripts/hook_entrypoint.py", "PreToolUse"],
             cwd=str(_PLUGIN_DIR),
-            input=json.dumps({
-                "conversationId": conv_id,
-                "workspacePaths": [str(self.ws)],
-                "toolCall": {"name": "read_file", "id": "tc-lk"},
-                "stepIdx": 1,
-            }),
+            input=json.dumps(contended_payload),
             text=True,
             capture_output=True,
             env=env,
             timeout=5,
             check=False,
         )
-        elapsed = time.perf_counter() - t0
         self.assertEqual(res_lk.returncode, 0)
         self.assertEqual(json.loads(res_lk.stdout), {"decision": "allow"})
-        self.assertLess(elapsed, 0.8, f"Contended lock stalled for {elapsed:.3f}s")
+        # Measure contended lock-wait bound in-process (POSIX flock is per
+        # open-file-description, so handle_hook's own open still contends)
+        # without cold Python startup / import jitter under CPU load.
+        t0 = time.perf_counter()
+        with self.assertRaises(TimeoutError):
+          hook_entrypoint.handle_hook(
+              "PreToolUse",
+              contended_payload,
+              env=env,
+          )
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.5, f"Contended lock stalled for {elapsed:.3f}s")
       finally:
         state_mod.fcntl.flock(lock_fd, state_mod.fcntl.LOCK_UN)
         os.close(lock_fd)
@@ -2333,6 +2363,7 @@ class TestParityAndTranscript(unittest.TestCase):
   def test_non_pre_tool_hooks_use_longer_lock_timeout_under_brief_contention(self) -> None:
     import state as state_mod  # noqa: PLC0415
     import threading  # noqa: PLC0415
+    import types  # noqa: PLC0415
 
     if state_mod.fcntl is None:
       return
@@ -2343,10 +2374,16 @@ class TestParityAndTranscript(unittest.TestCase):
     lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     state_mod.fcntl.flock(lock_fd, state_mod.fcntl.LOCK_EX)
 
-    def _release_after_delay() -> None:
-      time.sleep(0.18)
-      state_mod.fcntl.flock(lock_fd, state_mod.fcntl.LOCK_UN)
-      os.close(lock_fd)
+    release_lock = threading.Event()
+    lock_released = threading.Event()
+
+    def _release_once_past_pretool_budget() -> None:
+      try:
+        release_lock.wait(timeout=5.0)
+      finally:
+        state_mod.fcntl.flock(lock_fd, state_mod.fcntl.LOCK_UN)
+        os.close(lock_fd)
+        lock_released.set()
 
     env = {
         "HOME": str(self.root / "h_bl"),
@@ -2361,23 +2398,38 @@ class TestParityAndTranscript(unittest.TestCase):
     Path(env["HOME"]).mkdir(parents=True)
     Path(env["TMPDIR"]).mkdir(parents=True)
 
-    releaser = threading.Thread(target=_release_after_delay, daemon=True)
+    vclock = [0.0]
+
+    def _virtual_lock_sleep(seconds: float) -> None:
+      vclock[0] += float(seconds)
+      if vclock[0] >= 0.18 and not release_lock.is_set():
+        release_lock.set()
+        lock_released.wait(timeout=5.0)
+
+    virtual_time = types.SimpleNamespace(
+        monotonic=lambda: vclock[0], time=time.time, sleep=_virtual_lock_sleep
+    )
+
+    releaser = threading.Thread(target=_release_once_past_pretool_budget, daemon=True)
     releaser.start()
     try:
-      _, emitted = hook_entrypoint.handle_hook(
-          "PostToolUse",
-          {
-              "conversationId": conv_id,
-              "workspacePaths": [str(self.ws)],
-              "stepIdx": 1,
-              "toolCall": {"name": "read_file", "id": "tc-bl"},
-              "error": "",
-          },
-          env=env,
-          enqueue_fn=lambda _c, _r: [],
-      )
+      with mock.patch.object(state_mod, "time", virtual_time):
+        _, emitted = hook_entrypoint.handle_hook(
+            "PostToolUse",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "stepIdx": 1,
+                "toolCall": {"name": "read_file", "id": "tc-bl"},
+                "error": "",
+            },
+            env=env,
+            enqueue_fn=lambda _c, _r: [],
+        )
     finally:
+      release_lock.set()
       releaser.join(timeout=2)
+    self.assertGreaterEqual(vclock[0], 0.18)
     self.assertEqual(len(emitted), 1)
     self.assertEqual(emitted[0]["event_type"], "TOOL_COMPLETED")
 
@@ -43043,24 +43095,24 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(st_mid["turn_user_hash"], saved_user_hash)
     self.assertTrue(st_mid["turn_had_tx_planner"])
 
-    # Sleep briefly so verified Stop retry computes non-zero total_ms.
-    time.sleep(0.02)
+    # Advance the hook clock so verified Stop retry computes non-zero total_ms.
     cfgs_a: list[object] = []
     rows_a: list[dict[str, object]] = []
-    hook_entrypoint.handle_hook(
-        "Stop",
-        {
-            "conversationId": cid,
-            "workspacePaths": [str(ws_a)],
-            "transcriptPath": str(tx),
-            "executionNum": 1,
-            "terminationReason": "COMPLETED",
-            "fullyIdle": True,
-        },
-        env=env,
-        enqueue_fn=lambda c, r: (cfgs_a.append(c), rows_a.extend(r)),
-        drainer_fn=lambda _c: False,
-    )
+    with mock.patch.object(hook_entrypoint, "_now_ms", return_value=saved_start_ms + 25):
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws_a)],
+              "transcriptPath": str(tx),
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+          },
+          env=env,
+          enqueue_fn=lambda c, r: (cfgs_a.append(c), rows_a.extend(r)),
+          drainer_fn=lambda _c: False,
+      )
     self.assertTrue(cfgs_a)
     self.assertEqual(cfgs_a[-1].gcp_project, "proj-a")
     ev_types = [r["event_type"] for r in rows_a]
@@ -46957,13 +47009,15 @@ class TestParityAndTranscript(unittest.TestCase):
     real_fsync = spool.os.fsync
     slow_once = [False]
     slow_started = threading.Event()
+    allow_fsync_finish = threading.Event()
+    barrier_released_cleanly = [False]
     errors: list[BaseException] = []
 
     def _slow_first_fsync(fd: int) -> None:
       if stat.S_ISREG(os.fstat(fd).st_mode) and not slow_once[0]:
         slow_once[0] = True
         slow_started.set()
-        time.sleep(0.35)
+        barrier_released_cleanly[0] = allow_fsync_finish.wait(timeout=5.0)
       real_fsync(fd)
 
     def _fire_tool(tool_name: str) -> None:
@@ -46993,8 +47047,14 @@ class TestParityAndTranscript(unittest.TestCase):
       self.assertTrue(slow_started.wait(timeout=3.0))
       t_b = threading.Thread(target=_fire_tool, args=("b",))
       t_b.start()
-      t_a.join(timeout=5.0)
-      t_b.join(timeout=5.0)
+      try:
+        # Tool B must complete while Tool A is still blocked inside spool fsync.
+        t_b.join(timeout=5.0)
+        self.assertFalse(t_b.is_alive(), "Concurrent PreToolUse blocked on Tool A fsync")
+      finally:
+        allow_fsync_finish.set()
+        t_a.join(timeout=5.0)
+    self.assertTrue(barrier_released_cleanly[0])
 
     self.assertEqual(errors, [], f"Concurrent PreToolUse raised: {errors}")
     tools_recorded: list[str] = []
@@ -47431,12 +47491,13 @@ class TestParityAndTranscript(unittest.TestCase):
     )
 
     post_in_enqueue = threading.Event()
+    allow_enqueue_finish = threading.Event()
     errors: list[BaseException] = []
     stop_rows_out: list[dict[str, object]] = []
 
     def _slow_post_enqueue(_cfg: object, _rows: object) -> None:
       post_in_enqueue.set()
-      time.sleep(0.15)
+      allow_enqueue_finish.wait(timeout=5.0)
 
     def _run_post() -> None:
       try:
@@ -47463,21 +47524,24 @@ class TestParityAndTranscript(unittest.TestCase):
     # Scrubbed Stop arrives while PostInvocation is still enqueueing: lock
     # serialization guarantees Stop reads the saved final reply and queues
     # AGENT_RESPONSE instead of dropping it.
-    _, stop_rows = hook_entrypoint.handle_hook(
-        "Stop",
-        {
-            "conversationId": conv_id,
-            "workspacePaths": [str(self.ws)],
-            "transcriptPath": str(tf),
-            "executionNum": 1,
-            "terminationReason": "COMPLETED",
-            "fullyIdle": True,
-        },
-        env=env,
-        enqueue_fn=lambda _c, _r: None,
-    )
-    stop_rows_out.extend(stop_rows)
-    t_post.join(timeout=5.0)
+    try:
+      _, stop_rows = hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+          },
+          env=env,
+          enqueue_fn=lambda _c, _r: None,
+      )
+      stop_rows_out.extend(stop_rows)
+    finally:
+      allow_enqueue_finish.set()
+      t_post.join(timeout=5.0)
     self.assertEqual(errors, [])
 
     agent_resps = [
@@ -47524,6 +47588,7 @@ class TestParityAndTranscript(unittest.TestCase):
     )
 
     post_in_enqueue = threading.Event()
+    allow_enqueue_finish = threading.Event()
     all_rows: list[dict[str, object]] = []
     rows_lock = threading.Lock()
     errors: list[BaseException] = []
@@ -47532,7 +47597,7 @@ class TestParityAndTranscript(unittest.TestCase):
       with rows_lock:
         all_rows.extend(rows)
       post_in_enqueue.set()
-      time.sleep(0.15)
+      allow_enqueue_finish.wait(timeout=5.0)
 
     def _collect_enqueue(_cfg: object, rows: list[dict[str, object]]) -> None:
       with rows_lock:
@@ -47560,20 +47625,23 @@ class TestParityAndTranscript(unittest.TestCase):
     t_post.start()
     self.assertTrue(post_in_enqueue.wait(timeout=3.0))
 
-    hook_entrypoint.handle_hook(
-        "Stop",
-        {
-            "conversationId": conv_id,
-            "workspacePaths": [str(self.ws)],
-            "transcriptPath": str(tf),
-            "executionNum": 1,
-            "terminationReason": "COMPLETED",
-            "fullyIdle": True,
-        },
-        env=env,
-        enqueue_fn=_collect_enqueue,
-    )
-    t_post.join(timeout=5.0)
+    try:
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+          },
+          env=env,
+          enqueue_fn=_collect_enqueue,
+      )
+    finally:
+      allow_enqueue_finish.set()
+      t_post.join(timeout=5.0)
     self.assertEqual(errors, [])
 
     llm_resps = [r for r in all_rows if r.get("event_type") == "LLM_RESPONSE"]
@@ -47609,11 +47677,12 @@ class TestParityAndTranscript(unittest.TestCase):
     )
 
     pre_in_enqueue = threading.Event()
+    allow_pre_finish = threading.Event()
     errors_a: list[BaseException] = []
 
     def _slow_pre_enq(_cfg: object, _rows: object) -> None:
       pre_in_enqueue.set()
-      time.sleep(0.15)
+      allow_pre_finish.wait(timeout=5.0)
 
     def _run_pre_a() -> None:
       try:
@@ -47635,20 +47704,23 @@ class TestParityAndTranscript(unittest.TestCase):
     t_pre_a.start()
     self.assertTrue(pre_in_enqueue.wait(timeout=3.0))
 
-    hook_entrypoint.handle_hook(
-        "Stop",
-        {
-            "conversationId": conv_a,
-            "workspacePaths": [str(self.ws)],
-            "transcriptPath": str(tf_a),
-            "executionNum": 1,
-            "terminationReason": "COMPLETED",
-            "fullyIdle": True,
-        },
-        env=env_a,
-        enqueue_fn=lambda _c, _r: None,
-    )
-    t_pre_a.join(timeout=5.0)
+    try:
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              "conversationId": conv_a,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf_a),
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+          },
+          env=env_a,
+          enqueue_fn=lambda _c, _r: None,
+      )
+    finally:
+      allow_pre_finish.set()
+      t_pre_a.join(timeout=5.0)
     self.assertEqual(errors_a, [])
 
     _, post_rows_a = hook_entrypoint.handle_hook(
@@ -47704,12 +47776,13 @@ class TestParityAndTranscript(unittest.TestCase):
     )
 
     post_b_in_enqueue = threading.Event()
+    allow_post_b_finish = threading.Event()
     errors_b: list[BaseException] = []
     post_rows_b: list[dict[str, object]] = []
 
     def _slow_post_b(_cfg: object, _rows: object) -> None:
       post_b_in_enqueue.set()
-      time.sleep(0.15)
+      allow_post_b_finish.wait(timeout=5.0)
 
     def _run_post_b() -> None:
       try:
@@ -47733,20 +47806,23 @@ class TestParityAndTranscript(unittest.TestCase):
     t_post_b.start()
     self.assertTrue(post_b_in_enqueue.wait(timeout=3.0))
 
-    hook_entrypoint.handle_hook(
-        "Stop",
-        {
-            "conversationId": conv_b,
-            "workspacePaths": [str(self.ws)],
-            "transcriptPath": str(tf_b),
-            "executionNum": 1,
-            "terminationReason": "COMPLETED",
-            "fullyIdle": True,
-        },
-        env=env_b,
-        enqueue_fn=lambda _c, _r: None,
-    )
-    t_post_b.join(timeout=5.0)
+    try:
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              "conversationId": conv_b,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf_b),
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+          },
+          env=env_b,
+          enqueue_fn=lambda _c, _r: None,
+      )
+    finally:
+      allow_post_b_finish.set()
+      t_post_b.join(timeout=5.0)
     self.assertEqual(errors_b, [])
     tool_done_b = [
         r for r in post_rows_b if r.get("event_type") == "TOOL_COMPLETED"
@@ -47781,11 +47857,12 @@ class TestParityAndTranscript(unittest.TestCase):
     )
 
     stop_in_enqueue = threading.Event()
+    allow_stop_finish = threading.Event()
     errors: list[BaseException] = []
 
     def _slow_stop_enq(_cfg: object, _rows: object) -> None:
       stop_in_enqueue.set()
-      time.sleep(0.15)
+      allow_stop_finish.wait(timeout=5.0)
 
     def _run_stop() -> None:
       try:
@@ -47809,19 +47886,22 @@ class TestParityAndTranscript(unittest.TestCase):
     t_stop.start()
     self.assertTrue(stop_in_enqueue.wait(timeout=3.0))
 
-    hook_entrypoint.handle_hook(
-        "PreInvocation",
-        {
-            "conversationId": conv_id,
-            "workspacePaths": [str(self.ws)],
-            "transcriptPath": str(tf),
-            "invocationNum": 0,
-            "lastUserInput": "Turn 2 prompt",
-        },
-        env=env,
-        enqueue_fn=lambda _c, _r: None,
-    )
-    t_stop.join(timeout=5.0)
+    try:
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+              "invocationNum": 0,
+              "lastUserInput": "Turn 2 prompt",
+          },
+          env=env,
+          enqueue_fn=lambda _c, _r: None,
+      )
+    finally:
+      allow_stop_finish.set()
+      t_stop.join(timeout=5.0)
     self.assertEqual(errors, [])
 
     st_file = next(Path(env["BQAA_STATE_DIR"]).glob("conv-*.json"))

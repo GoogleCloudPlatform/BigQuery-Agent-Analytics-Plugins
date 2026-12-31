@@ -214,6 +214,15 @@ class TestInitWizard(unittest.TestCase):
             "PATH": os.environ.get("PATH", ""),
         }
         _windows_env_passthrough(self.base_env)
+        if self._testMethodName != "test_write_init_config_fsyncs_directory_after_rename_best_effort":
+            for patcher in (
+                mock.patch.object(os, "fsync", lambda _fd: None),
+                mock.patch.object(init_wizard, "_fsync_dir_best_effort", lambda **_kw: None),
+                mock.patch.object(state, "_fsync_dir", lambda _path: None),
+                mock.patch.object(spool, "_fsync_dir", lambda _path: None),
+            ):
+                patcher.start()
+                self.addCleanup(patcher.stop)
 
     def tearDown(self) -> None:
         self.server.close()
@@ -225,16 +234,46 @@ class TestInitWizard(unittest.TestCase):
         *,
         env: dict[str, str] | None = None,
         stdin_text: str | None = None,
+        in_process: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         run_env = dict(self.base_env if env is None else env)
-        return subprocess.run(
+        if not in_process or stdin_text is not None or not self.workspace.is_dir():
+            return subprocess.run(
+                [sys.executable, "-B", str(_CLI_PATH), *args],
+                cwd=str(self.workspace),
+                env=run_env,
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        prev_cwd = os.getcwd()
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            os.chdir(str(self.workspace))
+            with (
+                mock.patch.dict(os.environ, run_env, clear=True),
+                mock.patch.object(sys, "argv", [str(_CLI_PATH), *args]),
+                mock.patch("sys.stdout", out),
+                mock.patch("sys.stderr", err),
+            ):
+                try:
+                    rc = int(bqaa_agy.main(list(args)))
+                except SystemExit as exc:
+                    if exc.code is None:
+                        rc = 0
+                    elif isinstance(exc.code, int):
+                        rc = exc.code
+                    else:
+                        err.write(f"{exc.code}\n")
+                        rc = 1
+        finally:
+            os.chdir(prev_cwd)
+        return subprocess.CompletedProcess(
             [sys.executable, "-B", str(_CLI_PATH), *args],
-            cwd=str(self.workspace),
-            env=run_env,
-            input=stdin_text,
-            capture_output=True,
-            text=True,
-            timeout=30,
+            rc,
+            out.getvalue(),
+            err.getvalue(),
         )
 
     def test_strict_validators_accept_valid_and_reject_invalid_inputs(self) -> None:
@@ -837,7 +876,7 @@ class TestInitWizard(unittest.TestCase):
             "--partition-expiration-days", "30",
             "--non-interactive",
             "--json",
-        ])
+        ], in_process=False)
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         cli_payload = json.loads(proc.stdout)
         self.assertTrue(cli_payload["ok"])
@@ -5682,6 +5721,7 @@ class TestInitWizard(unittest.TestCase):
                 "--json",
             ],
             env=dry_env,
+            in_process=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(os.stat(ws_tmp).st_mtime_ns, old_ns)
