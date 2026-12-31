@@ -1534,7 +1534,13 @@ def _has_valid_handoff_copy(
     return True
 
 
-def quarantine_corrupt_file(dest_dir: Path, corrupt_path: Path, error: str) -> Path | None:
+def quarantine_corrupt_file(
+    dest_dir: Path,
+    corrupt_path: Path,
+    error: str,
+    *,
+    original_name: str | None = None,
+) -> Path | None:
     """Move a corrupt spool file into dead-letter storage so it cannot block later batches.
 
     If the original file cannot be safely opened or read (for example due to a
@@ -1546,12 +1552,13 @@ def quarantine_corrupt_file(dest_dir: Path, corrupt_path: Path, error: str) -> P
     dl_dir = dead_letter_dir(dest_dir)
     ensure_secure_dir(dl_dir, root_boundary=dest_dir)
     raw = _open_regular_nofollow_read(corrupt_path)
-    target_name = _deterministic_handoff_filename("corrupt", corrupt_path.name, raw)
+    display_name = original_name or corrupt_path.name
+    target_name = _deterministic_handoff_filename("corrupt", display_name, raw)
     target_path = dl_dir / target_name
     if _has_valid_handoff_copy(
         target_path,
         expected_key="original_file",
-        expected_val=corrupt_path.name,
+        expected_val=display_name,
     ):
         _fsync_dir(dl_dir)
         written = target_path
@@ -1562,7 +1569,7 @@ def quarantine_corrupt_file(dest_dir: Path, corrupt_path: Path, error: str) -> P
             "destination": {},
             "quarantined_at": time.time(),
             "reason": _redact(f"corrupt_envelope: {error}", 1000),
-            "original_file": corrupt_path.name,
+            "original_file": display_name,
             "preview": preview,
             "rows": [],
         }
