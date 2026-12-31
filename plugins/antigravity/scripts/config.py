@@ -32,12 +32,29 @@ import tempfile
 from typing import Any, Iterable, Literal, Mapping
 import uuid
 
+try:
+  import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+  _fcntl = None
+
 DEFAULT_DATASET = "agent_analytics"
 DEFAULT_TABLE = "agent_events"
 DEFAULT_LOCATION = "US"
 DEFAULT_HTTP_ENDPOINT = "https://bigquery.googleapis.com"
 MIN_PARTITION_EXPIRATION_DAYS = 1
 MAX_PARTITION_EXPIRATION_DAYS = 36_500
+# How the drainer sends rows: one insertAll request per batch, or one load job
+# per destination every load_job_interval_s seconds or load_job_max_bytes bytes,
+# whichever comes first (see batch_exporter.py).
+TRANSPORTS: tuple[str, ...] = ("insert_all", "load_job")
+DEFAULT_TRANSPORT = "insert_all"
+DEFAULT_LOAD_JOB_INTERVAL_S = 3600
+MIN_LOAD_JOB_INTERVAL_S = 300
+MAX_LOAD_JOB_INTERVAL_S = 21_600
+DEFAULT_LOAD_JOB_MAX_BYTES = 4 * 1024 * 1024
+MIN_LOAD_JOB_MAX_BYTES = 64 * 1024
+# Under the 5 MiB limit of a multipart upload, with room for its other parts.
+HARD_LOAD_JOB_MAX_BYTES = 5 * 1024 * 1024 - 64 * 1024
 # Empty means "no explicit command": bigquery_rest.TokenProvider then uses its
 # built-in chain (BQAA_ACCESS_TOKEN, the ADC file refreshed in-process,
 # `gcloud auth application-default print-access-token`, then
@@ -72,6 +89,10 @@ WORKSPACE_FORBIDDEN_KEYS: frozenset[str] = frozenset({
     "record_hostname",
     "http_endpoint",
     "allow_workspace_destination_override",
+    "transport",
+    "load_job_interval_s",
+    "load_job_max_bytes",
+    "load_job_project",
 })
 
 WORKSPACE_DESTINATION_KEYS: frozenset[str] = frozenset({
@@ -103,6 +124,10 @@ GLOBAL_LAYER_KEYS: frozenset[str] = frozenset({
     "max_row_bytes",
     "max_retry_age_s",
     "http_timeout_s",
+    "transport",
+    "load_job_interval_s",
+    "load_job_max_bytes",
+    "load_job_project",
 })
 
 KNOWN_SETTING_NAMES: frozenset[str] = GLOBAL_TOP_LEVEL_KEYS | GLOBAL_LAYER_KEYS
@@ -143,6 +168,10 @@ _FALSY = frozenset({"false", "0", "no", "off"})
 _AGY_PROJECT_BAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
 # Module flag (not os.name directly) so tests can exercise the Windows rules.
 _IS_WINDOWS = os.name == "nt"
+# The load-job transport needs a drainer lock that keeps other drainers out
+# (fcntl, POSIX only); without one, transport load_job falls back to
+# insert_all. A module flag so tests can exercise both.
+_HAS_EXCLUSIVE_LOCK = _fcntl is not None
 
 
 @dataclass
@@ -203,6 +232,15 @@ class ResolvedConfig:
   # metadata_only, as an opt-out is kept.
   readable_privacy_mode: Literal["full", "metadata_only"] = "full"
   readable_dry_run: bool = False
+  # How the drainer sends rows: "insert_all" or "load_job" (see TRANSPORTS).
+  transport: str = DEFAULT_TRANSPORT
+  # With transport load_job: how long rows may wait, and how many bytes of
+  # rows make a batch due sooner.
+  load_job_interval_s: int = DEFAULT_LOAD_JOB_INTERVAL_S
+  load_job_max_bytes: int = DEFAULT_LOAD_JOB_MAX_BYTES
+  # The project load jobs run (and are billed) in; empty means the
+  # destination's project.
+  load_job_project: str = ""
 
 
 def _get_env_map(env: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -877,6 +915,13 @@ def _parse_privacy_mode(
     if low == "metadata_only":
       return "metadata_only", False
   return "metadata_only", True
+
+
+def _parse_transport(value: Any) -> str | None:
+  if not isinstance(value, str):
+    return None
+  low = value.strip().lower()
+  return low if low in TRANSPORTS else None
 
 
 def default_global_config_path(env: Mapping[str, str] | None = None) -> Path:
@@ -1724,6 +1769,40 @@ def _apply_trusted_layer(
   if fval is not None:
     cfg.http_timeout_s = fval
 
+  if "transport" in layer:
+    transport = _parse_transport(layer["transport"])
+    if transport is None:
+      cfg.warnings.append(
+          f"Ignored transport in {layer_label}: expected insert_all or load_job"
+      )
+    elif transport == "load_job" and not _HAS_EXCLUSIVE_LOCK:
+      cfg.transport = "insert_all"
+      cfg.warnings.append(
+          f"Ignored transport load_job in {layer_label}: it needs fcntl"
+          " (POSIX); using insert_all"
+      )
+    else:
+      cfg.transport = transport
+
+  val = _parse_int(
+      layer.get("load_job_interval_s"),
+      minimum=MIN_LOAD_JOB_INTERVAL_S,
+      maximum=MAX_LOAD_JOB_INTERVAL_S,
+  )
+  if val is not None:
+    cfg.load_job_interval_s = val
+
+  val = _parse_int(
+      layer.get("load_job_max_bytes"),
+      minimum=MIN_LOAD_JOB_MAX_BYTES,
+      maximum=HARD_LOAD_JOB_MAX_BYTES,
+  )
+  if val is not None:
+    cfg.load_job_max_bytes = val
+
+  if isinstance(layer.get("load_job_project"), str):
+    cfg.load_job_project = layer["load_job_project"].strip()
+
   return enabled_set
 
 
@@ -2141,6 +2220,18 @@ def resolve_config(
       ("BQAA_MAX_BATCH_BYTES", "max_batch_bytes", 4096, 10 * 1024 * 1024),
       ("BQAA_MAX_ROW_BYTES", "max_row_bytes", 1024, 10 * 1024 * 1024),
       ("BQAA_MAX_RETRY_AGE_S", "max_retry_age_s", 60, 7 * 86_400),
+      (
+          "BQAA_LOAD_JOB_INTERVAL_S",
+          "load_job_interval_s",
+          MIN_LOAD_JOB_INTERVAL_S,
+          MAX_LOAD_JOB_INTERVAL_S,
+      ),
+      (
+          "BQAA_LOAD_JOB_MAX_BYTES",
+          "load_job_max_bytes",
+          MIN_LOAD_JOB_MAX_BYTES,
+          HARD_LOAD_JOB_MAX_BYTES,
+      ),
   ):
     if env_key in env_map:
       iv = _parse_int(env_map[env_key], minimum=lo, maximum=hi)
@@ -2153,6 +2244,27 @@ def resolve_config(
     if fv is not None:
       cfg.http_timeout_s = fv
       env_applied = True
+
+  if (env_map.get("BQAA_TRANSPORT") or "").strip():
+    transport = _parse_transport(env_map["BQAA_TRANSPORT"])
+    if transport is None:
+      cfg.warnings.append(
+          "Ignored BQAA_TRANSPORT: expected insert_all or load_job"
+      )
+    elif transport == "load_job" and not _HAS_EXCLUSIVE_LOCK:
+      cfg.transport = "insert_all"
+      cfg.warnings.append(
+          "Ignored BQAA_TRANSPORT=load_job: it needs fcntl (POSIX); using"
+          " insert_all"
+      )
+      env_applied = True
+    else:
+      cfg.transport = transport
+      env_applied = True
+
+  if "BQAA_LOAD_JOB_PROJECT" in env_map:
+    cfg.load_job_project = (env_map["BQAA_LOAD_JOB_PROJECT"] or "").strip()
+    env_applied = True
 
   if env_trace_true:
     env_applied = True

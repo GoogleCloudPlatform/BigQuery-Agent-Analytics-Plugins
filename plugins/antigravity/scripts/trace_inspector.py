@@ -3017,6 +3017,9 @@ _SETTING_NAMES = frozenset({
     "gcp_project",
     "http_endpoint",
     "http_timeout_s",
+    "load_job_interval_s",
+    "load_job_max_bytes",
+    "load_job_project",
     "location",
     "max_batch_bytes",
     "max_retry_age_s",
@@ -3029,6 +3032,7 @@ _SETTING_NAMES = frozenset({
     "state_dir",
     "table",
     "tags",
+    "transport",
     "user_id",
     "version",
 })
