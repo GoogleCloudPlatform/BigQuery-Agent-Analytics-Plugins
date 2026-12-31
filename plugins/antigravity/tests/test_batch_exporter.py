@@ -17795,6 +17795,51 @@ class ChangedContentTest(_ExporterTestBase):
                 got = [r.get("content") for r in self.server.table]
             self.assertEqual(got, [{"text": "FULL_V2"}, None])
 
+        # A hand-restored pre-downgrade lu-<20ns>-*.json file parked behind a post-switch
+        # full uncertain batch (pos[2] == False) with null JSON quarantined_at and no
+        # replayed_origins must still derive its timestamp from path.name and be suppressed.
+        with self.subTest(
+            case="hand_restored_pre_downgrade_lu_null_quarantined_at_behind_full_uncertain"
+        ):
+            self._fresh()
+            t_900 = float(self.clock.wall)
+            t_1000 = t_900 + 100.0
+            t_1050 = t_900 + 150.0
+            self.clock.wall = t_1000
+            self.server.reply_done = True
+            self._envelope("m_v1_null_q.json", [meta_v1])
+            self.assertEqual(self._run(force=True), _DONE)
+            self.clock.wall = t_1050
+            self.server.reply_done = False
+            self._end_uncertain(self._envelope("u_full_null_q.json", [full_v2]))
+            self.server.reply_done = True
+            ended = json.loads(
+                (self.dest / batch_exporter.COMPLETED_FILENAME).read_bytes()
+            )["batches"]
+            unc_batch = ended[-1]
+            self.assertEqual(unc_batch["outcome"], "uncertain")
+            primary_copy = batch_exporter._uncertain_name(
+                unc_batch["files"][0], unc_batch["job_id"]
+            )
+            (batch_exporter.uncertain_dir(self.dest) / primary_copy).unlink()
+            lu_name = f"lu-{int(t_900 * 1_000_000_000):020d}-{'a' * 32}.json"
+            restored = self.dest / lu_name
+            restored.write_bytes(
+                json.dumps(
+                    dict(
+                        self._envelope_dict([full_secret]),
+                        quarantined_at=None,
+                        job_id=unc_batch["job_id"],
+                    )
+                ).encode("utf-8")
+            )
+            res = self._run(force=True)
+            self.assertEqual(res, _DONE)
+            self.assertEqual(res.rows_already_loaded, 1)
+            with self.server.lock:
+                got = [r.get("content") for r in self.server.table]
+            self.assertEqual(got, [None])
+
     def test_multimodal_stale_full_replay_not_delegated_ahead_of_co_pending_meta(self) -> None:
         full_mm = _row(
             "ev-mm-deg",
@@ -18130,6 +18175,142 @@ class ChangedContentTest(_ExporterTestBase):
             with self.server.lock:
                 self.assertEqual(self.server.table, [])
 
+        # If _post or _step_submitted triggers _ensure_table (after_job=False or True)
+        # and p_meta is rewritten on disk during tables.insert so the second _step_sealed
+        # iteration drops the manifest, staged delegates must NOT leak to insertAll.
+        for after_job in (False, True):
+            with self.subTest(
+                case=f"ensure_table_drop_does_not_delegate_staged_mm_full_after_job_{after_job}"
+            ):
+                p_full, p_meta = stage_pair(old_full_mtime=False)
+                if after_job:
+                    self.server.next_job_errors = [("notFound", "Not found: Table agent_events")]
+                else:
+                    self.server.faults["upload"].append(
+                        ("status", 404, _error(404, "Not found: Table agent_events", "notFound"))
+                    )
+                real_create = batch_exporter._Run._create_table
+                tampered: list[bool] = []
+
+                def tamper_during_create(run_self: Any, m: Any, deferred: str) -> Any:
+                    out = real_create(run_self, m, deferred)
+                    if not tampered:
+                        tampered.append(True)
+                        env = json.loads(p_meta.read_bytes())
+                        env["rows"][0]["attributes"] = json.dumps(
+                            {"model": "mutated-during-create", "privacy_mode": "metadata_only"}
+                        )
+                        p_meta.write_bytes(json.dumps(env).encode("utf-8"))
+                    return out
+
+                with mock.patch.object(batch_exporter._Run, "_create_table", tamper_during_create):
+                    res = self._run(force=True)
+                self.assertTrue(tampered)
+                self.assertEqual(res.delegate, (), res)
+                self.assertIsNone(self._manifest())
+                self.assertEqual(set(self._pending_names()), {p_full.name, p_meta.name})
+                self._until_quiet(force=True)
+                self.assertEqual(self._pending_names(), [])
+                with self.server.lock:
+                    got = [r.get("content") for r in self.server.table]
+                self.assertEqual(got, [None])
+
+        # Streaming-only envelopes (attempts >= 1 or pending_dead_letters) must participate
+        # in downgrade replay ordering and taken/blocked_ids/_PendingDelegate gating in both
+        # directions: newer streaming-only meta blocking older loadable full, and aged
+        # streaming-only full waiting behind fresh loadable meta under force=False.
+        for stream_kind in ("attempts", "pending_dead_letters"):
+            with self.subTest(
+                case=f"streaming_only_meta_blocks_older_loadable_full_{stream_kind}"
+            ):
+                self._fresh()
+                self.server.reply_done = True
+                t0 = float(self.clock.wall)
+                self.clock.advance(100)
+                t1 = float(self.clock.wall)
+                self.clock.advance(50)
+                full_loadable = _row(
+                    "ev-mm-deg",
+                    content=json.dumps({"text": "SECRET_STREAM_META_BLOCK"}),
+                    attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+                )
+                p_full = self.dest / f"replay-{0:032x}.json"
+                p_meta = self.dest / f"dl-{int(t1 * 1_000_000_000):020d}-1-00000001.json"
+                p_full.write_bytes(
+                    json.dumps(
+                        dict(
+                            self._envelope_dict([full_loadable]),
+                            replayed_from=f"dl-{int(t0 * 1_000_000_000):020d}-1-00000000.json",
+                            quarantined_at=t0,
+                        )
+                    ).encode("utf-8")
+                )
+                meta_env = dict(self._envelope_dict([meta_row]), quarantined_at=t1)
+                if stream_kind == "attempts":
+                    meta_env["attempts"] = 3
+                else:
+                    meta_env["pending_dead_letters"] = [
+                        {"reason": "row_error", "rows": [_row("ev-pdl-other")]}
+                    ]
+                p_meta.write_bytes(json.dumps(meta_env).encode("utf-8"))
+                res = self._run(force=True)
+                self.assertEqual(res.delegate, (p_meta,), res)
+                self.assertIn(p_full.name, self._pending_names())
+                with self.server.lock:
+                    self.assertEqual(self.server.table, [])
+
+            with self.subTest(
+                case=f"aged_streaming_only_full_waits_for_fresh_loadable_meta_{stream_kind}"
+            ):
+                self._fresh()
+                self.server.reply_done = True
+                t0 = float(self.clock.wall)
+                self.clock.advance(100)
+                t1 = float(self.clock.wall)
+                self.clock.advance(50)
+                full_loadable = _row(
+                    "ev-mm-deg",
+                    content=json.dumps({"text": "SECRET_AGED_STREAM_FULL"}),
+                    attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+                )
+                p_full = self.dest / f"dl-{int(t0 * 1_000_000_000):020d}-1-00000000.json"
+                p_meta = self.dest / f"replay-{1:032x}.json"
+                full_env = dict(self._envelope_dict([full_loadable]), quarantined_at=t0)
+                if stream_kind == "attempts":
+                    full_env["attempts"] = 3
+                else:
+                    full_env["pending_dead_letters"] = [
+                        {"reason": "row_error", "rows": [_row("ev-pdl-other")]}
+                    ]
+                p_full.write_bytes(json.dumps(full_env).encode("utf-8"))
+                p_meta.write_bytes(
+                    json.dumps(
+                        dict(
+                            self._envelope_dict([meta_row]),
+                            replayed_from=f"dl-{int(t1 * 1_000_000_000):020d}-1-00000001.json",
+                            quarantined_at=t1,
+                        )
+                    ).encode("utf-8")
+                )
+                old_t = self.clock.wall - float(self.cfg.load_job_interval_s) - 60.0
+                os.utime(p_full, (old_t, old_t))
+                os.utime(p_meta, (self.clock.wall, self.clock.wall))
+                res = self._run(force=False)
+                self.assertEqual(res.delegate, (), res)
+                self.assertTrue(res.waiting, res)
+                self.assertEqual(set(self._pending_names()), {p_full.name, p_meta.name})
+                # Once forced, meta_row loads first and full_loadable is stripped from p_full.
+                res2 = self._run(force=True)
+                with self.server.lock:
+                    got = [r.get("content") for r in self.server.table]
+                self.assertEqual(got, [None])
+                if stream_kind == "attempts":
+                    self.assertEqual(res2.delegate, (), res2)
+                    self.assertEqual(self._pending_names(), [])
+                else:
+                    self.assertEqual(res2.delegate, (p_full,), res2)
+                    self.assertEqual(json.loads(p_full.read_bytes())["rows"], [])
+
     def test_released_uncertain_meta_blocks_co_pending_full_and_hand_restored_parked_sibling(
         self,
     ) -> None:
@@ -18338,6 +18519,77 @@ class ChangedContentTest(_ExporterTestBase):
                 with self.server.lock:
                     got = [r.get("content") for r in self.server.table]
                 self.assertEqual(got, [None])
+
+        # Two or more distinct non-metadata_only versions parked behind a metadata_only
+        # uncertain batch must NOT mutually re-park each other forever once u_meta's
+        # primary metadata_only copy has been removed and the parked files are replayed.
+        for with_u_full in (False, True):
+            with self.subTest(
+                case=f"two_distinct_full_versions_behind_removed_u_meta_export_u_full_{with_u_full}"
+            ):
+                self._fresh()
+                full_a = _row(
+                    "ev-unc-rel",
+                    content=json.dumps({"text": "FULL_VERSION_A"}),
+                    attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+                )
+                full_b = _row(
+                    "ev-unc-rel",
+                    content=json.dumps({"text": "FULL_VERSION_B"}),
+                    attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+                )
+                u_full_job_id: str | None = None
+                if with_u_full:
+                    self._end_uncertain(self._envelope("u_full_prior.json", [full_v2]))
+                    ended_0 = json.loads(
+                        (self.dest / batch_exporter.COMPLETED_FILENAME).read_bytes()
+                    )["batches"]
+                    u_full_b = ended_0[-1]
+                    u_full_job_id = u_full_b["job_id"]
+                    u_full_copy = batch_exporter._uncertain_name(
+                        u_full_b["files"][0], u_full_job_id
+                    )
+                    (batch_exporter.uncertain_dir(self.dest) / u_full_copy).unlink()
+                    self.clock.advance(60)
+                self._end_uncertain(self._envelope("u_meta_two.json", [meta_v1]))
+                ended = json.loads(
+                    (self.dest / batch_exporter.COMPLETED_FILENAME).read_bytes()
+                )["batches"]
+                u_meta_b = ended[-1]
+                u_meta_copy = batch_exporter._uncertain_name(
+                    u_meta_b["files"][0], u_meta_b["job_id"]
+                )
+                self.clock.advance(60)
+                quarantine_at(self.clock.wall, full_a)
+                self.clock.advance(10)
+                quarantine_at(self.clock.wall, full_b)
+                self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 2)
+                self.assertEqual(self._run(enabled=False), _DONE)
+                unc_files = self._uncertain_files()
+                self.assertEqual(len(unc_files), 3)
+                # Operator checks u_meta, removes its primary metadata_only copy, and
+                # replays both parked full siblings.
+                (batch_exporter.uncertain_dir(self.dest) / u_meta_copy).unlink()
+                dl_dir = spool.dead_letter_dir(self.dest)
+                spool.ensure_secure_dir(dl_dir, root_boundary=self.dest)
+                for p in self._uncertain_files():
+                    if u_full_job_id is not None:
+                        env_p = json.loads(p.read_bytes())
+                        env_p["replayed_job_ids"] = [u_full_job_id]
+                        p.write_bytes(json.dumps(env_p).encode("utf-8"))
+                    os.replace(p, dl_dir / p.name)
+                self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 2)
+                self.server.reply_done = True
+                self._until_quiet(force=True)
+                self.assertEqual(self._pending_names(), [])
+                self.assertEqual(self._uncertain(), [])
+                with self.server.lock:
+                    got = sorted(
+                        r["content"]["text"]
+                        for r in self.server.table
+                        if isinstance(r.get("content"), dict)
+                    )
+                self.assertEqual(got, ["FULL_VERSION_A", "FULL_VERSION_B"])
 
 
 if __name__ == "__main__":
