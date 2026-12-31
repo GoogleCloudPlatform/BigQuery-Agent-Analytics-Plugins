@@ -1413,6 +1413,49 @@ def read_envelope(path: Path) -> dict[str, Any]:
     return parsed
 
 
+_MAX_REPLAY_PROVENANCE = 16
+
+
+def _replay_origins(envelope: Mapping[str, Any]) -> list[str]:
+    """Return deduplicated prior dead-letter/uncertain copy names carried by ``envelope``."""
+    out: list[str] = []
+    seen: set[str] = set()
+    candidates: list[Any] = []
+    if "replayed_from" in envelope:
+        candidates.append(envelope.get("replayed_from"))
+    raw_origins = envelope.get("replayed_origins")
+    if isinstance(raw_origins, list):
+        candidates.extend(reversed(raw_origins))
+    for item in candidates:
+        if isinstance(item, str) and item and item not in seen:
+            seen.add(item)
+            out.append(item)
+            if len(out) >= _MAX_REPLAY_PROVENANCE:
+                break
+    out.reverse()
+    return out
+
+
+def _replayed_job_ids(envelope: Mapping[str, Any]) -> list[str]:
+    """Return deduplicated authorized uncertain job IDs carried by ``envelope``."""
+    out: list[str] = []
+    seen: set[str] = set()
+    candidates: list[Any] = []
+    if "quarantined_at" in envelope:
+        candidates.append(envelope.get("job_id"))
+    raw_jobs = envelope.get("replayed_job_ids")
+    if isinstance(raw_jobs, list):
+        candidates.extend(reversed(raw_jobs))
+    for item in candidates:
+        if isinstance(item, str) and item and item not in seen:
+            seen.add(item)
+            out.append(item)
+            if len(out) >= _MAX_REPLAY_PROVENANCE:
+                break
+    out.reverse()
+    return out
+
+
 def quarantine_rows(
     dest_dir: Path,
     envelope: Mapping[str, Any],
@@ -1442,6 +1485,12 @@ def quarantine_rows(
     }
     if bool(envelope.get("dry_run")):
         dl_envelope["dry_run"] = True
+    origins = _replay_origins(envelope)
+    if origins:
+        dl_envelope["replayed_origins"] = origins
+    job_ids = _replayed_job_ids(envelope)
+    if job_ids:
+        dl_envelope["replayed_job_ids"] = job_ids
     return write_envelope_atomic(dl_dir, dl_envelope, filename=_new_envelope_filename("dl-"))
 
 
@@ -1601,6 +1650,12 @@ def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
             }
             if is_dry_run:
                 new_env["dry_run"] = True
+            origins = _replay_origins(env)
+            if origins:
+                new_env["replayed_origins"] = origins
+            job_ids = _replayed_job_ids(env)
+            if job_ids:
+                new_env["replayed_job_ids"] = job_ids
             write_envelope_atomic(dest_dir, new_env, filename=target_name)
             created_handoff = True
         try:
