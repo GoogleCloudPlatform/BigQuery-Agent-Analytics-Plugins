@@ -38,6 +38,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import bisect
 import errno
 import hashlib
 import importlib
@@ -1167,7 +1168,12 @@ def _call_matches_tx_step(
         return False
     id_match = bool(call.tool_call_id and s_id and call.tool_call_id == s_id)
     span_match = bool(call.span_id and s_span and call.span_id == s_span)
-    if not id_match and not span_match and not _tools_compatible(call.tool_name, s_tool):
+    if (id_match or span_match) and call.inv and s_inv and call.inv != s_inv:
+        return False
+    if span_match and not id_match:
+        if not _tools_compatible(call.tool_name, s_tool) and s_tool not in ("generic", "tool"):
+            return False
+    elif not id_match and not _tools_compatible(call.tool_name, s_tool):
         return False
 
     if call.end_key is not None:
@@ -1189,14 +1195,17 @@ def _call_matches_tx_step(
             if s_failed and not cmd_like:
                 return False
 
-    if id_match or span_match:
-        return True
-
     has_subsec = step_at != math.floor(step_at)
     same_inv = bool(call.inv and s_inv and call.inv == s_inv)
     if call.turn_start_at > 0.0:
         if step_at + 1e-9 < math.floor(call.turn_start_at):
             return False
+    if call.earlier_end_at > 0.0:
+        bound = call.earlier_end_at if has_subsec else math.floor(call.earlier_end_at)
+        if step_at + 1e-9 < bound:
+            return False
+    if id_match:
+        return True
     if call.start_key is not None and not same_inv:
         start_at = float(call.start_key[0])
         start_bound = start_at if has_subsec else math.floor(start_at)
@@ -1204,10 +1213,6 @@ def _call_matches_tx_step(
             return False
     if call.end_key is not None and not same_inv:
         if step_at > float(call.end_key[0]) + 1e-9:
-            return False
-    if call.earlier_end_at > 0.0:
-        bound = call.earlier_end_at if has_subsec else math.floor(call.earlier_end_at)
-        if step_at + 1e-9 < bound:
             return False
     if next_call_at is not None and next_call_at > 0.0:
         if math.floor(step_at) >= math.floor(next_call_at) and math.floor(next_call_at) > math.floor(call.max_at):
@@ -1221,6 +1226,253 @@ def _call_matches_tx_step(
         if call.inv and s_inv and call.inv != s_inv:
             return False
     return True
+
+
+class _StepCallIndex:
+    """Sublinear O(1)/O(log K) matcher over `_HookCall` candidates for one step."""
+
+    def __init__(self, calls: list[_HookCall]) -> None:
+        self.calls = calls
+        n = len(calls)
+        self.next_ats: list[float | None] = [
+            calls[i + 1].max_at if i + 1 < n else None for i in range(n)
+        ]
+        req = [
+            max(
+                math.floor(c.turn_start_at) if c.turn_start_at > 0.0 else 0.0,
+                math.floor(c.earlier_end_at) if c.earlier_end_at > 0.0 else 0.0,
+            )
+            for c in calls
+        ]
+        suffix_min = [0.0] * (n + 1)
+        if n:
+            suffix_min[n - 1] = req[n - 1]
+            for i in range(n - 2, -1, -1):
+                suffix_min[i] = req[i] if req[i] < suffix_min[i + 1] else suffix_min[i + 1]
+        self.suffix_min_req = suffix_min
+
+        self.by_span: dict[str, list[int]] = {}
+        self.span_pos: dict[str, int] = {}
+        self.by_id: dict[str, list[int]] = {}
+        self.id_pos: dict[str, int] = {}
+        self.by_inv: dict[str, list[int]] = {}
+        self.inv_pos: dict[str, int] = {}
+        self.open_indices: list[int] = []
+        self.open_pos = 0
+        self.closed_indices: list[int] = []
+        self.closed_end_ats: list[float] = []
+
+        for idx, c in enumerate(calls):
+            if c.span_id:
+                self.by_span.setdefault(c.span_id, []).append(idx)
+            if c.tool_call_id:
+                self.by_id.setdefault(c.tool_call_id, []).append(idx)
+            if c.inv:
+                self.by_inv.setdefault(c.inv, []).append(idx)
+            if c.end_key is None:
+                self.open_indices.append(idx)
+            else:
+                self.closed_indices.append(idx)
+                self.closed_end_ats.append(float(c.end_key[0]))
+
+    def _first_in_bucket(
+        self,
+        bucket: dict[str, list[int]],
+        cursors: dict[str, int],
+        lookup_key: str,
+        *,
+        step_at: float,
+        s_inv: str,
+        s_span: str,
+        s_tool: str,
+        s_id: str,
+        s_code: int | None,
+        s_failed: bool,
+    ) -> int | None:
+        if not lookup_key:
+            return None
+        lst = bucket.get(lookup_key)
+        if not lst:
+            return None
+        calls = self.calls
+        next_ats = self.next_ats
+        suffix_min = self.suffix_min_req
+        pos = cursors.get(lookup_key, 0)
+        while pos < len(lst) and calls[lst[pos]].matched:
+            pos += 1
+        cursors[lookup_key] = pos
+        for k in range(pos, len(lst)):
+            idx_c = lst[k]
+            if step_at + 1e-9 < suffix_min[idx_c]:
+                break
+            cand = calls[idx_c]
+            if _call_matches_tx_step(
+                cand,
+                step_at=step_at,
+                s_inv=s_inv,
+                s_span=s_span,
+                s_tool=s_tool,
+                s_id=s_id,
+                s_code=s_code,
+                s_failed=s_failed,
+                next_call_at=next_ats[idx_c],
+            ):
+                return idx_c
+        return None
+
+    def match(
+        self,
+        *,
+        step_at: float,
+        s_inv: str,
+        s_span: str,
+        s_tool: str,
+        s_id: str,
+        s_code: int | None,
+        s_failed: bool,
+    ) -> _HookCall | None:
+        calls = self.calls
+        # Rank 0: exact span_id or tool_call_id match (pick earliest index).
+        r0_span = self._first_in_bucket(
+            self.by_span,
+            self.span_pos,
+            s_span,
+            step_at=step_at,
+            s_inv=s_inv,
+            s_span=s_span,
+            s_tool=s_tool,
+            s_id=s_id,
+            s_code=s_code,
+            s_failed=s_failed,
+        )
+        r0_id = self._first_in_bucket(
+            self.by_id,
+            self.id_pos,
+            s_id,
+            step_at=step_at,
+            s_inv=s_inv,
+            s_span=s_span,
+            s_tool=s_tool,
+            s_id=s_id,
+            s_code=s_code,
+            s_failed=s_failed,
+        )
+        best_r0: int | None = None
+        if r0_span is not None and r0_id is not None:
+            best_r0 = r0_span if r0_span <= r0_id else r0_id
+        elif r0_span is not None:
+            best_r0 = r0_span
+        elif r0_id is not None:
+            best_r0 = r0_id
+        if best_r0 is not None:
+            chosen = calls[best_r0]
+            chosen.matched = True
+            return chosen
+
+        # Rank 1: same-invocation compatible call.
+        if s_inv:
+            r1 = self._first_in_bucket(
+                self.by_inv,
+                self.inv_pos,
+                s_inv,
+                step_at=step_at,
+                s_inv=s_inv,
+                s_span=s_span,
+                s_tool=s_tool,
+                s_id=s_id,
+                s_code=s_code,
+                s_failed=s_failed,
+            )
+            if r1 is not None:
+                chosen = calls[r1]
+                chosen.matched = True
+                return chosen
+
+        # Rank 2: cross-inv or unattributed call (`same_inv` is always False here).
+        next_ats = self.next_ats
+        suffix_min = self.suffix_min_req
+        best_r2: int | None = None
+
+        open_lst = self.open_indices
+        opos = self.open_pos
+        while opos < len(open_lst) and calls[open_lst[opos]].matched:
+            opos += 1
+        self.open_pos = opos
+        for k in range(opos, len(open_lst)):
+            idx_c = open_lst[k]
+            if step_at + 1e-9 < suffix_min[idx_c]:
+                break
+            if _call_matches_tx_step(
+                calls[idx_c],
+                step_at=step_at,
+                s_inv=s_inv,
+                s_span=s_span,
+                s_tool=s_tool,
+                s_id=s_id,
+                s_code=s_code,
+                s_failed=s_failed,
+                next_call_at=next_ats[idx_c],
+            ):
+                best_r2 = idx_c
+                break
+
+        closed_lst = self.closed_indices
+        if closed_lst:
+            lo = bisect.bisect_left(self.closed_end_ats, step_at - 1e-9)
+            for k in range(lo, len(closed_lst)):
+                idx_c = closed_lst[k]
+                if best_r2 is not None and idx_c >= best_r2:
+                    break
+                if step_at + 1e-9 < suffix_min[idx_c]:
+                    break
+                if _call_matches_tx_step(
+                    calls[idx_c],
+                    step_at=step_at,
+                    s_inv=s_inv,
+                    s_span=s_span,
+                    s_tool=s_tool,
+                    s_id=s_id,
+                    s_code=s_code,
+                    s_failed=s_failed,
+                    next_call_at=next_ats[idx_c],
+                ):
+                    best_r2 = idx_c
+                    break
+
+        if best_r2 is not None:
+            chosen = calls[best_r2]
+            chosen.matched = True
+            return chosen
+        return None
+
+
+class _StepMaxFenwick:
+    """Prefix-maximum Fenwick tree keyed by compressed integer `step_index`."""
+
+    def __init__(self, coords: list[int]) -> None:
+        self._coords = coords
+        self._tree: list[tuple[Any, ...]] = [()] * (len(coords) + 1)
+
+    def update(self, step: int, val: tuple[Any, ...]) -> None:
+        if not val:
+            return
+        idx = bisect.bisect_left(self._coords, step) + 1
+        n = len(self._coords)
+        tree = self._tree
+        while idx <= n:
+            if val > tree[idx]:
+                tree[idx] = val
+            idx += idx & -idx
+
+    def query_lt(self, step: int) -> tuple[Any, ...]:
+        idx = bisect.bisect_left(self._coords, step)
+        best: tuple[Any, ...] = ()
+        tree = self._tree
+        while idx > 0:
+            if tree[idx] > best:
+                best = tree[idx]
+            idx -= idx & -idx
+        return best
 
 
 def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -1431,12 +1683,15 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         tx_steps.append((key, step, inv, ended, denied, row, None))
 
     # Match authoritative non-denied transcript TOOL_COMPLETED rows to compatible _HookCalls.
+    step_call_idx: dict[int, _StepCallIndex] = {
+        s_num: _StepCallIndex(s_calls) for s_num, s_calls in calls_by_step.items() if s_calls
+    }
     matched_tx: list[tuple[tuple[Any, ...], int, str, bool, bool, dict[str, Any], _HookCall | None]] = []
     for key, step, inv, ended, denied, row, _ in tx_steps:
         matched_call: _HookCall | None = None
         if ended and not denied:
-            step_calls = calls_by_step.get(step)
-            if step_calls:
+            s_matcher = step_call_idx.get(step)
+            if s_matcher is not None:
                 attrs = _parse_json_col(row.get("attributes"))
                 attrs = attrs if isinstance(attrs, dict) else {}
                 content = _parse_json_col(row.get("content"))
@@ -1453,40 +1708,15 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     or bool(row.get("error_message"))
                     or (s_code is not None and s_code != 0)
                 )
-                step_at = float(key[0])
-                # Prefer exact span_id or tool_call_id match first, then same-inv compatible call, then any compatible call.
-                candidates: list[tuple[int, int, _HookCall]] = []
-                for idx_c, cand in enumerate(step_calls):
-                    nxt_at = (
-                        step_calls[idx_c + 1].max_at
-                        if idx_c + 1 < len(step_calls)
-                        else None
-                    )
-                    if not _call_matches_tx_step(
-                        cand,
-                        step_at=step_at,
-                        s_inv=inv,
-                        s_span=s_span,
-                        s_tool=s_tool,
-                        s_id=s_id,
-                        s_code=s_code,
-                        s_failed=s_failed,
-                        next_call_at=nxt_at,
-                    ):
-                        continue
-                    exact_rank = (
-                        0
-                        if (
-                            (s_span and cand.span_id == s_span)
-                            or (s_id and cand.tool_call_id == s_id)
-                        )
-                        else (1 if (inv and cand.inv == inv) else 2)
-                    )
-                    candidates.append((exact_rank, idx_c, cand))
-                if candidates:
-                    candidates.sort(key=lambda item: (item[0], item[1]))
-                    matched_call = candidates[0][2]
-                    matched_call.matched = True
+                matched_call = s_matcher.match(
+                    step_at=float(key[0]),
+                    s_inv=inv,
+                    s_span=s_span,
+                    s_tool=s_tool,
+                    s_id=s_id,
+                    s_code=s_code,
+                    s_failed=s_failed,
+                )
         matched_tx.append((key, step, inv, ended, denied, row, matched_call))
 
     # Any provisional call that was NOT replaced stays in the timeline and acts as a tool boundary in its turn.
@@ -1511,57 +1741,126 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         )
     )
 
-    last_tool_by_inv: dict[str, tuple[int, tuple[Any, ...]]] = {}
-    last_llm_by_inv: dict[str, tuple[int, tuple[Any, ...]]] = {}
+    steps_by_inv: dict[str, set[int]] = {}
+    for _, s_val, inv_val, _, _, _, _ in matched_tx:
+        steps_by_inv.setdefault(inv_val, set()).add(s_val)
+    coords_by_inv: dict[str, list[int]] = {}
+    for inv_val, s_set in steps_by_inv.items():
+        for h_step, _, _ in hook_llms_by_inv.get(inv_val, ()):
+            s_set.add(h_step)
+        for u_step, _, _ in unreplaced_by_inv.get(inv_val, ()):
+            s_set.add(u_step)
+        coords_by_inv[inv_val] = sorted(s_set)
+
+    tx_tool_bit: dict[str, _StepMaxFenwick] = {}
+    tx_llm_bit: dict[str, _StepMaxFenwick] = {}
+    hook_llm_live_bit: dict[str, _StepMaxFenwick] = {}
+    hook_llm_sec_bit: dict[str, _StepMaxFenwick] = {}
+    hook_llm_sorted: dict[str, list[tuple[int, int, tuple[Any, ...]]]] = {}
+    hook_llm_cursor: dict[str, int] = {}
+    unrep_live_bit: dict[str, _StepMaxFenwick] = {}
+    unrep_sec_bit: dict[str, _StepMaxFenwick] = {}
+    unrep_sorted: dict[str, list[tuple[int, int, tuple[Any, ...]]]] = {}
+    unrep_cursor: dict[str, int] = {}
+
+    for inv_val, coords in coords_by_inv.items():
+        h_entries = hook_llms_by_inv.get(inv_val)
+        if h_entries:
+            if inv_val:
+                live_bit = _StepMaxFenwick(coords)
+                for h_step, h_key, _ in h_entries:
+                    live_bit.update(h_step, h_key)
+                hook_llm_live_bit[inv_val] = live_bit
+            hook_llm_sec_bit[inv_val] = _StepMaxFenwick(coords)
+            hook_llm_sorted[inv_val] = sorted(
+                ((h_sec, h_step, h_key) for h_step, h_key, h_sec in h_entries),
+                key=lambda x: x[0],
+            )
+            hook_llm_cursor[inv_val] = 0
+        u_entries = unreplaced_by_inv.get(inv_val)
+        if u_entries:
+            if inv_val:
+                u_live = _StepMaxFenwick(coords)
+                for u_step, u_key, _ in u_entries:
+                    u_live.update(u_step, u_key)
+                unrep_live_bit[inv_val] = u_live
+            unrep_sec_bit[inv_val] = _StepMaxFenwick(coords)
+            unrep_sorted[inv_val] = sorted(
+                ((u_sec, u_step, u_key) for u_step, u_key, u_sec in u_entries),
+                key=lambda x: x[0],
+            )
+            unrep_cursor[inv_val] = 0
 
     for key, step, inv, ended, denied, row, mcall in matched_tx:
         raw_sec = math.floor(float(key[0]))
         b_entry = begun.get(inv)
         floor: tuple[Any, ...] = ()
+        in_live_turn = bool(inv)
         if b_entry is not None:
             start_key, first_step, prev_turn_at = b_entry
             start_sec = math.floor(float(start_key[0]))
-            if step >= first_step:
-                if first_step > 0 or prev_turn_at > 0.0 or raw_sec >= start_sec:
-                    floor = start_key
-            elif prev_turn_at > 0.0 and raw_sec >= start_sec:
+            if raw_sec >= start_sec and (step >= first_step or prev_turn_at > 0.0):
                 floor = start_key
+                in_live_turn = bool(inv)
+            else:
+                in_live_turn = bool(inv and mcall is not None)
 
         if ended:
             if mcall is not None:
                 floor = max(floor, mcall.hook_floor)
-            prior_llm = last_llm_by_inv.get(inv)
-            if prior_llm is not None and prior_llm[0] < step:
-                floor = max(floor, prior_llm[1])
-            same_epoch = b_entry is None or step >= b_entry[1]
-            for h_step, h_key, h_sec in hook_llms_by_inv.get(inv, ()):
-                if h_step < step and ((bool(inv) and same_epoch) or h_sec <= raw_sec):
-                    floor = max(floor, h_key)
+            l_bit = tx_llm_bit.get(inv)
+            if l_bit is not None:
+                floor = max(floor, l_bit.query_lt(step))
+            h_list = hook_llm_sorted.get(inv)
+            if h_list is not None:
+                h_cur = hook_llm_cursor[inv]
+                h_sbit = hook_llm_sec_bit[inv]
+                while h_cur < len(h_list) and h_list[h_cur][0] <= raw_sec:
+                    _, h_st, h_ky = h_list[h_cur]
+                    h_sbit.update(h_st, h_ky)
+                    h_cur += 1
+                hook_llm_cursor[inv] = h_cur
+                floor = max(floor, h_sbit.query_lt(step))
+                if in_live_turn:
+                    h_lbit = hook_llm_live_bit.get(inv)
+                    if h_lbit is not None:
+                        floor = max(floor, h_lbit.query_lt(step))
         else:
-            prior_tool = last_tool_by_inv.get(inv)
-            if prior_tool is not None and prior_tool[0] < step:
-                floor = max(floor, prior_tool[1])
-            for u_step, u_key, u_sec in unreplaced_by_inv.get(inv, ()):
-                if u_step < step and u_sec <= raw_sec:
-                    floor = max(floor, u_key)
+            t_bit = tx_tool_bit.get(inv)
+            if t_bit is not None:
+                floor = max(floor, t_bit.query_lt(step))
+            u_list = unrep_sorted.get(inv)
+            if u_list is not None:
+                u_cur = unrep_cursor[inv]
+                u_sbit = unrep_sec_bit[inv]
+                while u_cur < len(u_list) and u_list[u_cur][0] <= raw_sec:
+                    _, u_st, u_ky = u_list[u_cur]
+                    u_sbit.update(u_st, u_ky)
+                    u_cur += 1
+                unrep_cursor[inv] = u_cur
+                floor = max(floor, u_sbit.query_lt(step))
+                if in_live_turn:
+                    u_lbit = unrep_live_bit.get(inv)
+                    if u_lbit is not None:
+                        floor = max(floor, u_lbit.query_lt(step))
 
         if key < floor:
             key = floor + key
 
-        if ended:
-            prev_t = last_tool_by_inv.get(inv)
-            if prev_t is None or key >= prev_t[1]:
-                last_tool_by_inv[inv] = (
-                    max(step, prev_t[0]) if prev_t is not None and key == prev_t[1] else step,
-                    key,
-                )
-        else:
-            prev_l = last_llm_by_inv.get(inv)
-            if prev_l is None or key >= prev_l[1]:
-                last_llm_by_inv[inv] = (
-                    max(step, prev_l[0]) if prev_l is not None and key == prev_l[1] else step,
-                    key,
-                )
+        coords = coords_by_inv.get(inv)
+        if coords and len(coords) > 1:
+            if ended:
+                t_bit = tx_tool_bit.get(inv)
+                if t_bit is None:
+                    t_bit = _StepMaxFenwick(coords)
+                    tx_tool_bit[inv] = t_bit
+                t_bit.update(step, key)
+            else:
+                l_bit = tx_llm_bit.get(inv)
+                if l_bit is None:
+                    l_bit = _StepMaxFenwick(coords)
+                    tx_llm_bit[inv] = l_bit
+                l_bit.update(step, key)
         placed.append((key, row))
 
     return [row for _, row in sorted(placed, key=lambda item: item[0])]
@@ -2843,8 +3142,8 @@ class _SeenRows:
 
     def __init__(self) -> None:
         self.tokens: set[tuple[Any, ...]] = set()
-        self._spool_outcomes: set[tuple[str, str, str, int | None]] = set()
-        self._pending_spool_bind: dict[tuple[str, str], list[tuple[str, int | None, str]]] = {}
+        self._spool_outcomes: dict[tuple[str, str], list[tuple[str, int | None, str, str]]] = {}
+        self._pending_spool_bind: dict[tuple[str, str], list[tuple[str, int | None, str, str]]] = {}
 
     @staticmethod
     def is_spooled_kind(kind: str) -> bool:
@@ -2882,6 +3181,25 @@ class _SeenRows:
             return ("spool", sid, rk, sig)
         return ("tx", sid, epoch, rk)
 
+    @staticmethod
+    def _outcomes_compatible(
+        entry: tuple[str, int | None, str, str],
+        *,
+        status: str,
+        ec: int | None,
+        cid: str,
+        inv: str,
+        allow_blank_state: bool = False,
+    ) -> bool:
+        e_status, e_ec, e_cid, e_inv = entry
+        if e_cid and cid and e_cid != cid:
+            return False
+        if e_inv and inv and e_inv != inv:
+            return False
+        if e_status == status and e_ec == ec:
+            return True
+        return bool(allow_blank_state and not status and ec is None)
+
     def mark(
         self,
         sid: str,
@@ -2893,19 +3211,26 @@ class _SeenRows:
     ) -> None:
         tok = self.token(sid, spooled=spooled, epoch=epoch, sig=sig, rk=rk)
         self.tokens.add(tok)
-        _, _, cid, status, ec = sig
-        outcome_key = (sid, rk, status, ec)
+        inv, _, cid, status, ec = sig
         pair = (sid, rk)
+        entry = (status, ec, cid, inv)
         if spooled:
-            self._spool_outcomes.add(outcome_key)
+            seen_list = self._spool_outcomes.setdefault(pair, [])
+            if entry not in seen_list:
+                seen_list.append(entry)
             pending = self._pending_spool_bind.get(pair)
             if pending:
-                for idx_p, (p_status, p_ec, p_cid) in enumerate(pending):
-                    if p_status == status and p_ec == ec and p_cid in ("", cid):
+                for idx_p, p_entry in enumerate(pending):
+                    if self._outcomes_compatible(
+                        p_entry, status=status, ec=ec, cid=cid, inv=inv
+                    ):
                         pending.pop(idx_p)
                         break
-        elif outcome_key not in self._spool_outcomes:
-            self._pending_spool_bind.setdefault(pair, []).append((status, ec, cid))
+        elif not any(
+            self._outcomes_compatible(s_entry, status=status, ec=ec, cid=cid, inv=inv)
+            for s_entry in self._spool_outcomes.get(pair, ())
+        ):
+            self._pending_spool_bind.setdefault(pair, []).append(entry)
 
     def check_or_mark(
         self,
@@ -2920,29 +3245,45 @@ class _SeenRows:
         tok = self.token(sid, spooled=spooled, epoch=epoch, sig=sig, rk=rk)
         if tok in self.tokens:
             return True
-        _, _, cid, status, ec = sig
-        outcome_key = (sid, rk, status, ec)
+        inv, _, cid, status, ec = sig
         pair = (sid, rk)
+        entry = (status, ec, cid, inv)
         if spooled:
+            seen_list = self._spool_outcomes.setdefault(pair, [])
             pending = self._pending_spool_bind.get(pair)
             if pending:
-                for idx_p, (p_status, p_ec, p_cid) in enumerate(pending):
-                    if p_status == status and p_ec == ec and p_cid in ("", cid):
+                for idx_p, p_entry in enumerate(pending):
+                    if self._outcomes_compatible(
+                        p_entry, status=status, ec=ec, cid=cid, inv=inv
+                    ):
                         pending.pop(idx_p)
-                        self._spool_outcomes.add(outcome_key)
+                        if entry not in seen_list:
+                            seen_list.append(entry)
                         self.tokens.add(tok)
                         return True
-            self._spool_outcomes.add(outcome_key)
+            if entry not in seen_list:
+                seen_list.append(entry)
             self.tokens.add(tok)
             return False
-        if epoch == 0 and (
-            outcome_key in self._spool_outcomes
-            or (not status and ec is None and any(s == sid and r == rk for s, r, _, _ in self._spool_outcomes))
+        seen_entries = self._spool_outcomes.get(pair, ())
+        if epoch == 0 and any(
+            self._outcomes_compatible(
+                s_entry,
+                status=status,
+                ec=ec,
+                cid=cid,
+                inv=inv,
+                allow_blank_state=True,
+            )
+            for s_entry in seen_entries
         ):
             self.tokens.add(tok)
             return True
-        if outcome_key not in self._spool_outcomes:
-            self._pending_spool_bind.setdefault(pair, []).append((status, ec, cid))
+        if not any(
+            self._outcomes_compatible(s_entry, status=status, ec=ec, cid=cid, inv=inv)
+            for s_entry in seen_entries
+        ):
+            self._pending_spool_bind.setdefault(pair, []).append(entry)
         self.tokens.add(tok)
         return False
 

@@ -72,6 +72,7 @@ _KNOWN_NON_COMMAND_TOOLS = frozenset({
     "list_resources",
     "read_resource",
 })
+_UNRESOLVED_TOOL_NAMES = frozenset({"", "generic", "tool", "unknown"})
 _MIN_INT64 = -(1 << 63)
 _MAX_INT64 = (1 << 63) - 1
 _MAX_PLANNER_CALL_HISTORY = 64
@@ -339,11 +340,17 @@ def extract_tool_exit_code(
   """Extracts exit_code from explicit step field or command tool header."""
   stype = str(step.get("type") or "").strip().upper()
   tname = tool_name.strip().lower()
-  if stype != "RUN_COMMAND" and tname not in _COMMAND_TOOL_NAMES:
-    return None
+  is_cmd = stype == "RUN_COMMAND" or tname in _COMMAND_TOOL_NAMES
   structured = _structured_exit_code(step)
   if structured is not None:
-    return structured
+    if is_cmd or (
+        stype in ("GENERIC", "TOOL")
+        and tname not in _UNRESOLVED_TOOL_NAMES
+        and tname not in _KNOWN_NON_COMMAND_TOOLS
+    ):
+      return structured
+  if not is_cmd:
+    return None
   cached = step.get("_text_exit_code")
   if (
       isinstance(cached, int)
@@ -403,7 +410,10 @@ def cut_step(step: Mapping[str, Any]) -> dict[str, Any]:
     return out
   known = step.get("truncated_fields")
   cut = [f for f in known if isinstance(f, str)] if isinstance(known, list) else []
-  if _structured_exit_code(step) is not None or stype_upper == "RUN_COMMAND":
+  structured_code = _structured_exit_code(step)
+  if structured_code is not None:
+    out["exit_code"] = structured_code
+  elif stype_upper == "RUN_COMMAND":
     exit_code = extract_tool_exit_code(step, tool_name="run_command")
     if exit_code is not None:
       out["exit_code"] = exit_code
@@ -417,22 +427,22 @@ def cut_step(step: Mapping[str, Any]) -> dict[str, Any]:
           value, max_chars=_CUT_FIELD_CHARS
       )
     elif key == "tool_calls" and isinstance(value, list) and value:
-      out[key] = [
-          {
-              "name": str(call.get("name") or "")[:128],
-              **(
-                  {"id": str(call["id"])[:128]}
-                  if isinstance(call.get("id"), str) and call["id"]
-                  else {}
-              ),
-          }
-          for call in value
-          if isinstance(call, Mapping)
-          and (
-              call.get("name")
-              or (isinstance(call.get("id"), str) and call["id"])
-          )
-      ]
+      trimmed_calls: list[dict[str, str]] = []
+      for call in value:
+        if not isinstance(call, Mapping):
+          continue
+        raw_cid = call.get("id")
+        if not (isinstance(raw_cid, str) and raw_cid):
+          alt_cid = call.get("tool_call_id")
+          raw_cid = alt_cid if isinstance(alt_cid, str) and alt_cid else ""
+        cname = str(call.get("name") or "")[:128]
+        cid = raw_cid[:128] if isinstance(raw_cid, str) and raw_cid else ""
+        if cname or cid:
+          c_entry: dict[str, str] = {"name": cname}
+          if cid:
+            c_entry["id"] = cid
+          trimmed_calls.append(c_entry)
+      out[key] = trimmed_calls
     elif key != "truncated_fields" and isinstance(value, (list, dict)) and value:
       del out[key]
     else:
@@ -521,8 +531,12 @@ def _step_tool_identity(step: Mapping[str, Any]) -> tuple[str, str]:
     tc0 = tool_calls[0]
     if tc0.get("name"):
       explicit_name = str(tc0["name"])[:128]
-    if not step_call_id and isinstance(tc0.get("id"), str) and tc0["id"]:
-      step_call_id = str(tc0["id"])[:128]
+    if not step_call_id:
+      tc_id = tc0.get("id")
+      if not (isinstance(tc_id, str) and tc_id):
+        tc_id = tc0.get("tool_call_id")
+      if isinstance(tc_id, str) and tc_id:
+        step_call_id = tc_id[:128]
   return explicit_name, step_call_id
 
 
@@ -1069,7 +1083,27 @@ def steps_to_rows(
       if len(emitted_tool_spans) > 256:
         del emitted_tool_spans[:-256]
 
+  def _prune_planner_tracking_from(idx: int) -> None:
+    reused_epoch = idx in eff_emitted_tools
+    for rk in list(eff_planner_calls):
+      if isinstance(rk, str) and rk.isascii() and rk.isdigit() and int(rk) >= idx:
+        eff_planner_calls.pop(rk, None)
+        reused_epoch = True
+    if reused_epoch:
+      for k in [ek for ek in eff_emitted_tools if ek >= idx]:
+        eff_emitted_tools.discard(k)
+
+  def _reset_planner_on_user_input(idx: int | None) -> None:
+    eff_planner_calls.clear()
+    if idx is not None and idx >= 0:
+      for k in [ek for ek in eff_emitted_tools if ek >= idx]:
+        eff_emitted_tools.discard(k)
+
   def _record_planner_slots(idx: int, slots: list[dict[str, str]]) -> None:
+    _prune_planner_tracking_from(idx)
+    if not slots:
+      eff_planner_calls.clear()
+      return
     eff_planner_calls[str(idx)] = slots
     if len(eff_planner_calls) > _MAX_PLANNER_CALL_HISTORY:
       keep_keys = {
@@ -1121,8 +1155,7 @@ def steps_to_rows(
 
     if stype == "USER_INPUT":
       _do(planner_tool_queue.clear)
-      if has_int_idx and step_idx >= 0:
-        _do(_record_planner_slots, step_idx, [])
+      _do(_reset_planner_on_user_input, step_idx if has_int_idx else None)
       t_id, inv_id, p_span = _ensure_turn_ids(bump=True)
       text = extract_user_request_text(str(step.get("content") or ""))
       uhash = user_input_hash(text) if text else ""
@@ -1174,8 +1207,6 @@ def steps_to_rows(
       )
       if has_int_idx and emitted_steps is not None:
         _do(emitted_steps.add, step_idx)
-      if has_int_idx and step_idx >= 0:
-        _do(eff_emitted_tools.add, step_idx)
       return row
 
     if stype == "PLANNER_RESPONSE":

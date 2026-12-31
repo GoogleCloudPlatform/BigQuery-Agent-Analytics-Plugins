@@ -4694,50 +4694,317 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
             (bg_sid, bg_reused_id, "ERROR", 2),
         )
 
+    def test_deterministic_span_collision_never_hides_cross_turn_provisional_or_inverts_order(
+        self,
+    ) -> None:
+        shared_span = schema.deterministic_span("agy:sess-live:tool:step:2", chars=16)
+        for case, t1_ts, t1_inv, t1_tool, t1_extra, t2_extra in (
+            ("cross_tool_collision", "22:13:30", "inv-1", "read_file", {}, {}),
+            ("same_error_collision", "22:13:30", "inv-1", "run_command", {"exit_code": 2}, {"exit_code": 2}),
+            ("same_second_cross_turn_collision", "22:13:40", "inv-1", "run_command", {"exit_code": 2}, {"exit_code": 2}),
+            ("same_second_unattributed_tool_mismatch", "22:13:40", "", "read_file", {}, {}),
+        ):
+            with self.subTest(case=case):
+                rows = [
+                    {
+                        **_live_row(
+                            "t1-end",
+                            "TOOL_COMPLETED",
+                            t1_ts,
+                            inv=t1_inv,
+                            step_index=2,
+                            tool_name=t1_tool,
+                            **t1_extra,
+                        ),
+                        "span_id": shared_span,
+                    },
+                    _live_row(
+                        "begin2",
+                        "INVOCATION_STARTING",
+                        "22:13:40.200000",
+                        inv="inv-2",
+                        initial_num_steps=1,
+                    ),
+                    {
+                        **_live_row(
+                            "start2",
+                            "TOOL_STARTING",
+                            "22:13:40.400000",
+                            inv="inv-2",
+                            step_index=2,
+                            tool_name="run_command",
+                        ),
+                        "span_id": shared_span,
+                    },
+                    {
+                        **_live_row(
+                            "prov2",
+                            "TOOL_COMPLETED",
+                            "22:13:40.500000",
+                            inv="inv-2",
+                            step_index=2,
+                            tool_name="run_command",
+                            transcript_pending=True,
+                            **t2_extra,
+                        ),
+                        "span_id": shared_span,
+                    },
+                ]
+                self._write_dry_envelope(rows, "outbox-1-span-collide.json")
+                payload = self._main_json(["inspect"])
+                self.assertEqual(payload["provisional_hidden"], 0)
+                self.assertEqual(
+                    [e["event_id"] for e in payload["events"]],
+                    ["t1-end", "begin2", "start2", "prov2"],
+                )
+
+    def test_older_imported_same_inv_and_out_of_order_tools_preserve_causal_timeline(
+        self,
+    ) -> None:
+        # (a) Probe 4: older imported step sharing inv="inv-2" must not be dragged
+        # after live Turn 2 INVOCATION_STARTING.
+        with self.subTest(case="older_imported_same_inv"):
+            rows_p4 = [
+                _live_row("begin1", "INVOCATION_STARTING", "22:13:20.100000", inv="inv-1", initial_num_steps=0),
+                _live_row("done1", "INVOCATION_COMPLETED", "22:13:25.000000", inv="inv-1"),
+                _live_row("old-imp", "TOOL_COMPLETED", "22:13:29", inv="inv-2", step_index=2, tool_name="read_file"),
+                _live_row("begin2", "INVOCATION_STARTING", "22:13:40.500000", inv="inv-2", initial_num_steps=1),
+                _live_row("hook-llm2", "LLM_RESPONSE", "22:13:41.200000", inv="inv-2", step_index=1, source="hook", transcript_pending=True),
+            ]
+            self._write_dry_envelope(rows_p4, "outbox-1-order.json")
+            payload_p4 = self._main_json(["inspect"])
+            self.assertEqual(
+                [e["event_id"] for e in payload_p4["events"]],
+                ["begin1", "done1", "old-imp", "begin2", "hook-llm2"],
+            )
+
+        # (b) Probe 7: out-of-order higher-step tool (step=5) must not erase
+        # earlier tool (step=2) floor for LLM_RESPONSE(step=3).
+        with self.subTest(case="out_of_order_higher_step_tool"):
+            rows_p7 = [
+                _live_row("begin", "INVOCATION_STARTING", "00:00:10.100000", inv="inv-1", initial_num_steps=1),
+                _live_row("start2", "TOOL_STARTING", "00:00:12.000000", inv="inv-1", step_index=2, tool_name="run_command", tool_call_id="tc-2"),
+                _live_row("prov2", "TOOL_COMPLETED", "00:00:12.500000", inv="inv-1", step_index=2, tool_name="run_command", tool_call_id="tc-2", transcript_pending=True),
+                _live_row("tx2", "TOOL_COMPLETED", "00:00:10", inv="inv-1", step_index=2, tool_name="run_command", tool_call_id="tc-2", exit_code=0),
+                _live_row("start5", "TOOL_STARTING", "00:00:12.100000", inv="inv-1", step_index=5, tool_name="run_command", tool_call_id="tc-5"),
+                _live_row("prov5", "TOOL_COMPLETED", "00:00:12.600000", inv="inv-1", step_index=5, tool_name="run_command", tool_call_id="tc-5", transcript_pending=True),
+                _live_row("tx5", "TOOL_COMPLETED", "00:00:10", inv="inv-1", step_index=5, tool_name="run_command", tool_call_id="tc-5", exit_code=0),
+                _live_row("llm3", "LLM_RESPONSE", "00:00:11", inv="inv-1", step_index=3),
+            ]
+            self._write_dry_envelope(rows_p7, "outbox-1-order.json")
+            payload_p7 = self._main_json(["inspect"])
+            ids_p7 = [e["event_id"] for e in payload_p7["events"]]
+            self.assertLess(ids_p7.index("tx2"), ids_p7.index("llm3"))
+
+        # (c) Probe C (Gate #1 P2): unreplaced provisional tool constrains subsequent
+        # same-invocation LLM_RESPONSE under whole-second created_at skew.
+        with self.subTest(case="unreplaced_provisional_whole_second_skew"):
+            rows_pc = [
+                _live_row("begin", "INVOCATION_STARTING", "21:39:10.100000", inv="inv-2", initial_num_steps=1),
+                _live_row("start", "TOOL_STARTING", "21:39:15.200000", inv="inv-2", step_index=2, tool_name="run_command", tool_call_id="tc-c"),
+                _live_row("prov", "TOOL_COMPLETED", "21:39:15.800000", inv="inv-2", step_index=2, tool_name="run_command", tool_call_id="tc-c", exit_code=2, transcript_pending=True),
+                _live_row("llm3", "LLM_RESPONSE", "21:39:14", inv="inv-2", step_index=3),
+            ]
+            self._write_dry_envelope(rows_pc, "outbox-1-order.json")
+            payload_pc = self._main_json(["inspect"])
+            self.assertEqual(
+                [e["event_id"] for e in payload_pc["events"]],
+                ["begin", "start", "prov", "llm3"],
+            )
+
+    def test_seen_rows_epoch_zero_spool_to_state_does_not_suppress_new_turn_reused_step(
+        self,
+    ) -> None:
+        ti = _trace_inspector()
+        seen = ti._SeenRows()
+        rk = schema.deterministic_event_id("sess-p12", "TOOL_COMPLETED", 2, "tool")
+        seen.mark(
+            "sess-p12",
+            spooled=True,
+            epoch=0,
+            sig=("sess-p12:inv-1", "span-1", "tc-1", "OK", None),
+            rk=rk,
+        )
+        # Same turn / non-conflicting state-or-transcript fallback stays suppressed.
+        self.assertTrue(
+            seen.check_or_mark(
+                "sess-p12",
+                spooled=False,
+                epoch=0,
+                sig=("sess-p12:inv-1", "", "", "OK", None),
+                rk=rk,
+            )
+        )
+        # New Turn 2 reused step at epoch 0 must NOT be suppressed.
+        seen2 = ti._SeenRows()
+        seen2.mark(
+            "sess-p12",
+            spooled=True,
+            epoch=0,
+            sig=("sess-p12:inv-1", "span-1", "tc-1", "OK", None),
+            rk=rk,
+        )
+        self.assertFalse(
+            seen2.check_or_mark(
+                "sess-p12",
+                spooled=False,
+                epoch=0,
+                sig=("sess-p12:inv-2", "span-2", "tc-2", "OK", None),
+                rk=rk,
+            )
+        )
+
     def test_timeline_scales_sublinearly_per_row_on_two_thousand_reused_steps(self) -> None:
         ti = _trace_inspector()
-        items: list[tuple[tuple[float, str, int], dict[str, Any]]] = []
-        seq = 0
-        turns = 350
-        for turn in range(turns):
-            inv = f"inv-{turn}"
-            base = 1_700_000_000.0 + turn * 10.0
-            turn_specs = [
-                (0.1, f"b-{turn}", "INVOCATION_STARTING", {"initial_num_steps": 0}),
-                (1.2, f"s-{turn}", "TOOL_STARTING", {"step_index": 2, "tool_name": "run_command", "tool_call_id": f"tc-{turn}"}),
-                (1.8, f"p-{turn}", "TOOL_COMPLETED", {"step_index": 2, "tool_name": "run_command", "tool_call_id": f"tc-{turn}", "exit_code": 2, "transcript_pending": True}),
-            ]
-            # Leave the final turn's provisional failure unreplaced so session-wide
-            # step-index hiding is also caught alongside O(N) runtime scaling.
-            if turn < turns - 1:
-                turn_specs.append(
-                    (1.0, f"t-{turn}", "TOOL_COMPLETED", {"step_index": 2, "tool_name": "run_command", "tool_call_id": f"tc-{turn}", "exit_code": 2})
-                )
-            for offset, eid, etype, extra in turn_specs:
-                row = schema.make_row(
-                    event_type=etype,
-                    session_id="sess-scale",
-                    invocation_id=inv,
-                    trace_id=_TRACE,
-                    span_id=f"{turn:016x}",
-                    content={"tool": "run_command"},
-                    attributes=extra,
-                    status="ERROR" if extra.get("exit_code") else "OK",
-                    event_id=eid,
-                    timestamp="2026-12-29T00:00:00Z",
-                )
-                items.append(((base + offset, "env.json", seq), row))
-                seq += 1
 
-        t0 = time.monotonic()
-        ordered = ti._timeline(items)
-        elapsed = time.monotonic() - t0
-        self.assertEqual(len(ordered), turns * 3)
-        self.assertEqual(ordered[-1]["event_id"], f"p-{turns - 1}")
-        self.assertLess(elapsed, 1.2, f"_timeline({len(items)} rows) took {elapsed:.3f}s")
+        def build_reused(turns: int) -> list[tuple[tuple[float, str, int], dict[str, Any]]]:
+            out: list[tuple[tuple[float, str, int], dict[str, Any]]] = []
+            seq = 0
+            for turn in range(turns):
+                inv = f"inv-{turn}"
+                base = 1_700_000_000.0 + turn * 10.0
+                turn_specs = [
+                    (0.1, f"b-{turn}", "INVOCATION_STARTING", {"initial_num_steps": 0}),
+                    (1.2, f"s-{turn}", "TOOL_STARTING", {"step_index": 2, "tool_name": "run_command", "tool_call_id": f"tc-{turn}"}),
+                    (1.8, f"p-{turn}", "TOOL_COMPLETED", {"step_index": 2, "tool_name": "run_command", "tool_call_id": f"tc-{turn}", "exit_code": 2, "transcript_pending": True}),
+                ]
+                if turn < turns - 1:
+                    turn_specs.append(
+                        (1.0, f"t-{turn}", "TOOL_COMPLETED", {"step_index": 2, "tool_name": "run_command", "tool_call_id": f"tc-{turn}", "exit_code": 2})
+                    )
+                for offset, eid, etype, extra in turn_specs:
+                    row = schema.make_row(
+                        event_type=etype,
+                        session_id="sess-scale",
+                        invocation_id=inv,
+                        trace_id=_TRACE,
+                        span_id=f"{turn:016x}",
+                        content={"tool": "run_command"},
+                        attributes=extra,
+                        status="ERROR" if extra.get("exit_code") else "OK",
+                        event_id=eid,
+                        timestamp="2026-12-29T00:00:00Z",
+                    )
+                    out.append(((base + offset, "env.json", seq), row))
+                    seq += 1
+            return out
+
+        items_2000 = build_reused(2000)
+        t0 = time.perf_counter()
+        ordered = ti._timeline(items_2000)
+        elapsed_2000 = time.perf_counter() - t0
+        self.assertEqual(len(ordered), 2000 * 3)
+        self.assertEqual(ordered[-1]["event_id"], "p-1999")
+        self.assertLess(
+            elapsed_2000,
+            0.8,
+            f"_timeline({len(items_2000)} reused-step rows) took {elapsed_2000:.3f}s",
+        )
         self.assertEqual(
             [r["event_id"] for r in ordered[:6]],
             ["b-0", "s-0", "t-0", "b-1", "s-1", "t-1"],
+        )
+
+        # Also exercise same-invocation 2,000-step hook_llm + unreplaced provisional
+        # causal floor scaling under whole-second created_at skew.
+        same_inv_items: list[tuple[tuple[float, str, int], dict[str, Any]]] = []
+        base_inv = 1_700_100_000.0
+        same_inv_items.append((
+            (base_inv + 0.05, "env.json", 0),
+            schema.make_row(
+                event_type="INVOCATION_STARTING",
+                session_id="sess-same-inv",
+                invocation_id="inv-big",
+                trace_id=_TRACE,
+                span_id=f"{1:016x}",
+                content={},
+                attributes={"initial_num_steps": 1},
+                status="OK",
+                event_id="b-big",
+                timestamp="2026-12-29T00:00:00Z",
+            ),
+        ))
+        for k in range(1, 501):
+            s_llm = k * 4 - 3
+            s_unrep = k * 4 - 2
+            s_tx_llm = k * 4 - 1
+            s_tx_tool = k * 4
+            t_wall = base_inv + k * 2.0
+            same_inv_items.extend([
+                (
+                    (t_wall + 0.1, "env.json", s_llm),
+                    schema.make_row(
+                        event_type="LLM_RESPONSE",
+                        session_id="sess-same-inv",
+                        invocation_id="inv-big",
+                        trace_id=_TRACE,
+                        span_id=f"{s_llm + 10:016x}",
+                        content={},
+                        attributes={"step_index": s_llm, "source": "hook", "transcript_pending": True},
+                        status="OK",
+                        event_id=f"hl-{k}",
+                        timestamp="2026-12-29T00:00:00Z",
+                    ),
+                ),
+                (
+                    (t_wall + 0.5, "env.json", s_unrep),
+                    schema.make_row(
+                        event_type="TOOL_COMPLETED",
+                        session_id="sess-same-inv",
+                        invocation_id="inv-big",
+                        trace_id=_TRACE,
+                        span_id=f"{s_unrep + 10:016x}",
+                        content={"tool": "run_command"},
+                        attributes={"step_index": s_unrep, "tool_name": "run_command", "transcript_pending": True},
+                        status="OK",
+                        event_id=f"up-{k}",
+                        timestamp="2026-12-29T00:00:00Z",
+                    ),
+                ),
+                (
+                    (float(int(t_wall) - 1), "env.json", s_tx_llm),
+                    schema.make_row(
+                        event_type="LLM_RESPONSE",
+                        session_id="sess-same-inv",
+                        invocation_id="inv-big",
+                        trace_id=_TRACE,
+                        span_id=f"{s_tx_llm + 10:016x}",
+                        content={},
+                        attributes={"step_index": s_tx_llm},
+                        status="OK",
+                        event_id=f"tl-{k}",
+                        timestamp="2026-12-29T00:00:00Z",
+                    ),
+                ),
+                (
+                    (float(int(t_wall) - 1), "env.json", s_tx_tool),
+                    schema.make_row(
+                        event_type="TOOL_COMPLETED",
+                        session_id="sess-same-inv",
+                        invocation_id="inv-big",
+                        trace_id=_TRACE,
+                        span_id=f"{s_tx_tool + 10:016x}",
+                        content={"tool": "run_command"},
+                        attributes={"step_index": s_tx_tool, "tool_name": "run_command"},
+                        status="OK",
+                        event_id=f"tt-{k}",
+                        timestamp="2026-12-29T00:00:00Z",
+                    ),
+                ),
+            ])
+        t1 = time.perf_counter()
+        ordered_same = ti._timeline(same_inv_items)
+        elapsed_same = time.perf_counter() - t1
+        self.assertEqual(len(ordered_same), 2001)
+        self.assertEqual(
+            [r["event_id"] for r in ordered_same[:5]],
+            ["b-big", "hl-1", "up-1", "tl-1", "tt-1"],
+        )
+        self.assertEqual(ordered_same[-1]["event_id"], "tt-500")
+        self.assertLess(
+            elapsed_same,
+            0.35,
+            f"_timeline({len(same_inv_items)} same-inv rows) took {elapsed_same:.3f}s",
         )
 
 

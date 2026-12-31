@@ -10326,6 +10326,9 @@ def handle_hook(
                   int(prev_meta.get("ended_ms") or 0),
                   int(prev_meta.get("after_ms") or 0),
               )
+            if int(st.get("transcript_offset") or 0) > 0:
+              emitted_steps.discard(step_idx)
+              emitted_tool_steps.discard(step_idx)
             meta_entry = {}
             if after_ms > 0:
               meta_entry["after_ms"] = after_ms
@@ -10379,15 +10382,44 @@ def handle_hook(
         open_spans[span_key] = open_entry
         if has_step_idx:
           prev_meta = step_tool_meta.get(str(step_idx))
+          prev_span = (
+              str(prev_meta.get("span_id") or "")
+              if isinstance(prev_meta, Mapping)
+              else ""
+          )
+          step_reused = (
+              isinstance(prev_meta, Mapping)
+              or step_idx in emitted_steps
+              or step_idx in emitted_tool_steps
+              or (
+                  not tool_call_id
+                  and bool(tool_span)
+                  and tool_span in emitted_tool_spans
+              )
+          )
           after_ms = 0
           if isinstance(prev_meta, Mapping):
             after_ms = max(
                 int(prev_meta.get("ended_ms") or 0),
                 int(prev_meta.get("after_ms") or 0),
             )
-            if int(st.get("transcript_offset") or 0) > 0:
-              emitted_steps.discard(step_idx)
-              emitted_tool_steps.discard(step_idx)
+          if int(st.get("transcript_offset") or 0) > 0:
+            emitted_steps.discard(step_idx)
+            emitted_tool_steps.discard(step_idx)
+          if not tool_call_id and step_reused:
+            reuse_ord = 0
+            while True:
+              seed = (
+                  f"agy:{conversation_id}:tool:{inv_id}:step:{step_idx}:{now_ms}"
+                  if reuse_ord == 0
+                  else f"agy:{conversation_id}:tool:{inv_id}:step:{step_idx}:{now_ms}:{reuse_ord}"
+              )
+              cand_span = schema_mod.deterministic_span(seed, chars=16)
+              if cand_span != prev_span and cand_span not in emitted_tool_spans:
+                tool_span = cand_span
+                break
+              reuse_ord += 1
+            open_entry["span_id"] = tool_span
           new_meta: dict[str, Any] = {
               "tool_name": tool_name,
               "tool_call_id": tool_call_id,
@@ -10578,15 +10610,57 @@ def handle_hook(
             tool_call_id = str(meta_entry["tool_call_id"])
         else:
           after_ms = 0
+          prev_span = (
+              str(prev_meta.get("span_id") or "")
+              if isinstance(prev_meta, Mapping)
+              else ""
+          )
+          has_new_disk_tool_step = any(
+              isinstance(s.get("step_index"), int)
+              and not isinstance(s.get("step_index"), bool)
+              and s.get("step_index") == step_idx
+              and transcript_mod.step_is_tool_step(s)
+              for s in new_steps
+          )
+          prior_turn_reused = step_idx < int(st.get("pre_inv_step_baseline") or 0)
+          is_reused_call = (
+              isinstance(prev_meta, Mapping)
+              or isinstance(span_entry, Mapping)
+              or prior_turn_reused
+              or has_new_disk_tool_step
+          )
           if isinstance(prev_meta, Mapping):
             after_ms = max(
                 int(prev_meta.get("ended_ms") or 0),
                 int(prev_meta.get("after_ms") or 0),
             )
-            if int(st.get("transcript_offset") or 0) > 0:
-              emitted_steps.discard(step_idx)
-              emitted_tool_steps.discard(step_idx)
-              pre_existing_emitted = False
+          if is_reused_call and int(st.get("transcript_offset") or 0) > 0:
+            emitted_steps.discard(step_idx)
+            emitted_tool_steps.discard(step_idx)
+            pre_existing_emitted = False
+          if (
+              span_entry is None
+              and not tool_call_id
+              and (
+                  is_reused_call
+                  or (bool(tool_span) and tool_span in emitted_tool_spans)
+              )
+          ):
+            reuse_ord = 0
+            while True:
+              seed = (
+                  f"agy:{conversation_id}:tool:{inv_id}:step:{step_idx}:{now_ms}"
+                  if reuse_ord == 0
+                  else f"agy:{conversation_id}:tool:{inv_id}:step:{step_idx}:{now_ms}:{reuse_ord}"
+              )
+              cand_span = schema_mod.deterministic_span(seed, chars=16)
+              if cand_span != prev_span and cand_span not in emitted_tool_spans:
+                tool_span = cand_span
+                break
+              reuse_ord += 1
+            comp_ref = completed_spans.get(f"step:{step_idx}")
+            if isinstance(comp_ref, dict):
+              comp_ref["span_id"] = tool_span
           eff_turn_ms = (
               int(span_entry["turn_ms"])
               if isinstance(span_entry, Mapping)
@@ -10640,7 +10714,14 @@ def handle_hook(
             and span_sidx >= 0
         ):
           sm = step_tool_meta.get(str(span_sidx))
-          if isinstance(sm, dict):
+          owns_sm = isinstance(sm, dict) and (
+              (bool(tool_span) and sm.get("span_id") == tool_span)
+              or (
+                  bool(tool_call_id)
+                  and sm.get("tool_call_id") == tool_call_id
+              )
+          )
+          if owns_sm and isinstance(sm, dict):
             sm["ended_ms"] = now_ms
             if trace_id:
               sm["trace_id"] = trace_id
@@ -10656,6 +10737,8 @@ def handle_hook(
             )
             if hook_exit_code is not None:
               sm["exit_code"] = hook_exit_code
+            else:
+              sm.pop("exit_code", None)
             sm["failed"] = hook_failed
         else:
           _mark_unnumbered_bleed(
