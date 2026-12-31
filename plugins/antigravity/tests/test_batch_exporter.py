@@ -19318,6 +19318,260 @@ class ChangedContentTest(_ExporterTestBase):
                 ]
             self.assertEqual(target_rows, [None, {"text": "FULL_POST_F3"}])
 
+    def test_multitable_deferred_loadable_replay_blocks_older_streaming_only_replay(
+        self,
+    ) -> None:
+        table_1 = dict(_DESTINATION)
+        table_2 = dict(_DESTINATION, table="other_events")
+        ev_t1 = _row("ev-mt-t1", content=json.dumps({"text": "TABLE_1_ROW"}))
+        t0_ns = int(900.0 * 1_000_000_000)
+        t1_ns = int(1000.0 * 1_000_000_000)
+
+        def stage_multitable(
+            secret: str,
+            *,
+            fresh_loadable: bool,
+            use_pending_dead_letters: bool,
+        ) -> tuple[Path, Path]:
+            meta_b = _row(
+                "ev-mt-t2",
+                content=None,
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+            )
+            full_b = _row(
+                "ev-mt-t2",
+                content=json.dumps({"text": secret}),
+                attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+            )
+            loadable_age = 0.0 if fresh_loadable else 400.0
+            self._envelope("00_table1.json", [ev_t1], destination=table_1, age=loadable_age)
+            p_meta = self._envelope(
+                f"replay-{1:032x}.json",
+                [meta_b],
+                destination=table_2,
+                age=loadable_age,
+                replayed_from=f"dl-{t1_ns:020d}-1-00000002.json",
+                quarantined_at=1000.0,
+            )
+            extra: dict[str, Any] = {
+                "replayed_from": f"dl-{t0_ns:020d}-1-00000001.json",
+                "quarantined_at": 900.0,
+            }
+            if use_pending_dead_letters:
+                extra["pending_dead_letters"] = [
+                    {
+                        "rows": [_row("ev-mt-dead", content=json.dumps({"text": "DEAD"}))],
+                        "reason": "invalid",
+                    }
+                ]
+            else:
+                extra["attempts"] = 3
+            p_full_stream = self._envelope(
+                f"replay-{0:032x}.json",
+                [full_b],
+                destination=table_2,
+                age=400.0,
+                **extra,
+            )
+            return p_meta, p_full_stream
+
+        with self.subTest(case="force_false_aged_full"):
+            self._fresh()
+            p_meta, p_full_stream = stage_multitable(
+                "SECRET_MT_FORCE_FALSE",
+                fresh_loadable=True,
+                use_pending_dead_letters=False,
+            )
+            res = self._run(force=False)
+            self.assertEqual(res.delegate, ())
+            self.assertIn(p_meta.name, self._pending_names())
+            self.assertIn(p_full_stream.name, self._pending_names())
+            with self.server.lock:
+                self.assertNotIn("SECRET_MT_FORCE_FALSE", json.dumps(self.server.table))
+
+        with self.subTest(case="force_true_running_job"):
+            self._fresh()
+            self.server.reply_done = False
+            self.server.running_gets = 100
+            p_meta, p_full_stream = stage_multitable(
+                "SECRET_MT_RUNNING",
+                fresh_loadable=False,
+                use_pending_dead_letters=False,
+            )
+            res = self._run(force=True, deadline_in=40)
+            self.assertEqual(self._manifest()["state"], "submitted")
+            self.assertEqual(res.delegate, ())
+            self.assertIn(p_meta.name, self._pending_names())
+            self.assertIn(p_full_stream.name, self._pending_names())
+            with self.server.lock:
+                self.assertNotIn("SECRET_MT_RUNNING", json.dumps(self.server.table))
+
+        with self.subTest(case="force_true_reply_done_sync"):
+            self._fresh()
+            self.server.reply_done = True
+            p_meta, p_full_stream = stage_multitable(
+                "SECRET_MT_SYNC",
+                fresh_loadable=False,
+                use_pending_dead_letters=False,
+            )
+            res = self._run(force=True)
+            self.assertEqual(res.delegate, ())
+            self.assertNotIn(p_meta.name, self._pending_names())
+            self.assertNotIn(p_full_stream.name, self._pending_names())
+            with self.server.lock:
+                t2_rows = [
+                    r.get("content")
+                    for r in self.server.table
+                    if r["event_id"] == "ev-mt-t2"
+                ]
+                self.assertEqual(t2_rows, [None])
+                self.assertNotIn("SECRET_MT_SYNC", json.dumps(self.server.table))
+
+        with self.subTest(case="pending_dead_letters_sync"):
+            self._fresh()
+            self.server.reply_done = True
+            p_meta, p_full_stream = stage_multitable(
+                "SECRET_MT_PDL_SYNC",
+                fresh_loadable=False,
+                use_pending_dead_letters=True,
+            )
+            res = self._run(force=True)
+            self.assertNotIn(p_meta.name, self._pending_names())
+            self.assertEqual([p.name for p in res.delegate], [p_full_stream.name])
+            delegated_env = json.loads(p_full_stream.read_bytes())
+            self.assertEqual(delegated_env["rows"], [])
+            with self.server.lock:
+                t2_rows = [
+                    r.get("content")
+                    for r in self.server.table
+                    if r["event_id"] == "ev-mt-t2"
+                ]
+                self.assertEqual(t2_rows, [None])
+                self.assertNotIn("SECRET_MT_PDL_SYNC", json.dumps(self.server.table))
+
+    def test_non_loadable_screen_rewrite_preserves_actual_path_on_deferral(
+        self,
+    ) -> None:
+        ev_sib = _row("ev-dp-sib", content=json.dumps({"text": "ALREADY_LOADED_SIB"}))
+        ev_a = _row("ev-dp-a", content=json.dumps({"text": "BATCH1_ANCHOR"}))
+        ev_x = _row("ev-dp-x", content=json.dumps({"text": "BRIDGE_ROW"}))
+        ev_occ = _row("ev-dp-occ", content=json.dumps({"text": "CONCURRENT_OCCUPIER"}))
+        meta_mm = _row(
+            "ev-dp-target",
+            content=None,
+            content_parts=[{"text": "part"}],
+            attributes=json.dumps({"model": "test-model", "privacy_mode": "metadata_only"}),
+        )
+        t0_ns = int(900.0 * 1_000_000_000)
+        t1_ns = int(1000.0 * 1_000_000_000)
+
+        def seed_loaded_sib() -> None:
+            self._fresh()
+            self.server.reply_done = True
+            self._envelope("seed_dp_sib.json", [ev_sib])
+            self.assertEqual(self._run(force=True), _DONE)
+
+        def make_spill_link_hook(
+            target_name: str, *, mode: str
+        ) -> Any:
+            real_link = os.link
+            collided = False
+
+            def hooked_link(src: Any, dst: Any) -> None:
+                nonlocal collided
+                if mode == "eperm":
+                    raise OSError(errno.EPERM, "hard links unsupported")
+                if not collided and Path(dst).name == target_name:
+                    collided = True
+                    # Simulate a concurrent writer occupying target_name on standard POSIX.
+                    self._envelope(target_name, [ev_occ], age=0.0)
+                real_link(src, dst)
+
+            return hooked_link
+
+        # 1-4: taken - batch_ids deferral path in _inspect after _screen rewrites a
+        # partially-loaded non-loadable replay to a fresh actual_path across both
+        # force=False (Load Job leak) and force=True + datasets.get 403 (insertAll leak)
+        # under both standard-POSIX target-name collision and EPERM hard-link fallback.
+        for spill_mode in ("posix_collision", "eperm"):
+            for trigger_mode in ("force_false_load_job", "force_true_datasets_403"):
+                case_name = f"taken_defer_{spill_mode}_{trigger_mode}"
+                with self.subTest(case=case_name):
+                    seed_loaded_sib()
+                    secret = f"SECRET_DP_{spill_mode}_{trigger_mode}"
+                    full_b = _row(
+                        "ev-dp-target",
+                        content=json.dumps({"text": secret}),
+                        attributes=json.dumps({"model": "test-model", "privacy_mode": "full"}),
+                    )
+                    self._envelope("00_b1.json", [ev_a], age=0.0)
+                    self._envelope("01_bridge.json", [ev_a, ev_x], age=0.0)
+                    p_meta_mm = self._envelope(
+                        f"replay-{1:032x}.json",
+                        [ev_sib, ev_x, meta_mm],
+                        age=0.0,
+                        replayed_from=f"dl-{t1_ns:020d}-1-00000002.json",
+                        quarantined_at=1000.0,
+                    )
+                    p_full = self._envelope(
+                        f"replay-{0:032x}.json",
+                        [full_b],
+                        age=400.0,
+                        replayed_from=f"dl-{t0_ns:020d}-1-00000001.json",
+                        quarantined_at=900.0,
+                    )
+                    if trigger_mode == "force_true_datasets_403":
+                        self.server.faults["dataset"].append(
+                            (
+                                "status",
+                                403,
+                                _error(403, "Access Denied: Dataset", "accessDenied"),
+                            )
+                        )
+                    link_hook = make_spill_link_hook(p_meta_mm.name, mode=spill_mode)
+                    with mock.patch.object(os, "link", side_effect=link_hook):
+                        res = self._run(force=(trigger_mode == "force_true_datasets_403"))
+
+                    spilled = [
+                        p
+                        for p in self.dest.iterdir()
+                        if p.name.startswith("replay-r-") and p.name.endswith(".json")
+                    ]
+                    self.assertEqual(len(spilled), 1, self._pending_names())
+                    self.assertNotIn(p_full.name, [p.name for p in res.delegate])
+                    self.assertIn(p_full.name, self._pending_names())
+                    with self.server.lock:
+                        self.assertNotIn(secret, json.dumps(self.server.table))
+
+        # 5: blocked_ids deferral path in _inspect after _screen rewrites a
+        # partially-loaded non-loadable replay to actual_path must retain actual_path
+        # in rest rather than re-inspecting the stale occupied original filename under
+        # its old aged mtime in Iteration 2.
+        with self.subTest(case="blocked_ids_posix_collision_preserves_actual_path"):
+            seed_loaded_sib()
+            self._envelope("00_stream_x.json", [ev_x], age=400.0, attempts=3)
+            self._envelope("01_b1.json", [ev_a], age=0.0)
+            p_meta_mm = self._envelope(
+                f"replay-{1:032x}.json",
+                [ev_sib, ev_x, meta_mm],
+                age=400.0,
+                replayed_from=f"dl-{t1_ns:020d}-1-00000002.json",
+                quarantined_at=1000.0,
+            )
+            link_hook = make_spill_link_hook(p_meta_mm.name, mode="posix_collision")
+            with mock.patch.object(os, "link", side_effect=link_hook):
+                res = self._run(force=False)
+
+            spilled = [
+                p
+                for p in self.dest.iterdir()
+                if p.name.startswith("replay-r-") and p.name.endswith(".json")
+            ]
+            self.assertEqual(len(spilled), 1, self._pending_names())
+            self.assertEqual([p.name for p in res.delegate], ["00_stream_x.json"])
+            with self.server.lock:
+                self.assertEqual([r["event_id"] for r in self.server.table], ["ev-dp-sib"])
+
 
 if __name__ == "__main__":
     unittest.main()

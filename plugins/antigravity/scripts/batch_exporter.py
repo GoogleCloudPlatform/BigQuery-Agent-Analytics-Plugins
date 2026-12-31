@@ -502,6 +502,13 @@ class _PendingDelegate:
 
 
 @dataclasses.dataclass(frozen=True)
+class _DeferredPath:
+    """Deferred file whose on-disk path changed during screening."""
+
+    path: Path
+
+
+@dataclasses.dataclass(frozen=True)
 class _Aside:
     """One row id of a listed file whose batch ended without a load."""
 
@@ -5047,6 +5054,9 @@ class _Run:
             if item is _DEFERRED:
                 rest.append(path)
                 continue
+            if isinstance(item, _DeferredPath):
+                rest.append(item.path)
+                continue
             if isinstance(item, _PendingDelegate):
                 pending_delegates.append(item)
                 continue
@@ -5174,7 +5184,7 @@ class _Run:
             self._delegate(path, non_empty_ids)
             return None
         if expected_destination is not None and destination != expected_destination:
-            if taken is not None and destination[:3] == expected_destination[:3]:
+            if taken is not None:
                 listed = self._listed_rows()
                 lines = _lines(rows)
                 row_ids = _row_ids(destination, rows, lines)
@@ -5222,13 +5232,13 @@ class _Run:
                 blocked_ids.update(non_empty_ids)
                 if taken is not None:
                     taken.update(non_empty_ids)
-                return _DEFERRED
+                return _DeferredPath(actual_path)
             if taken and any(
                 row_id in taken and (not batch_ids or row_id not in batch_ids)
                 for row_id in non_empty_ids
             ):
                 taken.update(non_empty_ids)
-                return _DEFERRED
+                return _DeferredPath(actual_path)
             if batch_ids and any(row_id in batch_ids for row_id in non_empty_ids):
                 if taken is not None:
                     taken.update(non_empty_ids)
