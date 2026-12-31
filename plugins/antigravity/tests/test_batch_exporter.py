@@ -24504,16 +24504,27 @@ class ChangedContentTest(_ExporterTestBase):
 
         with self.subTest(case="overlong_cjk_74_chars_falls_back_to_utf8_160_clip"):
             self._fresh()
-            # 74 CJK chars = 222 UTF-8 bytes: input file temp name fits NAME_MAX (255),
-            # while even the shortest unclipped split temp filename (. + 222 + .s-0001-xxxx.json
-            # + .pid.hex.tmp >= 258 bytes) exceeds 255 bytes and falls back to 53 CJK chars.
+            # 74 CJK chars = 222 UTF-8 bytes (cjk74 is 227 bytes <= 235), while even the shortest
+            # unclipped split candidate (222 + len(".s-0001-xxxx.json") = 239 bytes > 235) exceeds
+            # a 255-byte UTF-8 NAME_MAX filesystem once the atomic temp suffix is added; simulate
+            # that UTF-8 byte cap deterministically so macOS APFS and Windows NTFS exercise the
+            # same ENAMETOOLONG fallback to 53 CJK chars (159 UTF-8 bytes <= 160).
             cjk74 = ("\u4e2d" * 74) + ".json"
             v1, v2 = self._version("v1"), self._version("v2")
             self._envelope(cjk74, [v1, v2])
+            real_write = spool._write_bytes_atomic
+
+            def utf8_capped_write(dest: Path, name: str, data: bytes) -> Path:
+                if len(name.encode("utf-8")) > 235:
+                    raise OSError(errno.ENAMETOOLONG, "File name too long", name)
+                return real_write(dest, name, data)
+
             self.server.faults["upload"].append(_UNAVAILABLE)
-            self._run(force=True)
+            with mock.patch.object(spool, "_write_bytes_atomic", side_effect=utf8_capped_write):
+                self._run(force=True)
             split_names = [n for n in self._pending_names() if n != cjk74]
             self.assertEqual(len(split_names), 1, self._pending_names())
+            self.assertLessEqual(len(split_names[0].encode("utf-8")), 235, split_names)
             self.assertTrue(split_names[0].startswith(("\u4e2d" * 53) + ".s-"), split_names)
 
         with self.subTest(case="enametoolong_falls_back_from_unclipped_to_160_clip"):
