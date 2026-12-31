@@ -1971,6 +1971,12 @@ It is left as it is instead, and when it holds rows it reports
 - no config names its table in its spool directory, while the configs use more
   than one `http_endpoint`: `endpoint_unknown:`. Flush it from the workspace
   that queued it (`flush --workspace <dir>`).
+- configs with different `transport` or load-job settings (`load_job_project`,
+  `load_job_interval_s`, `load_job_max_bytes`) turn
+  `allow_workspace_destination_override` on in the same spool directory, and no
+  config names its table directly: `transport_conflict:`. Give those configs the
+  same transport and load-job settings, give them separate `spool_dir` values,
+  or flush from the workspace that queued it (`flush --workspace <dir>`).
 - the global config cannot be read, so the rules that may set an endpoint are
   unknown, or `scripts/config.py` is missing while a rule sets one:
   `routing_unavailable:`. An unreadable global config holds every queue even

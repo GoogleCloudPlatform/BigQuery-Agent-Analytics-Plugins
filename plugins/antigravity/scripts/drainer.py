@@ -177,6 +177,7 @@ _LOAD_JOB_CLAIM_SECURITY_PREFIXES = (
     "load_job_io_error: Expected directory at ",
     "load_job_io_error: Refusing spool directory ",
     "load_job_io_error: Refusing non-regular file:",
+    "load_job_io_error: Refusing symlink file:",
     "load_job_io_error: File ",
 )
 _LOAD_JOB_BLOCKED_PREFIXES = (
@@ -396,12 +397,12 @@ def _merge_peer_status(
         if use_cumulative
         else 0
     )
-    peer_had_error = error_delta > 0 or peer_outcome == "error"
+    peer_had_error = error_delta > 0 if use_cumulative else peer_outcome == "error"
     has_peer_failure = (
         peer_dead > 0
         or peer_uncertain > 0
         or peer_had_error
-        or peer_outcome in ("rejected", "partial", "error")
+        or (not use_cumulative and peer_outcome in ("rejected", "partial", "error"))
     )
     raw_peer_err = peer.get("last_error")
     if raw_peer_err in _NON_DELIVERY_PEER_ERRORS:
@@ -2251,7 +2252,7 @@ def _rewrite_screened_envelope(
             if to_publish is None:
                 try:
                     os.unlink(str(claim))
-                except OSError:
+                except FileNotFoundError:
                     pass
                 _spool._fsync_dir(dest_dir)
                 return False
@@ -3261,16 +3262,14 @@ def drain_destination(
                             f"queue_dir_unreadable: {exc}", 1000
                         )
                         remaining_budget = overall_deadline - time.monotonic()
-                        if once or remaining_budget <= 0:
+                        list_error_attempts += 1
+                        sleep_for = max(
+                            0.05, min(compute_backoff_s(list_error_attempts), 2.0)
+                        )
+                        if once or remaining_budget <= 0 or sleep_for >= remaining_budget:
                             queue_error = True
                             break
-                        list_error_attempts += 1
-                        wait_for = min(
-                            compute_backoff_s(list_error_attempts),
-                            remaining_budget,
-                            2.0,
-                        )
-                        time.sleep(min(max(0.05, wait_for), remaining_budget))
+                        time.sleep(sleep_for)
                         continue
                 list_error_attempts = 0
                 batch_waiting = False

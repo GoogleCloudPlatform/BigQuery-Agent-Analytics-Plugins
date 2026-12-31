@@ -7553,6 +7553,23 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
                     )
                 )
 
+        # Same provenance key present in both envelopes with different values must NOT shed.
+        for label, ours_extra, theirs_extra in (
+            ("job_id_diff", {"job_id": "bqaa_agy_job1"}, {"job_id": "bqaa_agy_job2"}),
+            (
+                "replayed_from_diff",
+                {"replayed_from": "dl-deadbeef.json"},
+                {"replayed_from": "dl-cafebabe.json"},
+            ),
+        ):
+            with self.subTest(diff_value=label):
+                ours_env = dict(base_env, **ours_extra)
+                theirs_raw = json.dumps(dict(base_env, **theirs_extra)).encode("utf-8")
+                kept_diff = drainer._shed_already_published_rows(ours_env, theirs_raw)
+                self.assertIsNotNone(kept_diff)
+                assert kept_diff is not None
+                self.assertEqual([r["event_id"] for r in kept_diff["rows"]], [rows[0]["event_id"]])
+
         # 2. Hand-restored dead-letter (dl-*) and load-uncertain (lu-*) copies racing with an
         #    unauthorized outbox republication under pre-claim and post-claim replacement must
         #    keep the authorized copy and deliver it on the next healthy load_job drain.
@@ -8461,6 +8478,7 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
             "load_job_io_error: Expected directory at /tmp/x",
             "load_job_io_error: Refusing spool directory /tmp/x",
             "load_job_io_error: Refusing non-regular file: /tmp/x/a.json",
+            "load_job_io_error: Refusing symlink file: /tmp/x/a.json",
             "load_job_io_error: File /tmp/x/a.json owned by another uid",
         ):
             with self.subTest(prefix=msg[:42]):
@@ -8662,6 +8680,242 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
         self.assertFalse(payload["ok"], payload)
         self.assertEqual(payload["drain"]["rows_dead_lettered"], 1, payload)
         self.assertEqual(payload["drain"]["last_error"], "peer_redeadletter_400", payload)
+
+    def test_merge_peer_status_cumulative_does_not_cascade_stale_error_or_partial(
+        self,
+    ) -> None:
+        if drainer.fcntl is None:
+            self.skipTest("needs fcntl.flock")
+
+        # (a) 3-peer overlapping waiter cascade: Peer A records an own error (seq=1),
+        #     Peer B (started before A) merges seq=1 and persists seq=2 with outcome="error"
+        #     and own_error=False (error_outcomes stays 1), then Peer C (started after A,
+        #     pre_status=seq1) drains an empty queue. Peer C must NOT fail or inherit "E1".
+        with self.subTest("overlapping_waiter_error_cascade"):
+            self._fresh()
+            with drainer.acquire_dest_lock(self.dest) as lease_a:
+                stats_a = drainer._new_drain_stats(self.dest, load_job=False)
+                stats_a["outcome"] = "error"
+                stats_a["last_error"] = "E1"
+                drainer._persist_drain_status(
+                    self.dest,
+                    stats_a,
+                    dest_lock_release=lease_a.release,
+                    lease_id=lease_a.holder_lease_id,
+                    own_error=True,
+                )
+            seq1 = drainer._read_status_snapshot(self.dest)
+            self.assertIsNotNone(seq1)
+            assert seq1 is not None
+            self.assertEqual(seq1["status_seq"], 1, seq1)
+            self.assertEqual(seq1["cumulative"]["error_outcomes"], 1, seq1)
+
+            # Peer B started before A (pre_status={}), merges seq=1, has no own error -> seq=2.
+            res_b = self._drain(
+                self._drain_cfg("insert_all"), once=True, pre_status={}
+            )
+            self.assertEqual(res_b["outcome"], "error", res_b)
+            self.assertEqual(res_b["last_error"], "E1", res_b)
+            seq2 = drainer._read_status_snapshot(self.dest)
+            self.assertIsNotNone(seq2)
+            assert seq2 is not None
+            self.assertEqual(seq2["status_seq"], 2, seq2)
+            self.assertEqual(seq2["outcome"], "error", seq2)
+            self.assertEqual(seq2["cumulative"]["error_outcomes"], 1, seq2)
+
+            # Peer C started after A (pre_status=seq1): error_delta is 1-1=0 -> must stay idle.
+            res_c = self._drain(
+                self._drain_cfg("insert_all"), once=True, pre_status=seq1
+            )
+            self.assertEqual(res_c["outcome"], "idle", res_c)
+            self.assertIsNone(res_c["last_error"], res_c)
+            seq3 = drainer._read_status_snapshot(self.dest)
+            self.assertIsNotNone(seq3)
+            assert seq3 is not None
+            self.assertEqual(seq3["cumulative"]["error_outcomes"], 1, seq3)
+
+        # (b) Multi-pass partial leak: Pass 0 dead-letters (seq=1), Pass 1 drains a clean row
+        #     (seq=2 with outcome="partial" and stale last_error="bad_row_pass0"). A waiter
+        #     whose baseline is seq=1 sees peer_dead=0, peer_sent=1, and must NOT attach
+        #     the stale Pass 0 last_error.
+        with self.subTest("multipass_partial_stale_last_error"):
+            self._fresh()
+            with drainer.acquire_dest_lock(self.dest) as lease0:
+                p0 = drainer._new_drain_stats(self.dest, load_job=False)
+                p0["outcome"] = "rejected"
+                p0["rows_dead_lettered"] = 1
+                p0["files_dead_lettered"] = 1
+                p0["files_drained"] = 1
+                p0["last_error"] = "bad_row_pass0"
+                drainer._persist_drain_status(
+                    self.dest,
+                    p0,
+                    dest_lock_release=lease0.release,
+                    lease_id=lease0.holder_lease_id,
+                    own_error=False,
+                )
+            seq1 = drainer._read_status_snapshot(self.dest)
+            self.assertIsNotNone(seq1)
+            assert seq1 is not None
+            self.assertEqual(seq1["status_seq"], 1, seq1)
+            self.assertEqual(seq1["cumulative"]["rows_dead_lettered"], 1, seq1)
+
+            persisted_p0 = {
+                "rows_dead_lettered": 1,
+                "files_dead_lettered": 1,
+                "files_drained": 1,
+            }
+            with drainer.acquire_dest_lock(self.dest) as lease1:
+                p1 = drainer._new_drain_stats(self.dest, load_job=False)
+                p1["outcome"] = "partial"
+                p1["rows_sent"] = 1
+                p1["rows_dead_lettered"] = 1
+                p1["files_dead_lettered"] = 1
+                p1["files_drained"] = 2
+                p1["last_error"] = "bad_row_pass0"
+                drainer._persist_drain_status(
+                    self.dest,
+                    p1,
+                    dest_lock_release=lease1.release,
+                    lease_id=lease1.holder_lease_id,
+                    own_error=False,
+                    already_persisted_counts=persisted_p0,
+                )
+            seq2 = drainer._read_status_snapshot(self.dest)
+            self.assertIsNotNone(seq2)
+            assert seq2 is not None
+            self.assertEqual(seq2["status_seq"], 2, seq2)
+            self.assertEqual(seq2["outcome"], "partial", seq2)
+            self.assertEqual(seq2["cumulative"]["rows_sent"], 1, seq2)
+            self.assertEqual(seq2["cumulative"]["rows_dead_lettered"], 1, seq2)
+
+            res_w = self._drain(
+                self._drain_cfg("insert_all"), once=True, pre_status=seq1
+            )
+            self.assertEqual(res_w["outcome"], "ok", res_w)
+            self.assertEqual(res_w["rows_sent"], 1, res_w)
+            self.assertEqual(res_w["rows_dead_lettered"], 0, res_w)
+            self.assertIsNone(res_w["last_error"], res_w)
+
+    def test_main_loop_oserror_backoff_exceeding_budget_reports_error_not_timeout(
+        self,
+    ) -> None:
+        self._fresh()
+        self.sent.clear()
+        self._envelope("first.json", exporter_tests._rows("ml-ok", 1))
+        injected_second = [False]
+        recover_calls = [0]
+
+        def insert_then_enqueue(
+            project: str, dataset: str, table: str, rows: list[dict[str, Any]], **kwargs: Any
+        ) -> Any:
+            self.sent.extend(r["event_id"] for r in rows)
+            if not injected_second[0]:
+                injected_second[0] = True
+                # Leave a second pending file so main-loop timeout would report "timeout".
+                self._envelope("second.json", exporter_tests._rows("ml-pending", 1))
+            return bigquery_rest.InsertOutcome(kind="ok")
+
+        def fail_main_loop_recover(dest_dir: Path, **kwargs: Any) -> int:
+            recover_calls[0] += 1
+            raise PermissionError(errno.EACCES, "cannot unlink main-loop claim")
+
+        with (
+            mock.patch.object(self.client, "insert_rows", side_effect=insert_then_enqueue),
+            mock.patch.object(drainer, "_recover_drainer_claims", side_effect=fail_main_loop_recover),
+        ):
+            res = self._drain(
+                self._drain_cfg("insert_all"),
+                once=False,
+                deadline_s=0.3,
+                idle_exit_s=0.05,
+            )
+        self.assertTrue(injected_second[0])
+        self.assertEqual(recover_calls[0], 1)
+        self.assertEqual(res["outcome"], "error", res)
+        self.assertIn("queue_dir_unreadable:", str(res.get("last_error") or ""), res)
+        status = spool.read_drain_status(self.dest)
+        self.assertIsNotNone(status)
+        assert status is not None
+        self.assertEqual(status["cumulative"]["error_outcomes"], 1, status)
+
+    def test_rewrite_screened_envelope_post_claim_shed_propagates_unlink_error(
+        self,
+    ) -> None:
+        self._fresh()
+        rows = exporter_tests._rows("shed-unlink", 1)
+        env_path = self._envelope("e.json", rows)
+        expected_id = drainer._envelope_identity(env_path)
+        expected_raw = env_path.read_bytes()
+        updated = dict(spool.read_envelope(env_path))
+        updated["attempts"] = 1
+        updated["next_attempt_at"] = time.time() + 30.0
+        updated["last_error"] = "HTTP 503"
+
+        real_link = drainer._link_nofollow
+        real_unlink = drainer.os.unlink
+
+        def race_concurrent_file(src: Path, dst: Path) -> None:
+            # Another writer puts a different-inode file covering all rows at dst
+            # right before _link_nofollow runs, hitting the post-claim shed branch.
+            if dst == env_path and not dst.exists():
+                dst.write_bytes(expected_raw)
+            return real_link(src, dst)
+
+        unlink_blocked = [0]
+
+        def deny_claim_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+            if os.path.basename(os.fspath(path)).startswith(drainer._RETRY_CLAIM_PREFIX):
+                unlink_blocked[0] += 1
+                raise PermissionError(errno.EACCES, "cannot unlink shed claim")
+            return real_unlink(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(drainer, "_link_nofollow", side_effect=race_concurrent_file),
+            mock.patch.object(drainer.os, "unlink", side_effect=deny_claim_unlink),
+        ):
+            with self.assertRaises(PermissionError):
+                drainer._rewrite_screened_envelope(
+                    self.dest,
+                    env_path,
+                    updated,
+                    expected_identity=expected_id,
+                    expected_raw=expected_raw,
+                )
+        self.assertEqual(unlink_blocked[0], 1)
+
+        # FileNotFoundError on claim unlink in the same branch still returns False cleanly.
+        self._fresh()
+        env_path2 = self._envelope("e2.json", rows)
+        expected_id2 = drainer._envelope_identity(env_path2)
+        expected_raw2 = env_path2.read_bytes()
+        enoent_seen = [0]
+
+        def race_concurrent_file2(src: Path, dst: Path) -> None:
+            if dst == env_path2 and not dst.exists():
+                dst.write_bytes(expected_raw2)
+            return real_link(src, dst)
+
+        def missing_claim_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+            if os.path.basename(os.fspath(path)).startswith(drainer._RETRY_CLAIM_PREFIX):
+                enoent_seen[0] += 1
+                real_unlink(path, *args, **kwargs)
+                raise FileNotFoundError(errno.ENOENT, "already unlinked")
+            return real_unlink(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(drainer, "_link_nofollow", side_effect=race_concurrent_file2),
+            mock.patch.object(drainer.os, "unlink", side_effect=missing_claim_unlink),
+        ):
+            rewrote = drainer._rewrite_screened_envelope(
+                self.dest,
+                env_path2,
+                updated,
+                expected_identity=expected_id2,
+                expected_raw=expected_raw2,
+            )
+        self.assertFalse(rewrote)
+        self.assertEqual(enoent_seen[0], 1)
 
 
 if __name__ == "__main__":
