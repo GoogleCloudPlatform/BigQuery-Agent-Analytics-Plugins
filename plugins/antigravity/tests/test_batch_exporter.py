@@ -25320,6 +25320,380 @@ class ChangedContentTest(_ExporterTestBase):
                 self.assertEqual(len(self.server.table), 1)
                 self.assertEqual(self.server.table[0]["status"], "OK")
 
+    def test_replayed_dead_letter_uncertain_uses_execution_order_for_post_load_guard(self) -> None:
+        """Post-load uncertain guards use BigQuery load completion order, not dead-letter origin."""
+        for mode, pin_equal_ts in (
+            ("meta_to_full", False),
+            ("full_to_meta", False),
+            ("meta_to_full", True),
+            ("full_to_meta", True),
+        ):
+            with self.subTest(case=f"replayed_dl_uncertain_{mode}_equal_ts_{pin_equal_ts}"):
+                self._fresh()
+                ev = f"ev-exec-{mode}-{int(pin_equal_ts)}"
+                bid0 = "20261231T160000Z-ex0"
+                bid1 = "20261231T160100Z-ex1"
+                bid2 = "20261231T160200Z-ex2"
+                if mode == "meta_to_full":
+                    dl_err = _row(
+                        ev,
+                        user_id="u0",
+                        content=json.dumps({"text": "SECRET_DL_ERR"}),
+                        status="ERROR",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    )
+                    ok_load = _row(
+                        ev,
+                        user_id="u1",
+                        content=None,
+                        status="OK",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                    )
+                    fresh_ok = _row(
+                        ev,
+                        user_id="u2",
+                        content=json.dumps({"text": "SECRET_FRESH_RECOVERY"}),
+                        status="OK",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    )
+                else:
+                    dl_err = _row(
+                        ev,
+                        user_id="u0",
+                        content=None,
+                        status="ERROR",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                    )
+                    ok_load = _row(
+                        ev,
+                        user_id="u1",
+                        content=json.dumps({"text": "FULL_OK_U1"}),
+                        status="OK",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    )
+                    fresh_ok = _row(
+                        ev,
+                        user_id="u2",
+                        content=None,
+                        status="OK",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                    )
+
+                self.server.reply_done = True
+                self.server.faults["upload"].append(("status", 400, _error(400, "bad", "invalid")))
+                self._envelope(f"{bid0}-b000-{'0' * 16}.json", [dl_err])
+                self._run(force=True)
+                self.server.faults.clear()
+                self.assertEqual(len(self._dead_letters()), 1)
+
+                self.clock.advance(100)
+                self._envelope(f"{bid1}-b000-{'1' * 16}.json", [ok_load])
+                self._run(force=True)
+
+                self.clock.advance(100)
+                self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+                denied = ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+                self.server.faults["upload"].append(_UNAVAILABLE)
+                self.server.faults["job"].extend([denied] * 40)
+                self._run(max_retry_age_s=1500, force=True)
+                for _ in range(4):
+                    self.clock.advance(700)
+                    self._run(max_retry_age_s=1500, force=True)
+                self.server.faults.clear()
+
+                if pin_equal_ts:
+                    rec_path = self.dest / batch_exporter.COMPLETED_FILENAME
+                    rec = json.loads(rec_path.read_text(encoding="utf-8"))
+                    t0 = rec["batches"][0]["completed_at"]
+                    for batch in rec["batches"]:
+                        batch["completed_at"] = t0
+                    rec_path.write_text(json.dumps(rec), encoding="utf-8")
+
+                self.clock.advance(10)
+                self._envelope(f"{bid2}-b000-{'2' * 16}.json", [fresh_ok])
+                res = self._run(force=True)
+                self.assertEqual(res.rows_already_loaded, 0)
+                parked = [r for copy in self._uncertain() for r in copy["rows"]]
+                by_user = {r["user_id"]: r for r in parked}
+                self.assertEqual(sorted(by_user), ["u0", "u2"])
+                if mode == "meta_to_full":
+                    self.assertNotIn("SECRET_FRESH_RECOVERY", json.dumps(parked))
+                    self.assertEqual(
+                        json.loads(by_user["u2"]["attributes"])["privacy_mode"], "metadata_only"
+                    )
+
+        for mode in ("meta_to_full", "full_to_meta"):
+            with self.subTest(case=f"equal_timestamp_pre_load_uncertain_non_blocking_{mode}"):
+                self._fresh()
+                ev = f"ev-pre-eq-{mode}"
+                bid0 = "20261231T161000Z-pe0"
+                bid1 = "20261231T161100Z-pe1"
+                bid2 = "20261231T161200Z-pe2"
+                if mode == "meta_to_full":
+                    unc_err = _row(
+                        ev,
+                        user_id="u0",
+                        content=json.dumps({"text": "PRE_UNC_ERR"}),
+                        status="ERROR",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    )
+                    ok_load = _row(
+                        ev,
+                        user_id="u1",
+                        content=None,
+                        status="OK",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                    )
+                    unchanged_ok = _row(
+                        ev,
+                        user_id="u2",
+                        content=json.dumps({"text": "SECRET_UNCHANGED_FULL"}),
+                        status="OK",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    )
+                else:
+                    unc_err = _row(
+                        ev,
+                        user_id="u0",
+                        content=None,
+                        status="ERROR",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                    )
+                    ok_load = _row(
+                        ev,
+                        user_id="u1",
+                        content=json.dumps({"text": "FULL_OK_LOAD"}),
+                        status="OK",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    )
+                    unchanged_ok = _row(
+                        ev,
+                        user_id="u2",
+                        content=None,
+                        status="OK",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                    )
+
+                self.server.reply_done = True
+                denied = ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+                self.server.faults["upload"].append(_UNAVAILABLE)
+                self.server.faults["job"].extend([denied] * 40)
+                self._envelope(f"{bid0}-b000-{'0' * 16}.json", [unc_err])
+                self._run(max_retry_age_s=1500, force=True)
+                for _ in range(4):
+                    self.clock.advance(700)
+                    self._run(max_retry_age_s=1500, force=True)
+                self.server.faults.clear()
+
+                # Operator clears the uncertain copy so a later OK load can run while the
+                # earlier uncertain batch remains in .load_completed.json (batch_seq=0 < 1).
+                unc_dir = batch_exporter.uncertain_dir(self.dest)
+                for copy_path in list(unc_dir.iterdir()):
+                    copy_path.unlink()
+
+                # Load OK on a different prefix (batch_seq=1 > uncertain batch_seq=0).
+                self._envelope(f"{bid1}-b000-{'1' * 16}.json", [ok_load])
+                self._run(force=True)
+                rec_path = self.dest / batch_exporter.COMPLETED_FILENAME
+                rec = json.loads(rec_path.read_text(encoding="utf-8"))
+                self.assertEqual([b["outcome"] for b in rec["batches"]], ["uncertain", "loaded"])
+                t0 = rec["batches"][0]["completed_at"]
+                for batch in rec["batches"]:
+                    batch["completed_at"] = t0
+                rec_path.write_text(json.dumps(rec), encoding="utf-8")
+
+                # Unchanged cross-mode outbox row is skipped because batch_seq 0 < 1.
+                self._envelope(f"{bid2}-b000-{'2' * 16}.json", [unchanged_ok])
+                res = self._run(force=True)
+                self.assertEqual(res.rows_already_loaded, 1)
+                with self.server.lock:
+                    self.assertEqual([r["user_id"] for r in self.server.table], ["u1"])
+
+        for mode in ("meta_to_full", "full_to_meta"):
+            with self.subTest(case=f"replayed_ok_load_supersedes_earlier_uncertain_{mode}"):
+                self._fresh()
+                ev = f"ev-replayed-ok-{mode}"
+                bid0 = "20261231T161300Z-ro0"
+                bid1 = "20261231T161400Z-ro1"
+                bid2 = "20261231T161500Z-ro2"
+                if mode == "meta_to_full":
+                    dl_ok = _row(
+                        ev,
+                        user_id="u1",
+                        content=None,
+                        status="OK",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                    )
+                    unc_err = _row(
+                        ev,
+                        user_id="u0",
+                        content=json.dumps({"text": "UNC_ERR_BETWEEN"}),
+                        status="ERROR",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    )
+                    retry_ok = _row(
+                        ev,
+                        user_id="u2",
+                        content=json.dumps({"text": "SECRET_RETRY_AFTER_REPLAY_OK"}),
+                        status="OK",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    )
+                else:
+                    dl_ok = _row(
+                        ev,
+                        user_id="u1",
+                        content=json.dumps({"text": "FULL_DL_OK"}),
+                        status="OK",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    )
+                    unc_err = _row(
+                        ev,
+                        user_id="u0",
+                        content=None,
+                        status="ERROR",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                    )
+                    retry_ok = _row(
+                        ev,
+                        user_id="u2",
+                        content=None,
+                        status="OK",
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                    )
+
+                # Step 1: OK row dead-letters at T0 (origin_at = T0).
+                self.server.reply_done = True
+                self.server.faults["upload"].append(("status", 400, _error(400, "bad", "invalid")))
+                self._envelope(f"{bid0}-b000-{'0' * 16}.json", [dl_ok])
+                self._run(force=True)
+                self.server.faults.clear()
+
+                # Step 2: Unrelated ERROR row ends uncertain at T0 + 2200s.
+                self.clock.advance(100)
+                denied = ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+                self.server.faults["upload"].append(_UNAVAILABLE)
+                self.server.faults["job"].extend([denied] * 40)
+                self._envelope(f"{bid1}-b000-{'1' * 16}.json", [unc_err])
+                self._run(max_retry_age_s=1500, force=True)
+                for _ in range(4):
+                    self.clock.advance(700)
+                    self._run(max_retry_age_s=1500, force=True)
+                self.server.faults.clear()
+                unc_dir = batch_exporter.uncertain_dir(self.dest)
+                for copy_path in list(unc_dir.iterdir()):
+                    copy_path.unlink()
+
+                # Step 3: Replay dead-lettered OK row; it loads cleanly AFTER the uncertain job.
+                self.clock.advance(100)
+                self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+                self._run(force=True)
+                self.assertEqual(
+                    [b["outcome"] for b in self._record()["batches"]],
+                    ["dead_letter", "uncertain", "loaded"],
+                )
+
+                # Step 4: Unchanged cross-mode outbox row is skipped because the OK load
+                # executed AFTER the uncertain job (exec_pos > uncertain.completed_at), even
+                # though the OK row's dead-letter origin_at predates the uncertain job.
+                self.clock.advance(10)
+                self._envelope(f"{bid2}-b000-{'2' * 16}.json", [retry_ok])
+                res = self._run(force=True)
+                self.assertEqual(res.rows_already_loaded, 1)
+                with self.server.lock:
+                    self.assertEqual([r["user_id"] for r in self.server.table], ["u1"])
+
+        with self.subTest(case="should_skip_projected_row_uses_exec_pos_not_provenance"):
+            ev = "ev-skip-proj-exec"
+            proj_row = _row(
+                ev,
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            aside_pre = batch_exporter._Aside(
+                batch={"outcome": "uncertain", "completed_at": 150.0, "job_id": "j-unc"},
+                entry={
+                    "name": f"20261231T161600Z-sp0-b000-{'0' * 16}.json",
+                    "row_ids": ev,
+                    "rows_sha256": "0" * 64,
+                },
+                digests=None,
+                late=False,
+                prefix="20261231T161600Z-sp0",
+                batch_seq=1,
+                origin_seq=1,
+            )
+            listed = batch_exporter._ListedRows(
+                loaded_any=set(),
+                loaded_digests={},
+                loaded_prefixes={},
+                aside={ev: [aside_pre]},
+                loaded_metadata_only={ev},
+                loaded_metadata_only_outbox_ids={ev},
+                loaded_metadata_only_at={ev: 100.0},
+                loaded_metadata_only_seq={ev: 0},
+                loaded_meta_exec_pos={ev: (200.0, 2)},
+                loaded_meta_struct_digests={ev: {batch_exporter._row_meta_digest(proj_row)}},
+            )
+            full_same = _row(
+                ev,
+                content=json.dumps({"text": "SECRET_FULL_SAME"}),
+                status="OK",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            self.assertEqual(
+                batch_exporter._Run._loaded_disposition(
+                    ev, None, "20261231T161700Z-sp1", listed, row=full_same
+                ),
+                "loaded",
+            )
+            self.assertTrue(
+                batch_exporter._Run._should_skip_projected_row(
+                    ev, proj_row, None, "20261231T161700Z-sp1", listed
+                )
+            )
+            listed_post = dataclasses.replace(listed, loaded_meta_exec_pos={ev: (120.0, 0)})
+            self.assertEqual(
+                batch_exporter._Run._loaded_disposition(
+                    ev, None, "20261231T161700Z-sp1", listed_post, row=full_same
+                ),
+                "project_metadata_only",
+            )
+            self.assertFalse(
+                batch_exporter._Run._should_skip_projected_row(
+                    ev, proj_row, None, "20261231T161700Z-sp1", listed_post
+                )
+            )
+
+        with self.subTest(case="aside_postdates_load_boundaries_and_non_finite_guards"):
+            def _mk(completed_at: object, batch_seq: int) -> batch_exporter._Aside:
+                return batch_exporter._Aside(
+                    batch={"outcome": "uncertain", "completed_at": completed_at, "job_id": "j"},
+                    entry={"name": "a.json", "row_ids": "e", "rows_sha256": "0" * 64},
+                    digests=None,
+                    late=False,
+                    prefix=None,
+                    batch_seq=batch_seq,
+                    origin_seq=0,
+                )
+
+            self.assertFalse(batch_exporter._Run._aside_postdates_load(_mk(100.0, 2), None))
+            self.assertTrue(
+                batch_exporter._Run._aside_postdates_load(_mk(float("nan"), 0), (100.0, 1))
+            )
+            self.assertTrue(
+                batch_exporter._Run._aside_postdates_load(_mk(float("inf"), 0), (100.0, 1))
+            )
+            self.assertTrue(batch_exporter._Run._aside_postdates_load(_mk(None, 0), (100.0, 1)))
+            self.assertTrue(
+                batch_exporter._Run._aside_postdates_load(_mk(50.0, 0), (float("nan"), 1))
+            )
+            self.assertTrue(batch_exporter._Run._aside_postdates_load(_mk(100.0, 2), (100.0, 1)))
+            self.assertFalse(batch_exporter._Run._aside_postdates_load(_mk(100.0, 0), (100.0, 1)))
+            self.assertFalse(batch_exporter._Run._aside_postdates_load(_mk(100.0, 1), (100.0, 1)))
+            self.assertFalse(batch_exporter._Run._aside_postdates_load(_mk(99.0, 5), (100.0, 1)))
+            self.assertTrue(batch_exporter._Run._aside_postdates_load(_mk(101.0, 0), (100.0, 5)))
+
 
 if __name__ == "__main__":
     unittest.main()

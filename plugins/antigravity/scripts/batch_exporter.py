@@ -662,6 +662,8 @@ class _ListedRows:
     loaded_metadata_only_from_replay: set[str] = dataclasses.field(default_factory=set)
     loaded_meta_prefixes: dict[str, set[str]] = dataclasses.field(default_factory=dict)
     loaded_non_meta_prefixes: dict[str, set[str]] = dataclasses.field(default_factory=dict)
+    loaded_meta_exec_pos: dict[str, tuple[float, int]] = dataclasses.field(default_factory=dict)
+    loaded_non_meta_exec_pos: dict[str, tuple[float, int]] = dataclasses.field(default_factory=dict)
 
 
 def _is_int(value: Any) -> bool:
@@ -3661,6 +3663,8 @@ class _Run:
             loaded_metadata_only_pos: dict[str, tuple[float, int]] = {}
             loaded_metadata_only_from_replay: set[str] = set()
             loaded_non_metadata_only_pos: dict[str, tuple[float, int]] = {}
+            loaded_meta_exec_pos: dict[str, tuple[float, int]] = {}
+            loaded_non_meta_exec_pos: dict[str, tuple[float, int]] = {}
             aside_origin_seq: dict[tuple[str, str, float], int] = {}
             ended_uncertain_pos: dict[str, dict[str, tuple[float, int, bool]]] = {}
             ended_copy_origins: dict[str, tuple[float, int]] = {}
@@ -3704,6 +3708,7 @@ class _Run:
                     if batch["outcome"] == "loaded":
                         loaded_file_hashes.add(file_key)
                         legacy_prefixes = seen_legacy_file_prefixes.get(file_key)
+                        exec_pos = (completed_at, batch_seq) if _is_finite(completed_at) else None
                         has_privacy = "metadata_only_ids" in entry
                         entry_meta_ids = (
                             set(_split_ids(entry["metadata_only_ids"]))
@@ -3724,6 +3729,10 @@ class _Run:
                                             loaded_metadata_only_from_replay.add(mid)
                                         else:
                                             loaded_metadata_only_from_replay.discard(mid)
+                                    if exec_pos is not None:
+                                        prev_exec = loaded_meta_exec_pos.get(mid)
+                                        if prev_exec is None or exec_pos > prev_exec:
+                                            loaded_meta_exec_pos[mid] = exec_pos
                         for idx, row_id in enumerate(ids):
                             if entry_digests is None:
                                 loaded_any.add(row_id)
@@ -3755,6 +3764,10 @@ class _Run:
                                             loaded_metadata_only_from_replay.add(row_id)
                                         else:
                                             loaded_metadata_only_from_replay.discard(row_id)
+                                    if exec_pos is not None:
+                                        prev_exec = loaded_meta_exec_pos.get(row_id)
+                                        if prev_exec is None or exec_pos > prev_exec:
+                                            loaded_meta_exec_pos[row_id] = exec_pos
                                     if entry_meta_digests is not None:
                                         loaded_meta_struct_digests.setdefault(
                                             row_id, set()
@@ -3772,6 +3785,10 @@ class _Run:
                                     prev_pos = loaded_non_metadata_only_pos.get(row_id)
                                     if prev_pos is None or pos > prev_pos:
                                         loaded_non_metadata_only_pos[row_id] = pos
+                                    if exec_pos is not None:
+                                        prev_exec = loaded_non_meta_exec_pos.get(row_id)
+                                        if prev_exec is None or exec_pos > prev_exec:
+                                            loaded_non_meta_exec_pos[row_id] = exec_pos
                                     if entry_meta_digests is not None:
                                         loaded_non_meta_struct_digests.setdefault(
                                             row_id, set()
@@ -3934,6 +3951,8 @@ class _Run:
                 loaded_metadata_only_from_replay=loaded_metadata_only_from_replay,
                 loaded_meta_prefixes=all_loaded_meta_prefixes,
                 loaded_non_meta_prefixes=all_loaded_non_meta_prefixes,
+                loaded_meta_exec_pos=loaded_meta_exec_pos,
+                loaded_non_meta_exec_pos=loaded_non_meta_exec_pos,
             )
         return self.ended_rows
 
@@ -4200,31 +4219,31 @@ class _Run:
         return False, matched_pre_switch_dl
 
     @staticmethod
-    def _aside_postdates_load(found: _Aside, load_at: float | None, load_seq: int) -> bool:
-        if load_at is None:
+    def _aside_postdates_load(found: _Aside, load_exec_pos: tuple[float, int] | None) -> bool:
+        """Whether ``found`` completed after the BigQuery load at ``load_exec_pos``."""
+        if load_exec_pos is None:
             return False
-        found_completed_at = float(found.batch["completed_at"])
-        found_origin = found.entry.get("origin_at")
-        found_at = (
-            min(found_completed_at, float(found_origin))
-            if _is_finite(found_origin)
-            else found_completed_at
+        load_exec_at, load_exec_seq = load_exec_pos
+        raw_completed = found.batch.get("completed_at")
+        if not _is_finite(raw_completed) or not _is_finite(load_exec_at):
+            return True
+        found_completed_at = float(raw_completed)
+        return found_completed_at > load_exec_at or (
+            found_completed_at == load_exec_at and found.batch_seq > load_exec_seq
         )
-        return found_at > load_at or (found_at == load_at and found.origin_seq > load_seq)
 
     @staticmethod
     def _has_blocking_uncertain_aside(
         row_id: str,
         pending_prefix: str | None,
         listed: _ListedRows,
-        load_at: float | None,
-        load_seq: int,
+        load_exec_pos: tuple[float, int] | None,
     ) -> bool:
         return any(
             f.batch["outcome"] == "uncertain"
             and (
                 f.shares_batch(pending_prefix)
-                or _Run._aside_postdates_load(f, load_at, load_seq)
+                or _Run._aside_postdates_load(f, load_exec_pos)
             )
             for f in listed.aside.get(row_id, ())
         )
@@ -4251,8 +4270,7 @@ class _Run:
             row_id,
             pending_prefix,
             listed,
-            listed.loaded_metadata_only_at.get(row_id),
-            listed.loaded_metadata_only_seq.get(row_id, -1),
+            listed.loaded_meta_exec_pos.get(row_id),
         ):
             return False
         return _meta_digest_matches(_row_meta_digest(eff_row), known_meta_struct)
@@ -4396,7 +4414,7 @@ class _Run:
                 ):
                     return "project_metadata_only"
                 if outbox_meta_applies and _Run._has_blocking_uncertain_aside(
-                    row_id, pending_prefix, listed, meta_at, meta_seq
+                    row_id, pending_prefix, listed, listed.loaded_meta_exec_pos.get(row_id)
                 ):
                     return "project_metadata_only"
                 return "loaded"
@@ -4449,7 +4467,7 @@ class _Run:
             )
             if on_purpose_allowed or outbox_non_meta_applies:
                 if outbox_non_meta_applies and _Run._has_blocking_uncertain_aside(
-                    row_id, pending_prefix, listed, non_meta_at, non_meta_seq
+                    row_id, pending_prefix, listed, listed.loaded_non_meta_exec_pos.get(row_id)
                 ):
                     return "keep"
                 return "loaded"
