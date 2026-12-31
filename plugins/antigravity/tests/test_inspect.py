@@ -5480,6 +5480,207 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
                 ["b-1", "prov-1", "b-2", "start-2", "tx-2-run", "prov-2-diff-tool"],
             )
 
+    def test_negative_clock_skew_replaces_provisional_and_preserves_resumed_and_reused_order(
+        self,
+    ) -> None:
+        with self.subTest(case="negative_skew_tool_replaces_provisional"):
+            rows_skew = [
+                _live_row(
+                    "begin",
+                    "INVOCATION_STARTING",
+                    "10:00:10.200000",
+                    inv="inv-1",
+                    initial_num_steps=1,
+                ),
+                _live_row(
+                    "start",
+                    "TOOL_STARTING",
+                    "10:00:10.300000",
+                    inv="inv-1",
+                    step_index=2,
+                    tool_name="run_command",
+                    tool_call_id="c1",
+                ),
+                _live_row(
+                    "prov",
+                    "TOOL_COMPLETED",
+                    "10:00:10.500000",
+                    inv="inv-1",
+                    step_index=2,
+                    tool_name="run_command",
+                    tool_call_id="c1",
+                    transcript_pending=True,
+                ),
+                _live_row(
+                    "auth",
+                    "TOOL_COMPLETED",
+                    "10:00:09",
+                    inv="inv-1",
+                    step_index=2,
+                    tool_name="run_command",
+                    tool_call_id="c1",
+                    exit_code=0,
+                ),
+            ]
+            self._write_dry_envelope(rows_skew, "outbox-1-r4-skew.json")
+            payload = self._main_json(["inspect"])
+            self.assertEqual(payload["provisional_hidden"], 1)
+            self.assertEqual(
+                [e["event_id"] for e in payload["events"]],
+                ["begin", "start", "auth"],
+            )
+
+        with self.subTest(case="negative_skew_does_not_cross_prior_turn_boundary"):
+            rows_cross = [
+                _live_row(
+                    "begin1",
+                    "INVOCATION_STARTING",
+                    "10:00:05.100000",
+                    inv="inv-1",
+                    initial_num_steps=0,
+                ),
+                _live_row(
+                    "done1",
+                    "INVOCATION_COMPLETED",
+                    "10:00:09.000000",
+                    inv="inv-1",
+                ),
+                _live_row(
+                    "t1-auth",
+                    "TOOL_COMPLETED",
+                    "10:00:08",
+                    inv="inv-1",
+                    step_index=2,
+                    tool_name="run_command",
+                    exit_code=0,
+                ),
+                _live_row(
+                    "begin2",
+                    "INVOCATION_STARTING",
+                    "10:00:10.200000",
+                    inv="inv-2",
+                    initial_num_steps=1,
+                ),
+                _live_row(
+                    "start2",
+                    "TOOL_STARTING",
+                    "10:00:10.300000",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="run_command",
+                ),
+                _live_row(
+                    "prov2",
+                    "TOOL_COMPLETED",
+                    "10:00:10.500000",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="run_command",
+                    transcript_pending=True,
+                ),
+            ]
+            self._write_dry_envelope(rows_cross, "outbox-1-r4-skew.json")
+            payload_cross = self._main_json(["inspect"])
+            self.assertEqual(payload_cross["provisional_hidden"], 0)
+            self.assertEqual(
+                [e["event_id"] for e in payload_cross["events"]],
+                ["begin1", "t1-auth", "done1", "begin2", "start2", "prov2"],
+            )
+
+        with self.subTest(case="resumed_first_turn_reused_step_stays_after_begin"):
+            rows_resumed = [
+                _live_row(
+                    "begin",
+                    "INVOCATION_STARTING",
+                    "10:00:30.500000",
+                    inv="inv-1",
+                    initial_num_steps=10,
+                ),
+                _live_row(
+                    "llm2",
+                    "LLM_RESPONSE",
+                    "10:00:30",
+                    inv="inv-1",
+                    step_index=2,
+                ),
+            ]
+            self._write_dry_envelope(rows_resumed, "outbox-1-r4-skew.json")
+            payload_resumed = self._main_json(["inspect"])
+            self.assertEqual(
+                [e["event_id"] for e in payload_resumed["events"]],
+                ["begin", "llm2"],
+            )
+
+        with self.subTest(case="same_turn_reused_provisional_after_higher_step_llm"):
+            rows_reused = [
+                _live_row(
+                    "begin",
+                    "INVOCATION_STARTING",
+                    "10:00:10.000000",
+                    inv="inv-1",
+                    initial_num_steps=0,
+                ),
+                _live_row(
+                    "llm5",
+                    "LLM_RESPONSE",
+                    "10:00:10",
+                    inv="inv-1",
+                    step_index=5,
+                ),
+                _live_row(
+                    "prov2",
+                    "TOOL_COMPLETED",
+                    "10:00:20.000000",
+                    inv="inv-1",
+                    step_index=2,
+                    tool_name="run_command",
+                    transcript_pending=True,
+                ),
+            ]
+            self._write_dry_envelope(rows_reused, "outbox-1-r4-skew.json")
+            payload_reused = self._main_json(["inspect"])
+            self.assertEqual(
+                [e["event_id"] for e in payload_reused["events"]],
+                ["begin", "llm5", "prov2"],
+            )
+
+    def test_seen_rows_keeps_distinct_same_epoch_non_spooled_reused_steps(
+        self,
+    ) -> None:
+        ti = _trace_inspector()
+        seen = ti._SeenRows()
+        rk = schema.deterministic_event_id("sess-nonspooled", "TOOL_COMPLETED", 2, "tool")
+        self.assertFalse(
+            seen.check_or_mark(
+                "sess-nonspooled",
+                spooled=False,
+                epoch=0,
+                sig=("sess-nonspooled:inv-1", "span-1", "tc-1", "OK", 0),
+                rk=rk,
+            )
+        )
+        # Re-polling the identical non-spooled row stays deduplicated.
+        self.assertTrue(
+            seen.check_or_mark(
+                "sess-nonspooled",
+                spooled=False,
+                epoch=0,
+                sig=("sess-nonspooled:inv-1", "span-1", "tc-1", "OK", 0),
+                rk=rk,
+            )
+        )
+        # A distinct reused-step non-spooled row at the same (sid, epoch, rk)
+        # must NOT be dropped.
+        self.assertFalse(
+            seen.check_or_mark(
+                "sess-nonspooled",
+                spooled=False,
+                epoch=0,
+                sig=("sess-nonspooled:inv-2", "span-2", "tc-2", "ERROR", 2),
+                rk=rk,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

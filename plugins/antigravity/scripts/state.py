@@ -2675,7 +2675,9 @@ def _sanitize_llm_call_bounds(raw: Any) -> dict[str, dict[str, int]]:
   return out
 
 
-def _sanitize_step_tool_meta(raw: Any) -> dict[str, dict[str, Any]]:
+def _sanitize_step_tool_meta(
+    raw: Any, *, privacy_mode: str | None = None
+) -> dict[str, dict[str, Any]]:
   if not isinstance(raw, dict):
     return {}
   out: dict[str, dict[str, Any]] = {}
@@ -2721,6 +2723,13 @@ def _sanitize_step_tool_meta(raw: Any) -> dict[str, dict[str, Any]]:
       entry["exit_code"] = ec
     if isinstance(v.get("failed"), bool):
       entry["failed"] = v["failed"]
+    raw_hook_err = v.get("hook_error")
+    if (
+        isinstance(raw_hook_err, str)
+        and raw_hook_err
+        and privacy_mode != "metadata_only"
+    ):
+      entry["hook_error"] = sanitize_mod.redact_text(raw_hook_err)[:256]
     for bkey in ("stale", "unnumbered_bleed"):
       if v.get(bkey) is True:
         entry[bkey] = True
@@ -2789,8 +2798,10 @@ def _sanitize_emitted_tool_spans(raw: Any) -> list[str]:
   if not isinstance(raw, list):
     return []
   out: list[str] = []
+  seen: set[str] = set()
   for item in raw[-_MAX_EMITTED_TOOL_STEPS:]:
-    if isinstance(item, str) and 0 < len(item) <= 64 and item not in out:
+    if isinstance(item, str) and 0 < len(item) <= 64 and item not in seen:
+      seen.add(item)
       out.append(item)
   return out
 
@@ -2800,7 +2811,7 @@ def _sanitize_unhooked_tool_steps(raw: Any) -> dict[str, str]:
     return {}
   parsed_items: dict[int, str] = {}
   for k, v in raw.items():
-    if not (isinstance(k, str) and k.isascii() and k.isdigit()):
+    if not (isinstance(k, str) and k.isascii() and k.isdigit() and len(k) <= 19):
       continue
     step_i = int(k)
     if not (0 <= step_i <= _MAX_INT64):
@@ -3609,7 +3620,7 @@ def _read_replay_file(
   else:
     merged["completed_tool_spans"] = {}
   merged["step_tool_meta"] = _sanitize_step_tool_meta(
-      parsed.get("step_tool_meta")
+      parsed.get("step_tool_meta"), privacy_mode=privacy_mode
   )
   merged["pending_planner_tool_names"] = _sanitize_planner_tool_names(
       parsed.get("pending_planner_tool_names")
@@ -3745,7 +3756,7 @@ def _read_state_file(
       merged.get("completed_tool_spans")
   )
   merged["step_tool_meta"] = _sanitize_step_tool_meta(
-      merged.get("step_tool_meta")
+      merged.get("step_tool_meta"), privacy_mode=privacy_mode
   )
   if not isinstance(merged.get("pending_planner_tool_names"), list):
     merged["pending_planner_tool_names"] = []
@@ -8194,7 +8205,9 @@ def _build_replay_checkpoint(
           raw_state.get("completed_tool_spans")
       ).items()
   }
-  tool_meta = _sanitize_step_tool_meta(raw_state.get("step_tool_meta"))
+  tool_meta = _sanitize_step_tool_meta(
+      raw_state.get("step_tool_meta"), privacy_mode=privacy_mode
+  )
   planner_tool_names = _sanitize_planner_tool_names(
       raw_state.get("pending_planner_tool_names")
   )

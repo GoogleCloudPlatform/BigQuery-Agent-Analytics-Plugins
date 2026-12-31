@@ -1075,6 +1075,7 @@ class _HookCall:
         "exit_code",
         "failed",
         "turn_start_at",
+        "first_step",
         "prev_turn_at",
         "earlier_end_at",
         "started",
@@ -1094,6 +1095,7 @@ class _HookCall:
         prev_turn_at: float,
         earlier_end_at: float,
         started: bool,
+        first_step: int = 0,
         start_key: tuple[Any, ...] | None = None,
         end_key: tuple[Any, ...] | None = None,
         provisional_row: dict[str, Any] | None = None,
@@ -1111,6 +1113,7 @@ class _HookCall:
         self.exit_code = exit_code
         self.failed = failed
         self.turn_start_at = turn_start_at
+        self.first_step = first_step
         self.prev_turn_at = prev_turn_at
         self.earlier_end_at = earlier_end_at
         self.started = started
@@ -1148,6 +1151,18 @@ def _tools_compatible(a: str, b: str) -> bool:
     if {a, b} == {"view_file", "read_file"}:
         return True
     return False
+
+
+def _turn_start_min_sec(call: _HookCall) -> float:
+    if call.turn_start_at <= 0.0:
+        return 0.0
+    start_sec = float(math.floor(call.turn_start_at))
+    if call.step >= call.first_step:
+        skew_min = max(0.0, start_sec - _TURN_START_SKEW_SEC)
+        if call.prev_turn_at > 0.0:
+            return max(skew_min, float(math.floor(call.prev_turn_at)))
+        return skew_min
+    return start_sec
 
 
 def _call_matches_tx_step(
@@ -1198,8 +1213,15 @@ def _call_matches_tx_step(
     has_subsec = step_at != math.floor(step_at)
     same_inv = bool(call.inv and s_inv and call.inv == s_inv)
     if call.turn_start_at > 0.0:
-        if step_at + 1e-9 < math.floor(call.turn_start_at):
-            return False
+        start_sec = float(math.floor(call.turn_start_at))
+        if step_at + 1e-9 < start_sec:
+            if not (
+                call.step >= call.first_step
+                and (not call.inv or not s_inv or same_inv)
+                and step_at + _TURN_START_SKEW_SEC + 1e-9 >= start_sec
+                and (call.prev_turn_at <= 0.0 or step_at > call.prev_turn_at)
+            ):
+                return False
     if call.earlier_end_at > 0.0:
         bound = call.earlier_end_at if has_subsec else math.floor(call.earlier_end_at)
         if step_at + 1e-9 < bound:
@@ -1239,7 +1261,7 @@ class _StepCallIndex:
         ]
         req = [
             max(
-                math.floor(c.turn_start_at) if c.turn_start_at > 0.0 else 0.0,
+                _turn_start_min_sec(c),
                 math.floor(c.earlier_end_at) if c.earlier_end_at > 0.0 else 0.0,
             )
             for c in calls
@@ -1619,6 +1641,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 earlier_end = step_calls[-1].max_at if step_calls else 0.0
                 b_entry = begun.get(inv)
                 t_start = float(b_entry[0][0]) if b_entry is not None else 0.0
+                f_step = b_entry[1] if b_entry is not None else 0
                 p_turn = b_entry[2] if b_entry is not None else inv_prev_hook.get(inv, 0.0)
                 new_c = _HookCall(
                     inv=inv,
@@ -1627,6 +1650,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     tool_name=tool_name,
                     tool_call_id=tool_call_id,
                     turn_start_at=t_start,
+                    first_step=f_step,
                     prev_turn_at=p_turn,
                     earlier_end_at=earlier_end,
                     started=True,
@@ -1675,6 +1699,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 earlier_end = step_calls[-1].max_at if step_calls else 0.0
                 b_entry = begun.get(inv)
                 t_start = float(b_entry[0][0]) if b_entry is not None else 0.0
+                f_step = b_entry[1] if b_entry is not None else 0
                 p_turn = b_entry[2] if b_entry is not None else inv_prev_hook.get(inv, 0.0)
                 new_c = _HookCall(
                     inv=inv,
@@ -1683,6 +1708,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     tool_name=tool_name,
                     tool_call_id=tool_call_id,
                     turn_start_at=t_start,
+                    first_step=f_step,
                     prev_turn_at=p_turn,
                     earlier_end_at=earlier_end,
                     started=False,
@@ -1780,10 +1806,12 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     tx_tool_bit: dict[str, _StepMaxFenwick] = {}
     tx_llm_bit: dict[str, _StepMaxFenwick] = {}
     hook_llm_live_bit: dict[str, _StepMaxFenwick] = {}
+    hook_llm_live_cursor: dict[str, int] = {}
     hook_llm_sec_bit: dict[str, _StepMaxFenwick] = {}
     hook_llm_sorted: dict[str, list[tuple[int, int, tuple[Any, ...]]]] = {}
     hook_llm_cursor: dict[str, int] = {}
     unrep_live_bit: dict[str, _StepMaxFenwick] = {}
+    unrep_live_cursor: dict[str, int] = {}
     unrep_sec_bit: dict[str, _StepMaxFenwick] = {}
     unrep_sorted: dict[str, list[tuple[int, int, tuple[Any, ...]]]] = {}
     unrep_cursor: dict[str, int] = {}
@@ -1792,10 +1820,8 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         h_entries = hook_llms_by_inv.get(inv_val)
         if h_entries:
             if inv_val:
-                live_bit = _StepMaxFenwick(coords)
-                for h_step, h_key, _ in h_entries:
-                    live_bit.update(h_step, h_key)
-                hook_llm_live_bit[inv_val] = live_bit
+                hook_llm_live_bit[inv_val] = _StepMaxFenwick(coords)
+                hook_llm_live_cursor[inv_val] = 0
             hook_llm_sec_bit[inv_val] = _StepMaxFenwick(coords)
             hook_llm_sorted[inv_val] = sorted(
                 ((h_sec, h_step, h_key) for h_step, h_key, h_sec in h_entries),
@@ -1805,10 +1831,8 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         u_entries = unreplaced_by_inv.get(inv_val)
         if u_entries:
             if inv_val:
-                u_live = _StepMaxFenwick(coords)
-                for u_step, u_key, _ in u_entries:
-                    u_live.update(u_step, u_key)
-                unrep_live_bit[inv_val] = u_live
+                unrep_live_bit[inv_val] = _StepMaxFenwick(coords)
+                unrep_live_cursor[inv_val] = 0
             unrep_sec_bit[inv_val] = _StepMaxFenwick(coords)
             unrep_sorted[inv_val] = sorted(
                 ((u_sec, u_step, u_key) for u_step, u_key, u_sec in u_entries),
@@ -1825,9 +1849,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
             start_key, first_step, prev_turn_at = b_entry
             start_sec = math.floor(float(start_key[0]))
             step_at = float(key[0])
-            anchored = (
-                raw_sec >= start_sec and (step >= first_step or prev_turn_at > 0.0)
-            ) or (
+            anchored = (raw_sec >= start_sec) or (
                 step >= first_step
                 and raw_sec + _TURN_START_SKEW_SEC >= start_sec
                 and (prev_turn_at <= 0.0 or step_at > prev_turn_at)
@@ -1857,6 +1879,15 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 if in_live_turn:
                     h_lbit = hook_llm_live_bit.get(inv)
                     if h_lbit is not None:
+                        h_lcur = hook_llm_live_cursor[inv]
+                        while (
+                            h_lcur < len(h_list)
+                            and h_list[h_lcur][0] <= raw_sec + _TURN_START_SKEW_SEC
+                        ):
+                            _, h_st, h_ky = h_list[h_lcur]
+                            h_lbit.update(h_st, h_ky)
+                            h_lcur += 1
+                        hook_llm_live_cursor[inv] = h_lcur
                         floor = max(floor, h_lbit.query_lt(step))
         else:
             t_bit = tx_tool_bit.get(inv)
@@ -1875,6 +1906,15 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 if in_live_turn:
                     u_lbit = unrep_live_bit.get(inv)
                     if u_lbit is not None:
+                        u_lcur = unrep_live_cursor[inv]
+                        while (
+                            u_lcur < len(u_list)
+                            and u_list[u_lcur][0] <= raw_sec + _TURN_START_SKEW_SEC
+                        ):
+                            _, u_st, u_ky = u_list[u_lcur]
+                            u_lbit.update(u_st, u_ky)
+                            u_lcur += 1
+                        unrep_live_cursor[inv] = u_lcur
                         floor = max(floor, u_lbit.query_lt(step))
 
         if key < floor:
@@ -3212,7 +3252,8 @@ class _SeenRows:
     ) -> tuple[Any, ...]:
         if spooled:
             return ("spool", sid, rk, sig)
-        return ("tx", sid, epoch, rk)
+        inv, _, cid, status, ec = sig
+        return ("tx", sid, epoch, rk, (inv, cid, status, ec))
 
     @staticmethod
     def _outcomes_compatible(
