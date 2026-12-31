@@ -252,8 +252,9 @@ _DIAG_SECRET_FLAG = (
 # the next item. This is sanitize._LIST_FLAG_RE for the names that are known here.
 _DIAG_LIST_FLAG_RE = re.compile(
     r"(?i)[\[,(](?:\s|\\+[nrt])*(\\*)(['\"])--((?:[a-z0-9][a-z0-9_-]{0,61}[_-])?"
-    r"(?:client[_-]secret|api[_-]?key|password|passwd|passphrase|token|secret"
-    r"|credentials?))\1\2(?:\s|\\+[nrt])*,(?:\s|\\+[nrt])*(\\*)(['\"])"
+    r"(?:client[_-]secret|secret[_-]key|private[_-]key|api[_-]?key|password|passwd"
+    r"|passphrase|token|bearer|secret|credentials?))\1\2(?:\s|\\+[nrt])*,"
+    r"(?:\s|\\+[nrt])*(\\*)(['\"])"
 )
 _DIAG_KEY_NAMES = (
     r"access_token|refresh_token|id_token|client_secret|api_key|apikey"
@@ -971,7 +972,7 @@ def _diag_no_open_sq_before(
             continue
         run = cur - 1 - start
         if char in "rn":
-            if opened and ((run + 1) & -(run + 1)) <= opened:
+            if run and (run & -run) < inner_unit:
                 dq_open = False
                 sq_open = False
             continue
@@ -1148,7 +1149,12 @@ def _diag_opens_punctuation_value(
 
 
 def _diag_end_of_joined_parts(
-    text: str, end: int, opened: int, memo: dict[Any, Any]
+    text: str,
+    end: int,
+    opened: int,
+    memo: dict[Any, Any],
+    *,
+    is_flag: bool = False,
 ) -> int:
     """Returns where a value ends with what a shell joins to its closing quote before
     `end` (see _diag_next_part). `opened` and `memo` are those of _diag_quotes_pair_up.
@@ -1171,7 +1177,7 @@ def _diag_end_of_joined_parts(
             part = at + 1
         return stop
     memo["depth"] = depth + 1
-    after = _diag_value_end(text, part, opened, memo, later=True)
+    after = _diag_value_end(text, part, opened, memo, later=True, is_flag=is_flag)
     memo["depth"] = depth
     return max(end, after)
 
@@ -1183,6 +1189,8 @@ def _diag_end_after_openers(
     opened: int,
     memo: dict[tuple[int, int, int, bool], bool],
     closed: bool,
+    *,
+    is_flag: bool = False,
 ) -> int:
     """Returns where a value after `lo` ends that seems to end before `end`, after a
     quote. That quote opens the value of another entry when a secret key comes
@@ -1206,11 +1214,13 @@ def _diag_end_after_openers(
             gap = _diag_gap_start(text, lo, key[0], False)
             return gap if lo < gap < key[0] else end
         if closed_op and after - end == end - start:
-            after = _diag_end_of_joined_parts(text, after, opened, memo)
+            after = _diag_end_of_joined_parts(
+                text, after, opened, memo, is_flag=is_flag
+            )
         end, closed = after, closed_op
     if closed:
-        end = _diag_end_of_joined_parts(text, end, opened, memo)
-    return _diag_end_with_open_string(text, lo, end, opened, memo)
+        end = _diag_end_of_joined_parts(text, end, opened, memo, is_flag=is_flag)
+    return _diag_end_with_open_string(text, lo, end, opened, memo, is_flag=is_flag)
 
 
 def _diag_next_entry(
@@ -1222,6 +1232,7 @@ def _diag_next_entry(
     memo: dict[tuple[int, int, int, bool], bool],
     *,
     outer: bool = False,
+    is_flag: bool = False,
 ) -> tuple[int, int] | None:
     """Finds the key of the next entry right before a quote.
 
@@ -1327,8 +1338,12 @@ def _diag_next_entry(
         if not opens or string_end == -1:
             return None
         if empty_joined:
-            string_end = _diag_end_of_joined_parts(text, string_end, opened, memo)
-        return i, _diag_end_after_openers(text, lo, string_end, opened, memo, closed)
+            string_end = _diag_end_of_joined_parts(
+                text, string_end, opened, memo, is_flag=is_flag
+            )
+        return i, _diag_end_after_openers(
+            text, lo, string_end, opened, memo, closed, is_flag=is_flag
+        )
     if not secret:
         gap = _diag_gap_start(text, lo, i, True)
         if _diag_escape_start(text, lo, gap) == gap and _diag_follows_secret_key(
@@ -1357,8 +1372,12 @@ def _diag_next_entry(
             return None
     if string_end != -1 and (one or end <= lo):
         if empty_joined:
-            string_end = _diag_end_of_joined_parts(text, string_end, opened, memo)
-        end = _diag_end_after_openers(text, lo, string_end, opened, memo, closed)
+            string_end = _diag_end_of_joined_parts(
+                text, string_end, opened, memo, is_flag=is_flag
+            )
+        end = _diag_end_after_openers(
+            text, lo, string_end, opened, memo, closed, is_flag=is_flag
+        )
     return i, end
 
 
@@ -1617,9 +1636,12 @@ def _diag_unquoted_dq_open_at(
             pend_sq_end = -1
             no_sq_until = -1
             continue
-        if char in "rn":
-            continue
         run = cur - 1 - start
+        if char in "rn":
+            if run and (run & -run) < unit:
+                dq_open_at = -1
+                pend_sq_end = -1
+            continue
         if char == '"':
             q_unit = (run + 1) & -(run + 1)
             if q_unit < unit:
@@ -1640,9 +1662,12 @@ def _diag_unquoted_dq_open_at(
                 if c2 in "\r\n":
                     no_sq_until = s2
                     break
-                if c2 in "rn":
-                    continue
                 r2 = sq_cur - 1 - s2
+                if c2 in "rn":
+                    if r2 and (r2 & -r2) < unit:
+                        no_sq_until = s2
+                        break
+                    continue
                 if c2 == '"' and ((r2 + 1) & -(r2 + 1)) < unit:
                     no_sq_until = s2
                     break
@@ -1717,6 +1742,8 @@ def _diag_quote_end(
     depth: int,
     opened: int,
     memo: dict[tuple[int, int, int, bool], bool],
+    *,
+    is_flag: bool = False,
 ) -> tuple[int, int, bool | None]:
     """Finds where a secret value in quotes ends.
 
@@ -1762,7 +1789,13 @@ def _diag_quote_end(
         if char == quote:
             if _diag_quote_closes(run, depth):
                 entry = _diag_next_entry(
-                    text, pos, stop if plain else start, stop, opened, memo
+                    text,
+                    pos,
+                    stop if plain else start,
+                    stop,
+                    opened,
+                    memo,
+                    is_flag=is_flag,
                 )
                 if entry is not None:
                     return entry[0], entry[1], None
@@ -1776,7 +1809,9 @@ def _diag_quote_end(
                     return closer[0], closer[1], True
             for outer in (0, 1, 3, 7, 15, 31):
                 if outer < depth and _diag_quote_closes(run, outer):
-                    entry = _diag_next_entry(text, pos, start, stop, opened, memo)
+                    entry = _diag_next_entry(
+                        text, pos, start, stop, opened, memo, is_flag=is_flag
+                    )
                     if entry is not None:
                         return entry[0], entry[1], None
                     return start, stop - outer, False
@@ -1803,7 +1838,14 @@ def _diag_quote_end(
             # No word comes right after the end of a string.
             if outer != -1 and not _diag_is_word_char(text, stop + 1):
                 entry = _diag_next_entry(
-                    text, pos, start, stop, opened, memo, outer=True
+                    text,
+                    pos,
+                    start,
+                    stop,
+                    opened,
+                    memo,
+                    outer=True,
+                    is_flag=is_flag,
                 )
                 if entry is not None:
                     return entry[0], entry[1], None
@@ -2676,7 +2718,7 @@ def _diag_value_end(
         body = _diag_backslashes_end(text, start)
         if text[body : body + 1] in ("'", '"'):
             _, end, closed = _diag_quote_end(
-                text, body + 1, text[body], body - start, opened, memo
+                text, body + 1, text[body], body - start, opened, memo, is_flag=is_flag
             )
             if text[body] == "'" and body == start and closed is not None:
                 if not closed:
@@ -2800,13 +2842,13 @@ def _diag_secret_value(
     if quoted:
         quote = text[run_end]
         body = run_end + 1
-        kind = (quote, depth, opened)
+        kind = (quote, depth, opened, is_flag)
         last = quote_ends.get(kind)
         if last is not None and last[0] <= body <= last[1]:
             event, end, closed = last[1], last[2], last[3]
         else:
             event, end, closed = _diag_quote_end(
-                text, body, quote, depth, opened, memo
+                text, body, quote, depth, opened, memo, is_flag=is_flag
             )
             quote_ends[kind] = (body, event, end, closed)
         # Behind so many backslashes, the quotes on the line do not tell which one
@@ -3013,9 +3055,13 @@ def _diag_secret_value(
         gap, part, certain = found
         # When it is not certain, that word may be a part of this value, so both
         # values are masked as one.
-        end = gap if certain else _diag_value_end(text, part, opened, memo)
+        end = (
+            gap
+            if certain
+            else _diag_value_end(text, part, opened, memo, is_flag=is_flag)
+        )
         if end > plain_start and text[end - 1] in "'\"":
-            return end, key + _diag_marker_before(text, end)
+            return end, key + _diag_marker_before(text, end, is_flag)
     elif match.group(1) is None:
         # The value of that key may be masked already.
         stop = end if marker is None else marker.start()
@@ -3045,6 +3091,8 @@ def _diag_end_with_open_string(
     end: int,
     opened: int,
     memo: dict[tuple[int, int, int, bool], bool],
+    *,
+    is_flag: bool = False,
 ) -> int:
     """Returns where a value ends whose text starts at `lo` and that seems to end at
     `end`, when the value of a secret key in it goes on there.
@@ -3092,7 +3140,9 @@ def _diag_end_with_open_string(
             return end
     if closed_at == -1 or _DIAG_SPACE_RE.search(text, closed_at, end) is not None:
         return end
-    return max(end, _diag_end_of_joined_parts(text, closed_at, opened, memo))
+    return max(
+        end, _diag_end_of_joined_parts(text, closed_at, opened, memo, is_flag=is_flag)
+    )
 
 
 def _diag_end_after_last_key(
@@ -3101,6 +3151,8 @@ def _diag_end_after_last_key(
     end: int,
     opened: int,
     memo: dict[tuple[int, int, int, bool], bool],
+    *,
+    is_flag: bool = False,
 ) -> int:
     """Returns where the value from `lo` to `end` ends with the one after it.
 
@@ -3116,7 +3168,9 @@ def _diag_end_after_last_key(
     """
     while True:
         first = min(_diag_backslashes_end(text, lo), end - 1)
-        end = _diag_end_with_open_string(text, first + 1, end, opened, memo)
+        end = _diag_end_with_open_string(
+            text, first + 1, end, opened, memo, is_flag=is_flag
+        )
         at = end - 1
         if text[at] not in "'\"":
             at = _diag_backslashes_end(text, _DIAG_LAST_KEY_GAP_RE.match(text, end).end())
@@ -3153,7 +3207,9 @@ def _diag_end_after_last_key(
                 )
             ):
                 return end
-        after = _diag_value_end(text, start, opened, memo, later=True)
+        after = _diag_value_end(
+            text, start, opened, memo, later=True, is_flag=is_flag
+        )
         if after <= end:
             return end
         lo, end = start, after
@@ -3169,7 +3225,7 @@ def _redact_diag_key_values(text: str, pat: re.Pattern[str]) -> str:
     strings open before each value are tracked in one forward walk, and the
     pass takes linear time.
     """
-    quote_ends: dict[tuple[str, int, int], tuple[int, int, int, bool | None]] = {}
+    quote_ends: dict[tuple[str, int, int, bool], tuple[int, int, int, bool | None]] = {}
     levels = [0, 0]
     line = [0, -1]
     memo: dict[tuple[int, int, int, bool], bool] = {}
@@ -3187,7 +3243,10 @@ def _redact_diag_key_values(text: str, pat: re.Pattern[str]) -> str:
         end, replacement = found
         start = _diag_value_start(text, match.end())
         opened_start = _diag_open_levels(text, levels, start)
-        after = _diag_end_after_last_key(text, start, end, opened_start, memo)
+        is_flag = _diag_is_flag(text, match)
+        after = _diag_end_after_last_key(
+            text, start, end, opened_start, memo, is_flag=is_flag
+        )
         quote_at = _diag_backslashes_end(text, start)
         if text[quote_at : quote_at + 1] in ("'", '"') and (
             match.group(1) or match.group(2)
@@ -3198,7 +3257,7 @@ def _redact_diag_key_values(text: str, pat: re.Pattern[str]) -> str:
         if after > end:
             end = after
             key = match.group(2) + " " if match.group(1) is None else match.group(1) + "="
-            replacement = key + _diag_marker_before(text, end, _diag_is_flag(text, match))
+            replacement = key + _diag_marker_before(text, end, is_flag)
         parts.append(text[last : match.start()])
         parts.append(replacement)
         last = pos = end
@@ -3221,24 +3280,38 @@ def _diag_fits_list_quote(quote: str, run: int, first: str, first_run: int) -> b
     return run in (0, 1, 3, 7) if quote == '"' else not run
 
 
-def _diag_list_string_end(text: str, quote_at: int, opened: int) -> tuple[int, bool]:
+def _diag_list_string_end(
+    text: str,
+    quote_at: int,
+    opened: int,
+    end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]] | None = None,
+) -> tuple[int, bool]:
     """Returns where the string of a list ends that the quote at `quote_at` opens, and
     whether a quote closes it (see _diag_string_end). One before a word is an
     apostrophe. `opened` tells which strings of JSON are open around the list (see
     _diag_open_levels). This is sanitize._list_string_end."""
+    quote = text[quote_at]
     run = _diag_leading_backslashes(text, quote_at)
     unit = 1 << opened.bit_length()
     end = quote_at + 1
-    if run and text[quote_at] == "'":
+    if run and quote == "'":
         return _diag_escaped_quote_end(text, end, run, unit, opened)
-    if text[quote_at] == '"':
+    if quote == '"':
         unit = run + 1
         opened &= run
+    cache_key = (quote, unit, opened)
+    if end_cache is not None:
+        cached = end_cache.get(cache_key)
+        if cached is not None and cached[0] <= quote_at < cached[1]:
+            return cached[2], cached[3]
     closed = True
     while closed:
         end, closed = _diag_string_end(text, end, unit, opened, False)
         if closed and _DIAG_AFTER_STRING_RE.match(text, end) is not None:
             break
+    if end_cache is not None:
+        limit = end - 1 if closed else end
+        end_cache[cache_key] = (quote_at, limit, end, closed)
     return end, closed
 
 
@@ -3253,6 +3326,7 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
     found: list[tuple[int, int]] = []
     levels = [0, 0]
     memo: dict[Any, Any] = {}
+    end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]] = {}
     pos = 0
     while (m := _DIAG_LIST_FLAG_RE.search(text, pos)) is not None:
         # The next item may be a flag too.
@@ -3270,15 +3344,23 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                 text, m.start(4), unit, memo
             ):
                 around &= ~unit
+        first_chunk = True
         while True:
             start = quote_at + 1
             run = _diag_leading_backslashes(text, quote_at)
-            end, closed = _diag_list_string_end(text, quote_at, around)
-            value = text[start : end - 1 - run if closed else end]
-            if value.startswith("--") or _DIAG_SHORT_FLAG_RE.fullmatch(value):
+            end, closed = _diag_list_string_end(text, quote_at, around, end_cache)
+            val_end = end - 1 - run if closed else end
+            if first_chunk and (
+                text.startswith("--", start, val_end)
+                or (
+                    val_end - start == 2
+                    and _DIAG_SHORT_FLAG_RE.match(text, start, val_end) is not None
+                )
+            ):
                 break
-            if value and _DIAG_MARKER_RE.fullmatch(value) is None:
-                found.append((start, start + len(value)))
+            first_chunk = False
+            if val_end > start and _DIAG_MARKER_RE.fullmatch(text, start, val_end) is None:
+                found.append((start, val_end))
             pos = end
             start = _DIAG_LINE_GAP_RE.match(text, end).end()
             quote_at = _diag_backslashes_end(text, start)
