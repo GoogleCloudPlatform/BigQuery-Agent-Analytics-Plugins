@@ -1955,6 +1955,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "pending_planner_tool_names": [],
       "planner_tool_calls": {},
       "used_planner_slots": {},
+      "explicit_used_planner_slots": {},
       "transcript_offset": 0,
       "transcript_inode": 0,
       "transcript_prefix_digest": "",
@@ -2746,7 +2747,7 @@ def _sanitize_step_tool_meta_entry(
       if (
           isinstance(pk, str)
           and pk
-          and len(pk) <= 136
+          and len(pk) <= 260
           and isinstance(pv, int)
           and not isinstance(pv, bool)
           and 0 < pv <= _MAX_TIME_MS
@@ -3795,6 +3796,10 @@ def _read_replay_file(
       parsed.get("used_planner_slots"),
       planner_tool_calls=merged["planner_tool_calls"],
   )
+  merged["explicit_used_planner_slots"] = _sanitize_used_planner_slots(
+      parsed.get("explicit_used_planner_slots"),
+      planner_tool_calls=merged["planner_tool_calls"],
+  )
   merged["emitted_tool_steps"] = _sanitize_emitted_tool_steps(
       parsed.get("emitted_tool_steps")
   )
@@ -3989,6 +3994,10 @@ def _read_state_file(
   )
   merged["used_planner_slots"] = _sanitize_used_planner_slots(
       merged.get("used_planner_slots"),
+      planner_tool_calls=merged["planner_tool_calls"],
+  )
+  merged["explicit_used_planner_slots"] = _sanitize_used_planner_slots(
+      merged.get("explicit_used_planner_slots"),
       planner_tool_calls=merged["planner_tool_calls"],
   )
   if not isinstance(merged.get("emitted_steps"), list):
@@ -4608,6 +4617,15 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   if "used_planner_slots" in state:
     state["used_planner_slots"] = _sanitize_used_planner_slots(
         state.get("used_planner_slots"),
+        planner_tool_calls=(
+            state.get("planner_tool_calls")
+            if isinstance(state.get("planner_tool_calls"), Mapping)
+            else None
+        ),
+    )
+  if "explicit_used_planner_slots" in state:
+    state["explicit_used_planner_slots"] = _sanitize_used_planner_slots(
+        state.get("explicit_used_planner_slots"),
         planner_tool_calls=(
             state.get("planner_tool_calls")
             if isinstance(state.get("planner_tool_calls"), Mapping)
@@ -8498,6 +8516,10 @@ def _build_replay_checkpoint(
       raw_state.get("used_planner_slots"),
       planner_tool_calls=planner_tool_calls,
   )
+  explicit_used_planner_slots = _sanitize_used_planner_slots(
+      raw_state.get("explicit_used_planner_slots"),
+      planner_tool_calls=planner_tool_calls,
+  )
   emitted_tool_steps = _sanitize_emitted_tool_steps(
       raw_state.get("emitted_tool_steps")
   )
@@ -8621,6 +8643,7 @@ def _build_replay_checkpoint(
       and not tool_meta_queue
       and not planner_tool_calls
       and not used_planner_slots
+      and not explicit_used_planner_slots
       and not emitted_tool_steps
       and not emitted_tool_spans
       and not reconciled_tool_spans
@@ -8695,6 +8718,8 @@ def _build_replay_checkpoint(
     ckpt["planner_tool_calls"] = planner_tool_calls
   if used_planner_slots:
     ckpt["used_planner_slots"] = used_planner_slots
+  if explicit_used_planner_slots:
+    ckpt["explicit_used_planner_slots"] = explicit_used_planner_slots
   if emitted_tool_steps:
     ckpt["emitted_tool_steps"] = emitted_tool_steps
   if emitted_tool_spans:

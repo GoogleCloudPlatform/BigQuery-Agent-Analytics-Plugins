@@ -71520,11 +71520,23 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
         if r["event_type"] == "TOOL_COMPLETED"
         and json.loads(str(r["attributes"])).get("step_index") == 4
     ]
+    step2_id_rows = [
+        r
+        for r in captured_id
+        if r["event_type"] == "TOOL_COMPLETED"
+        and json.loads(str(r["attributes"])).get("step_index") == 2
+    ]
+    self.assertEqual(len(step2_id_rows), 1)
+    self.assertEqual(
+        json.loads(str(step2_id_rows[0]["attributes"])).get("tool_call_id"), "c1"
+    )
     self.assertEqual(len(step4_id_rows), 1)
     self.assertEqual(step4_id_rows[0]["span_id"], step4_id_starts[0]["span_id"])
-    self.assertEqual(
-        json.loads(str(step4_id_rows[0]["attributes"])).get("tool_call_id"), "c3"
-    )
+    step4_attrs = json.loads(str(step4_id_rows[0]["attributes"]))
+    self.assertEqual(step4_attrs.get("tool_name"), "run_command")
+    self.assertEqual(step4_id_rows[0].get("status"), "ERROR")
+    self.assertEqual(step4_attrs.get("exit_code"), 7)
+    self.assertFalse(step4_attrs.get("tool_call_id"))
 
   def test_fast_file_read_tracks_used_planner_slot_for_anonymous_command_failure(
       self,
@@ -73001,6 +73013,320 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
           trace_id=str(c_meta.get("trace_id") or ""),
       )
       self.assertTrue(ok_fresh)
+
+  def test_out_of_order_same_tool_idless_batch_never_steals_sibling_id(
+      self,
+  ) -> None:
+    """Out-of-order ID-less same-tool completions leave tool_call_id unset instead of stealing a sibling's ID."""
+    cfg = config.ResolvedConfig()
+    steps = [
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "1970-01-01T00:00:10Z",
+            "tool_calls": [
+                {"id": "c1-slow-fail", "name": "run_command"},
+                {"id": "c2-fast-ok", "name": "run_command"},
+            ],
+        },
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "created_at": "1970-01-01T00:00:11Z",
+            "content": "fast ok",
+            "exit_code": 0,
+        },
+        {
+            "step_index": 3,
+            "type": "RUN_COMMAND",
+            "status": "ERROR",
+            "created_at": "1970-01-01T00:00:12Z",
+            "content": "slow fail",
+            "exit_code": 7,
+        },
+    ]
+    rows = transcript.steps_to_rows(
+        steps, cfg, "conv-ooo-same-tool", trace_id="t1", invocation_id="i1"
+    )
+    tool_rows = [r for r in rows if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tool_rows), 2)
+    for row in tool_rows:
+      attrs = json.loads(str(row["attributes"]))
+      self.assertFalse(attrs.get("tool_call_id"))
+
+    # Also verify across live hook invocations with state reload that an
+    # anonymous first completion does not mark the first slot explicitly used,
+    # whereas an explicit-ID first completion allows synthesizing the sole
+    # remaining sibling ID.
+    env, tfile, _ = self._make_env("ooo_same_tool_live_hooks")
+    captured: list[dict[str, object]] = []
+    common = {
+        "conversationId": "conv-ooo-same-tool-live",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+    clock = [50_000]
+    with mock.patch.object(
+        hook_entrypoint, "_now_ms", side_effect=lambda: clock[0]
+    ):
+      hook_entrypoint.handle_hook(
+          "BeforeAgent",
+          {**common, "prompt": "run two commands"},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      self._append(
+          tfile,
+          {
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "created_at": "1970-01-01T00:00:50Z",
+              "tool_calls": [
+                  {"id": "c1-slow-fail", "name": "run_command"},
+                  {"id": "c2-fast-ok", "name": "run_command"},
+              ],
+          },
+      )
+      clock[0] += 100
+      hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {**common, "stepIdx": 2, "toolCall": {"name": "run_command"}},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      self._append(
+          tfile,
+          {
+              "step_index": 2,
+              "type": "RUN_COMMAND",
+              "status": "DONE",
+              "created_at": "1970-01-01T00:00:51Z",
+              "exit_code": 0,
+              "content": "fast ok",
+          },
+      )
+      clock[0] += 100
+      hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              **common,
+              "stepIdx": 2,
+              "toolCall": {"name": "run_command"},
+              "result": "fast ok",
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      clock[0] += 100
+      hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {**common, "stepIdx": 3, "toolCall": {"name": "run_command"}},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      self._append(
+          tfile,
+          {
+              "step_index": 3,
+              "type": "RUN_COMMAND",
+              "status": "ERROR",
+              "created_at": "1970-01-01T00:00:52Z",
+              "exit_code": 7,
+              "content": "slow fail",
+              "error": "Command failed",
+          },
+      )
+      clock[0] += 100
+      hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              **common,
+              "stepIdx": 3,
+              "toolCall": {"name": "run_command"},
+              "error": "Command failed",
+              "result": "",
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+    step3_rows = [
+        r
+        for r in captured
+        if r["event_type"] == "TOOL_COMPLETED"
+        and json.loads(str(r["attributes"])).get("step_index") == 3
+    ]
+    self.assertEqual(len(step3_rows), 1)
+    self.assertEqual(step3_rows[0]["status"], "ERROR")
+    self.assertFalse(
+        json.loads(str(step3_rows[0]["attributes"])).get("tool_call_id")
+    )
+
+  def test_denied_second_planner_slot_consumes_its_own_slot_and_preserves_first_id(
+      self,
+  ) -> None:
+    """A denied ERROR_MESSAGE naming slot 1 consumes slot 1 so the executed call receives slot 0's ID."""
+    cfg = config.ResolvedConfig()
+    steps = [
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "1970-01-01T00:00:10Z",
+            "tool_calls": [
+                {"id": "tc-first", "name": "run_command"},
+                {"id": "tc-second", "name": "run_command"},
+            ],
+        },
+        {
+            "step_index": 2,
+            "type": "ERROR_MESSAGE",
+            "status": "ERROR",
+            "created_at": "1970-01-01T00:00:11Z",
+            "error": "Tool call denied by user",
+            "tool_calls": [{"id": "tc-second", "name": "run_command"}],
+        },
+        {
+            "step_index": 3,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "created_at": "1970-01-01T00:00:12Z",
+            "content": "executed first command",
+            "exit_code": 0,
+        },
+    ]
+    rows = transcript.steps_to_rows(
+        steps, cfg, "conv-denied-second-slot", trace_id="t1", invocation_id="i1"
+    )
+    exec_rows = [
+        r
+        for r in rows
+        if r["event_type"] == "TOOL_COMPLETED"
+        and json.loads(str(r["attributes"])).get("step_index") == 3
+    ]
+    self.assertEqual(len(exec_rows), 1)
+    self.assertEqual(
+        json.loads(str(exec_rows[0]["attributes"])).get("tool_call_id"),
+        "tc-first",
+    )
+
+    # Also verify live PostToolUse batch preview consumes slot 1 for the denied
+    # ERROR_MESSAGE when matching an unhooked/ID-less sibling in the same batch.
+    env, tfile, _ = self._make_env("denied_second_slot_live_preview")
+    captured: list[dict[str, object]] = []
+    common = {
+        "conversationId": "conv-denied-second-live",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+    clock = [60_000]
+    with mock.patch.object(
+        hook_entrypoint, "_now_ms", side_effect=lambda: clock[0]
+    ):
+      hook_entrypoint.handle_hook(
+          "BeforeAgent",
+          {**common, "prompt": "run two"},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      clock[0] += 100
+      hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {**common, "stepIdx": 3, "toolCall": {"name": "run_command"}},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      self._append(
+          tfile,
+          {
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "created_at": "1970-01-01T00:01:00Z",
+              "tool_calls": [
+                  {"id": "tc-first", "name": "run_command"},
+                  {"id": "tc-second", "name": "read_file"},
+              ],
+          },
+      )
+      self._append(
+          tfile,
+          {
+              "step_index": 2,
+              "type": "ERROR_MESSAGE",
+              "status": "ERROR",
+              "created_at": "1970-01-01T00:01:01Z",
+              "error": "Tool call denied by user",
+              "tool_calls": [{"id": "tc-second", "name": "read_file"}],
+          },
+      )
+      self._append(
+          tfile,
+          {
+              "step_index": 3,
+              "type": "GENERIC",
+              "status": "DONE",
+              "created_at": "1970-01-01T00:01:02Z",
+              "exit_code": 0,
+              "content": "executed first command",
+          },
+      )
+      clock[0] += 100
+      hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              **common,
+              "stepIdx": 3,
+              "toolCall": {"name": "run_command"},
+              "result": "executed first command",
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+    live_step3 = [
+        r
+        for r in captured
+        if r["event_type"] == "TOOL_COMPLETED"
+        and json.loads(str(r["attributes"])).get("step_index") == 3
+    ]
+    self.assertEqual(len(live_step3), 1)
+    live_step3_attrs = json.loads(str(live_step3[0]["attributes"]))
+    self.assertNotEqual(live_step3_attrs.get("transcript_pending"), True)
+    self.assertEqual(live_step3_attrs.get("tool_call_id"), "tc-first")
+
+  def test_prior_ended_by_tool_preserves_full_length_call_id_and_tool_keys(
+      self,
+  ) -> None:
+    """State reload preserves full-length i:<tool_call_id>:<tool_key> keys up to 259 chars."""
+    key_155 = f"i:{'a' * 120}:{'run_command_' + 'b' * 20}"
+    key_259 = f"i:{'c' * 128}:{'d' * 128}"
+    key_261 = f"i:{'e' * 129}:{'f' * 129}"
+    self.assertEqual(len(key_155), 155)
+    self.assertEqual(len(key_259), 259)
+    self.assertEqual(len(key_261), 261)
+
+    state_dir = self.root / "state_prior_ended_long_keys"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    conv_id = "conv-prior-long-keys"
+    with state.locked_conversation_state(state_dir, conv_id) as st:
+      st["step_tool_meta"] = {
+          "5": {
+              "span_id": "sp-long-keys",
+              "tool_name": "run_command",
+              "prior_ended_by_tool": {
+                  key_155: 1700000000100,
+                  key_259: 1700000000200,
+                  key_261: 1700000000300,
+              },
+          }
+      }
+    with state.locked_conversation_state(state_dir, conv_id) as reloaded:
+      prior = reloaded["step_tool_meta"]["5"].get("prior_ended_by_tool") or {}
+      self.assertEqual(prior.get(key_155), 1700000000100)
+      self.assertEqual(prior.get(key_259), 1700000000200)
+      self.assertNotIn(key_261, prior)
 
 
 if __name__ == "__main__":

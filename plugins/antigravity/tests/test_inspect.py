@@ -6683,6 +6683,106 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
             )
         )
 
+    def test_promoted_unattributed_and_wildcard_hooks_do_not_poison_earlier_end(
+        self,
+    ) -> None:
+        """Promoting inv or wildcard tool identity clears stale earlier_end_at trackers (>1s offset)."""
+        import trace_inspector as ti
+
+        def _mk(
+            ts: float,
+            seq: int,
+            et: str,
+            inv: str,
+            span: str,
+            step: int | None,
+            tool: str,
+            cid: str = "",
+            prov: bool = False,
+        ) -> tuple[tuple[float, str, int], dict[str, Any]]:
+            attrs: dict[str, Any] = {}
+            if step is not None:
+                attrs["step_index"] = step
+            if tool:
+                attrs["tool_name"] = tool
+            if cid:
+                attrs["tool_call_id"] = cid
+            if prov:
+                attrs["transcript_pending"] = True
+            return (
+                (ts, "f", seq),
+                {
+                    "event_type": et,
+                    "invocation_id": inv,
+                    "span_id": span,
+                    "status": "OK",
+                    "attributes": json.dumps(attrs),
+                    "content": json.dumps({"tool": tool, "tool_call_id": cid}),
+                },
+            )
+
+        # Case A: unattributed TOOL_STARTING promoted by attributed provisional.
+        items_a = [
+            _mk(9.0, 0, "INVOCATION_STARTING", "inv-1", "i1", None, ""),
+            _mk(11.2, 1, "TOOL_STARTING", "", "sp-1", 5, "run_command", "c1"),
+            _mk(11.5, 2, "TOOL_COMPLETED", "inv-1", "sp-1", 5, "run_command", "c1", prov=True),
+            _mk(11.8, 3, "TOOL_STARTING", "inv-1", "sp-2", 5, "view_file", "c2"),
+            _mk(11.9, 4, "TOOL_COMPLETED", "inv-1", "sp-2", 5, "view_file", "c2", prov=True),
+            _mk(10.0, 5, "TOOL_COMPLETED", "inv-1", "tx-1", 5, "run_command", ""),
+            _mk(10.0, 6, "TOOL_COMPLETED", "inv-1", "tx-2", 5, "view_file", ""),
+        ]
+        # Case B: unattributed provisional promoted by attributed late TOOL_STARTING.
+        items_b = [
+            _mk(9.0, 0, "INVOCATION_STARTING", "inv-1", "i1", None, ""),
+            _mk(11.2, 1, "TOOL_COMPLETED", "", "sp-1", 5, "run_command", "c1", prov=True),
+            _mk(11.5, 2, "TOOL_STARTING", "inv-1", "sp-1", 5, "run_command", "c1"),
+            _mk(11.8, 3, "TOOL_STARTING", "inv-1", "sp-2", 5, "view_file", "c2"),
+            _mk(11.9, 4, "TOOL_COMPLETED", "inv-1", "sp-2", 5, "view_file", "c2", prov=True),
+            _mk(10.0, 5, "TOOL_COMPLETED", "inv-1", "tx-1", 5, "run_command", ""),
+            _mk(10.0, 6, "TOOL_COMPLETED", "inv-1", "tx-2", 5, "view_file", ""),
+        ]
+        # Case C: attributed wildcard provisional upgraded by late TOOL_STARTING.
+        items_c = [
+            _mk(9.0, 0, "INVOCATION_STARTING", "inv-1", "i1", None, ""),
+            _mk(11.2, 1, "TOOL_COMPLETED", "inv-1", "sp-1", 5, "", "", prov=True),
+            _mk(11.5, 2, "TOOL_STARTING", "inv-1", "sp-1", 5, "run_command", "c1"),
+            _mk(11.8, 3, "TOOL_STARTING", "inv-1", "sp-2", 5, "view_file", "c2"),
+            _mk(11.9, 4, "TOOL_COMPLETED", "inv-1", "sp-2", 5, "view_file", "c2", prov=True),
+            _mk(10.0, 5, "TOOL_COMPLETED", "inv-1", "tx-1", 5, "run_command", ""),
+            _mk(10.0, 6, "TOOL_COMPLETED", "inv-1", "tx-2", 5, "view_file", ""),
+        ]
+        for label, items in (("start_to_prov", items_a), ("prov_to_start", items_b), ("wildcard_upgrade", items_c)):
+            with self.subTest(case=label):
+                out = ti._timeline(items)
+                comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+                self.assertEqual(len(comps), 2)
+                self.assertTrue(
+                    all(
+                        not json.loads(str(r["attributes"])).get("transcript_pending")
+                        for r in comps
+                    )
+                )
+
+        # Negative control: when an actual unattributed call stays unpromoted on
+        # step 5 at 11.2s, a later inv-1 sibling at 11.8s must still reject an
+        # older 10.0s transcript row from before that unattributed call.
+        items_unpromoted = [
+            _mk(9.0, 0, "INVOCATION_STARTING", "inv-1", "i1", None, ""),
+            _mk(11.2, 1, "TOOL_STARTING", "", "sp-unattr", 5, "run_command", "c0"),
+            _mk(11.8, 2, "TOOL_STARTING", "inv-1", "sp-2", 5, "view_file", "c2"),
+            _mk(11.9, 3, "TOOL_COMPLETED", "inv-1", "sp-2", 5, "view_file", "c2", prov=True),
+            _mk(10.0, 4, "TOOL_COMPLETED", "inv-1", "tx-2", 5, "view_file", ""),
+        ]
+        out_unpromoted = ti._timeline(items_unpromoted)
+        leftovers = [
+            r
+            for r in out_unpromoted
+            if r["event_type"] == "TOOL_COMPLETED"
+            and json.loads(str(r["attributes"])).get("transcript_pending") is True
+        ]
+        self.assertEqual([r["span_id"] for r in leftovers], ["sp-2"])
+
+
 
 if __name__ == "__main__":
     unittest.main()

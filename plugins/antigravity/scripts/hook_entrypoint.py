@@ -7498,6 +7498,7 @@ def handle_hook(
       step_tool_meta_queue.clear()
       planner_tool_calls.clear()
       used_planner_slots.clear()
+      explicit_used_planner_slots.clear()
       pending_planner_tool_names.clear()
       emitted_planner_step_calls.clear()
       emitted_planner_step_records.clear()
@@ -8189,6 +8190,13 @@ def handle_hook(
         )
     )
     st["used_planner_slots"] = used_planner_slots
+    explicit_used_planner_slots: dict[str, list[int]] = (
+        state_mod._sanitize_used_planner_slots(
+            st.get("explicit_used_planner_slots"),
+            planner_tool_calls=planner_tool_calls,
+        )
+    )
+    st["explicit_used_planner_slots"] = explicit_used_planner_slots
     emitted_tool_steps: set[int] = set(
         state_mod._sanitize_emitted_tool_steps(st.get("emitted_tool_steps"))
     )
@@ -8426,6 +8434,9 @@ def handle_hook(
       overrides = plan.overrides if plan else {}
       kwargs.setdefault("planner_tool_calls", planner_tool_calls)
       kwargs.setdefault("used_planner_slots", used_planner_slots)
+      kwargs.setdefault(
+          "explicit_used_planner_slots", explicit_used_planner_slots
+      )
       kwargs.setdefault("emitted_tool_steps", emitted_tool_steps)
       kwargs.setdefault("emitted_tool_spans", emitted_tool_spans)
       kwargs.setdefault("step_tool_meta_queue", step_tool_meta_queue)
@@ -8526,6 +8537,7 @@ def handle_hook(
           list(reconciled_tool_spans),
           copy.deepcopy(step_tool_meta_queue),
           copy.deepcopy(used_planner_slots),
+          copy.deepcopy(explicit_used_planner_slots),
       )
       saved_plan = {k: copy.deepcopy(st[k]) for k in _ROW_PLAN_KEYS if k in st}
       budget_out: dict[str, int] = {}
@@ -8566,6 +8578,8 @@ def handle_hook(
         step_tool_meta_queue.update(copy.deepcopy(saved[14]))
         used_planner_slots.clear()
         used_planner_slots.update(copy.deepcopy(saved[15]))
+        explicit_used_planner_slots.clear()
+        explicit_used_planner_slots.update(copy.deepcopy(saved[16]))
         for k in _ROW_PLAN_KEYS:
           st.pop(k, None)
         st.update(saved_plan)
@@ -8957,6 +8971,7 @@ def handle_hook(
         pending_planner_tool_names.clear()
         planner_tool_calls.clear()
         used_planner_slots.clear()
+        explicit_used_planner_slots.clear()
         emitted_tool_steps.clear()
         unhooked_tool_steps.clear()
         if lst_upd is not None:
@@ -9034,6 +9049,7 @@ def handle_hook(
         pending_planner_tool_names.clear()
         planner_tool_calls.clear()
         used_planner_slots.clear()
+        explicit_used_planner_slots.clear()
         emitted_tool_steps.clear()
         unhooked_tool_steps.clear()
         return
@@ -9069,6 +9085,7 @@ def handle_hook(
           pending_planner_tool_names,
           planner_tool_calls,
           used_planner_slots,
+          explicit_used_planner_slots,
           step_tool_meta,
           step_tool_meta_queue,
           pending_llm_call_indices,
@@ -9290,6 +9307,7 @@ def handle_hook(
         step_tool_meta_queue.clear()
         planner_tool_calls.clear()
         used_planner_slots.clear()
+        explicit_used_planner_slots.clear()
         pending_planner_tool_names.clear()
         st["turn_emitted_tx_count"] = 0
       if transcript_rotated and not new_steps and not preserve_live_turn:
@@ -10271,6 +10289,7 @@ def handle_hook(
           step_tool_meta_queue.clear()
           planner_tool_calls.clear()
           used_planner_slots.clear()
+          explicit_used_planner_slots.clear()
           pending_planner_tool_names.clear()
           st["turn_emitted_tx_count"] = 0
           st["turn_transcript_rotated"] = True
@@ -10532,6 +10551,7 @@ def handle_hook(
           step_tool_meta_queue.clear()
           planner_tool_calls.clear()
           used_planner_slots.clear()
+          explicit_used_planner_slots.clear()
           pending_planner_tool_names.clear()
           prior_turn_planner_floor = 0
           st["turn_emitted_tx_count"] = 0
@@ -11175,6 +11195,7 @@ def handle_hook(
         step_tool_meta_queue.clear()
         planner_tool_calls.clear()
         used_planner_slots.clear()
+        explicit_used_planner_slots.clear()
         pending_planner_tool_names.clear()
         st["pre_inv_step_baseline"] = 0
         st["turn_emitted_tx_count"] = 0
@@ -11791,11 +11812,14 @@ def handle_hook(
             elif prev_type == "ERROR_MESSAGE" and transcript_mod._is_denied_tool_error(
                 prev_s
             ):
+              d_name, d_cid = transcript_mod._step_tool_identity(prev_s)
               d_pkey, d_calls, d_pos = transcript_mod._planner_slot_with_step_key(
                   prev_idx,
                   eff_planner,
                   eff_emitted,
                   used_planner_slots=eff_used,
+                  call_id=d_cid,
+                  tool_name=d_name,
               )
               if d_pkey and d_calls is not None and 0 <= d_pos < len(d_calls):
                 _record_used_planner_slot(eff_used, d_pkey, d_pos, len(d_calls))
@@ -12235,6 +12259,7 @@ def handle_hook(
                   )
               )
           ):
+            explicit_pt_cid = tool_call_id
             can_synth_slot_id = (
                 not tool_call_id
                 and bool(best_c[slot_p].get("id"))
@@ -12242,6 +12267,7 @@ def handle_hook(
                     best_c,
                     slot_p,
                     used_planner_slots=used_planner_slots,
+                    explicit_used_planner_slots=explicit_used_planner_slots,
                     planner_key=active_p_key,
                     tool_name=eff_pt_name,
                     step_type=cand_stype,
@@ -12250,6 +12276,13 @@ def handle_hook(
             _record_used_planner_slot(
                 used_planner_slots, active_p_key, slot_p, len(best_c)
             )
+            if (
+                explicit_pt_cid
+                and str(best_c[slot_p].get("id") or "") == explicit_pt_cid
+            ):
+              _record_used_planner_slot(
+                  explicit_used_planner_slots, active_p_key, slot_p, len(best_c)
+              )
             if can_synth_slot_id:
               tool_call_id = str(best_c[slot_p]["id"])
           if tool_call_id and isinstance(meta_entry, dict):
@@ -15819,6 +15852,7 @@ def handle_hook(
             step_tool_meta_queue.clear()
             planner_tool_calls.clear()
             used_planner_slots.clear()
+            explicit_used_planner_slots.clear()
             pending_planner_tool_names.clear()
             st["pre_inv_step_baseline"] = 0
             _record_prior_transcript_path_hash(
@@ -15979,6 +16013,7 @@ def handle_hook(
             step_tool_meta_queue.clear()
             planner_tool_calls.clear()
             used_planner_slots.clear()
+            explicit_used_planner_slots.clear()
             pending_planner_tool_names.clear()
             st["pre_inv_step_baseline"] = 0
             st["turn_emitted_tx_count"] = 0
@@ -16735,6 +16770,7 @@ def handle_hook(
           step_tool_meta_queue.clear()
           planner_tool_calls.clear()
           used_planner_slots.clear()
+          explicit_used_planner_slots.clear()
           pending_planner_tool_names.clear()
           st["turn_emitted_tx_count"] = 0
           stop_reconciled_meta = _reconcile_active_cursor_reset_steps(
@@ -17247,6 +17283,7 @@ def handle_hook(
           pending_planner_tool_names.clear()
           planner_tool_calls.clear()
           used_planner_slots.clear()
+          explicit_used_planner_slots.clear()
           emitted_tool_steps.clear()
           unhooked_tool_steps.clear()
           completed_spans.clear()
@@ -17299,6 +17336,10 @@ def handle_hook(
     )
     st["used_planner_slots"] = state_mod._sanitize_used_planner_slots(
         used_planner_slots,
+        planner_tool_calls=st["planner_tool_calls"],
+    )
+    st["explicit_used_planner_slots"] = state_mod._sanitize_used_planner_slots(
+        explicit_used_planner_slots,
         planner_tool_calls=st["planner_tool_calls"],
     )
     st["pending_planner_tool_names"] = pending_planner_tool_names[-64:]

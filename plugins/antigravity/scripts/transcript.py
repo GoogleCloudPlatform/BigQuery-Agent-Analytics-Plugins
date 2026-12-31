@@ -750,15 +750,17 @@ def _planner_slot_id_is_unambiguous(
     slot_pos: int,
     *,
     used_planner_slots: Mapping[str, Collection[int]] | None = None,
+    explicit_used_planner_slots: Mapping[str, Collection[int]] | None = None,
     planner_key: str = "",
     tool_name: str = "",
     step_type: str = "",
 ) -> bool:
   """Returns True when `best_calls[slot_pos]["id"]` can be safely synthesized.
 
-  Suppresses ID synthesis onto an ID-less step when two or more compatible
-  slots in the same planner batch carry distinct non-empty IDs, so out-of-order
-  completion cannot mislabel one call with a sibling's ID.
+  Suppresses ID synthesis onto an ID-less step unless every other compatible
+  sibling slot in the same planner batch was already explicitly consumed by its
+  own `tool_call_id`, so out-of-order completion cannot mislabel one call with a
+  sibling's ID.
   """
   if (
       best_calls is None
@@ -779,38 +781,34 @@ def _planner_slot_id_is_unambiguous(
     hint_tool = str(best_calls[slot_pos].get("name") or "")
   if not hint_tool and not hint_stype:
     return True
-  used_set: set[int] = set()
-  if planner_key and isinstance(used_planner_slots, Mapping):
-    raw_used = used_planner_slots.get(planner_key)
-    if isinstance(raw_used, Collection) and not isinstance(
-        raw_used, (str, bytes, bytearray)
+  explicit_used_set: set[int] = set()
+  if planner_key and isinstance(explicit_used_planner_slots, Mapping):
+    raw_explicit = explicit_used_planner_slots.get(planner_key)
+    if isinstance(raw_explicit, Collection) and not isinstance(
+        raw_explicit, (str, bytes, bytearray)
     ):
-      used_set = {
+      explicit_used_set = {
           int(u)
-          for u in raw_used
+          for u in raw_explicit
           if isinstance(u, int)
           and not isinstance(u, bool)
           and 0 <= u < len(best_calls)
       }
-  reordered = any(u < slot_pos for u in range(slot_pos) if u not in used_set)
-  unused_compat_ids: set[str] = set()
-  all_compat_ids: set[str] = set()
   for i, slot in enumerate(best_calls):
-    if not isinstance(slot, Mapping):
+    if i == slot_pos or not isinstance(slot, Mapping):
       continue
     s_id = str(slot.get("id") or "")
-    if not s_id:
+    if s_id == chosen_id:
       continue
-    if _slot_name_matches_hint(
-        str(slot.get("name") or ""),
-        tool_name=hint_tool,
-        step_type=hint_stype,
+    if (
+        _slot_name_matches_hint(
+            str(slot.get("name") or ""),
+            tool_name=hint_tool,
+            step_type=hint_stype,
+        )
+        and i not in explicit_used_set
     ):
-      all_compat_ids.add(s_id)
-      if i not in used_set or i == slot_pos:
-        unused_compat_ids.add(s_id)
-      if len(unused_compat_ids) > 1 or (reordered and len(all_compat_ids) > 1):
-        return False
+      return False
   return True
 
 
@@ -1337,6 +1335,7 @@ def steps_to_rows(
     pending_planner_tool_names: list[str] | None = None,
     planner_tool_calls: dict[str, list[dict[str, str]]] | None = None,
     used_planner_slots: dict[str, list[int]] | None = None,
+    explicit_used_planner_slots: dict[str, list[int]] | None = None,
     emitted_tool_steps: set[int] | None = None,
     emitted_tool_spans: list[str] | None = None,
     reconciled_tool_spans: list[str] | None = None,
@@ -1431,6 +1430,11 @@ def steps_to_rows(
   eff_used_slots: dict[str, list[int]] = (
       used_planner_slots if used_planner_slots is not None else {}
   )
+  eff_explicit_used_slots: dict[str, list[int]] = (
+      explicit_used_planner_slots
+      if explicit_used_planner_slots is not None
+      else {}
+  )
   eff_emitted_tools: set[int] = (
       emitted_tool_steps if emitted_tool_steps is not None else set()
   )
@@ -1499,6 +1503,16 @@ def steps_to_rows(
       cur.append(slot_i)
       cur.sort()
 
+  def _record_explicit_used_planner_slot(p_key: str, slot_i: int) -> None:
+    if not p_key or slot_i < 0:
+      return
+    cur = eff_explicit_used_slots.get(p_key)
+    if not isinstance(cur, list):
+      eff_explicit_used_slots[p_key] = [slot_i]
+    elif slot_i not in cur:
+      cur.append(slot_i)
+      cur.sort()
+
   def _prune_planner_tracking_from(idx: int) -> None:
     reused_epoch = idx in eff_emitted_tools
     for rk in list(eff_planner_calls):
@@ -1511,6 +1525,7 @@ def steps_to_rows(
       ):
         eff_planner_calls.pop(rk, None)
         eff_used_slots.pop(rk, None)
+        eff_explicit_used_slots.pop(rk, None)
         reused_epoch = True
     if reused_epoch:
       for k in [ek for ek in eff_emitted_tools if ek >= idx]:
@@ -1519,6 +1534,7 @@ def steps_to_rows(
   def _reset_planner_on_user_input(idx: int | None) -> None:
     eff_planner_calls.clear()
     eff_used_slots.clear()
+    eff_explicit_used_slots.clear()
     if idx is not None and idx >= 0:
       for k in [ek for ek in eff_emitted_tools if ek >= idx]:
         eff_emitted_tools.discard(k)
@@ -1528,10 +1544,12 @@ def steps_to_rows(
     if not slots:
       eff_planner_calls.clear()
       eff_used_slots.clear()
+      eff_explicit_used_slots.clear()
       eff_emitted_tools.clear()
       return
     eff_planner_calls[str(idx)] = slots
     eff_used_slots.pop(str(idx), None)
+    eff_explicit_used_slots.pop(str(idx), None)
     if len(eff_planner_calls) > _MAX_PLANNER_CALL_HISTORY:
       keep_keys = {
           str(k)
@@ -1548,6 +1566,7 @@ def steps_to_rows(
         if rk not in keep_keys:
           eff_planner_calls.pop(rk, None)
           eff_used_slots.pop(rk, None)
+          eff_explicit_used_slots.pop(rk, None)
 
   # Offline import derives stable per-turn trace/invocation IDs when none supplied.
   turn_num = 0
@@ -1940,14 +1959,19 @@ def steps_to_rows(
       if has_int_idx and step_idx >= 0:
         _do(_clear_unhooked_tool_step, step_idx)
       if denied and has_int_idx and step_idx >= 0:
+        d_name, d_cid = _step_tool_identity(step)
         d_pkey, d_calls, d_pos = _planner_slot_with_step_key(
             step_idx,
             eff_planner_calls,
             eff_emitted_tools,
             used_planner_slots=eff_used_slots,
+            call_id=d_cid,
+            tool_name=d_name,
         )
         if d_pkey and d_calls is not None and 0 <= d_pos < len(d_calls):
           _do(_record_used_planner_slot, d_pkey, d_pos)
+          if d_cid and str(d_calls[d_pos].get("id") or "") == d_cid:
+            _do(_record_explicit_used_planner_slot, d_pkey, d_pos)
         _do(eff_emitted_tools.add, step_idx)
       if not denied:
         if has_int_idx and emitted_planner_steps is not None:
@@ -2234,6 +2258,7 @@ def steps_to_rows(
           _do(batch_consumed_meta_entries.add, (s_key_step, matched_cand_idx))
         if is_err and isinstance(meta, dict):
           _do(_mark_meta_reconciled_failed, meta)
+      explicit_call_id_before_synth = row_tool_call_id
       if (
           not row_tool_call_id
           and best_calls is not None
@@ -2248,6 +2273,7 @@ def steps_to_rows(
               best_calls,
               slot_pos,
               used_planner_slots=eff_used_slots,
+              explicit_used_planner_slots=eff_explicit_used_slots,
               planner_key=active_p_key,
               tool_name=tool_name,
               step_type=stype,
@@ -2336,9 +2362,16 @@ def steps_to_rows(
             )
         ):
           _do(_record_used_planner_slot, active_p_key, slot_pos)
+          if (
+              explicit_call_id_before_synth
+              and str(best_calls[slot_pos].get("id") or "")
+              == explicit_call_id_before_synth
+          ):
+            _do(_record_explicit_used_planner_slot, active_p_key, slot_pos)
         if str(step_idx) in eff_planner_calls:
           _do(eff_planner_calls.pop, str(step_idx), None)
           _do(eff_used_slots.pop, str(step_idx), None)
+          _do(eff_explicit_used_slots.pop, str(step_idx), None)
         if meta is None:
           _do(_record_unhooked_tool_step, step_idx, tool_name)
         else:

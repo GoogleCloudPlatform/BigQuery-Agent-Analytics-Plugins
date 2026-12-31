@@ -41,6 +41,7 @@ sys.dont_write_bytecode = True
 import bisect
 import errno
 import hashlib
+import heapq
 import importlib
 import inspect
 import json
@@ -1856,13 +1857,24 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     unpassed_by_step_inv: dict[int, dict[str, dict[tuple[str, str], list[_HookCall]]]] = {}
     unpassed_tks_by_step_inv: dict[tuple[int, str], dict[str, set[str]]] = {}
     unpassed_cids_by_step_inv: dict[tuple[int, str], dict[str, set[str]]] = {}
-    step_last_other_inv: dict[int, list[tuple[str, float]]] = {}
+    inv_max_seq = 0
+    inv_max_heap: dict[tuple[int, str], list[tuple[float, int, _HookCall]]] = {}
+    inv_live_max: dict[tuple[int, str], float] = {}
+    step_inv_heap: dict[int, list[tuple[float, str]]] = {}
     # Closed-call max trackers per (step, inv) keyed by compatibility buckets;
     # each entry stores (latest_end_at, running_max_at, prev_end_at, prev_max_at).
     closed_by_tk_cid: dict[tuple[int, str, str, str], tuple[float, float, float, float]] = {}
     closed_by_tk: dict[tuple[int, str, str], tuple[float, float, float, float]] = {}
     closed_by_cid: dict[tuple[int, str, str], tuple[float, float, float, float]] = {}
     closed_any: dict[tuple[int, str], tuple[float, float, float, float]] = {}
+    live_closed_by_tk_cid: dict[tuple[int, str, str, str], dict[int, _HookCall]] = {}
+    live_closed_by_tk: dict[tuple[int, str, str], dict[int, _HookCall]] = {}
+    live_closed_by_cid: dict[tuple[int, str, str], dict[int, _HookCall]] = {}
+    live_closed_any: dict[tuple[int, str], dict[int, _HookCall]] = {}
+    dirty_closed_by_tk_cid: set[tuple[int, str, str, str]] = set()
+    dirty_closed_by_tk: set[tuple[int, str, str]] = set()
+    dirty_closed_by_cid: set[tuple[int, str, str]] = set()
+    dirty_closed_any: set[tuple[int, str]] = set()
     hook_llms_by_inv: dict[str, list[tuple[int, tuple[Any, ...], int]]] = {}
     placed: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     tx_steps: list[tuple[tuple[Any, ...], int, str, bool, bool, dict[str, Any], _HookCall | None]] = []
@@ -1954,6 +1966,37 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
             new_prev_end = end_at if end_at > prev_end else prev_end
             store[b_key] = (cur_end, new_cur_max, new_prev_end, new_prev_max)
 
+    def _add_closed_live(
+        store: dict[Any, tuple[float, float, float, float]],
+        live: dict[Any, dict[int, _HookCall]],
+        dirty: set[Any],
+        b_key: Any,
+        call: _HookCall,
+        end_at: float,
+        max_at: float,
+    ) -> None:
+        live.setdefault(b_key, {})[id(call)] = call
+        if b_key not in dirty:
+            _update_closed_bucket(store, b_key, end_at, max_at)
+
+    def _remove_closed_live(
+        store: dict[Any, tuple[float, float, float, float]],
+        live: dict[Any, dict[int, _HookCall]],
+        dirty: set[Any],
+        b_key: Any,
+        call: _HookCall,
+    ) -> None:
+        members = live.get(b_key)
+        if not members or id(call) not in members:
+            return
+        del members[id(call)]
+        if not members:
+            del live[b_key]
+            store.pop(b_key, None)
+            dirty.discard(b_key)
+        else:
+            dirty.add(b_key)
+
     def _note_closed_inv(step_num: int, call_inv: str, call: _HookCall) -> None:
         if not call_inv or call.end_key is None:
             return
@@ -1961,15 +2004,127 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         max_at = call.max_at
         tk = _tool_compat_key(call.tool_name)
         cid = call.tool_call_id
-        _update_closed_bucket(closed_by_tk_cid, (step_num, call_inv, tk, cid), end_at, max_at)
-        _update_closed_bucket(closed_by_tk, (step_num, call_inv, tk), end_at, max_at)
-        _update_closed_bucket(closed_by_cid, (step_num, call_inv, cid), end_at, max_at)
-        _update_closed_bucket(closed_any, (step_num, call_inv), end_at, max_at)
+        _add_closed_live(
+            closed_by_tk_cid,
+            live_closed_by_tk_cid,
+            dirty_closed_by_tk_cid,
+            (step_num, call_inv, tk, cid),
+            call,
+            end_at,
+            max_at,
+        )
+        _add_closed_live(
+            closed_by_tk,
+            live_closed_by_tk,
+            dirty_closed_by_tk,
+            (step_num, call_inv, tk),
+            call,
+            end_at,
+            max_at,
+        )
+        _add_closed_live(
+            closed_by_cid,
+            live_closed_by_cid,
+            dirty_closed_by_cid,
+            (step_num, call_inv, cid),
+            call,
+            end_at,
+            max_at,
+        )
+        _add_closed_live(
+            closed_any,
+            live_closed_any,
+            dirty_closed_any,
+            (step_num, call_inv),
+            call,
+            end_at,
+            max_at,
+        )
+
+    def _rekey_closed_inv(
+        step_num: int,
+        call: _HookCall,
+        old_inv: str,
+        old_tk: str,
+        old_cid: str,
+    ) -> None:
+        if not old_inv or call.end_key is None:
+            return
+        new_inv = call.inv
+        new_tk = _tool_compat_key(call.tool_name)
+        new_cid = call.tool_call_id
+        if (new_inv, new_tk, new_cid) == (old_inv, old_tk, old_cid):
+            return
+        _remove_closed_live(
+            closed_by_tk_cid,
+            live_closed_by_tk_cid,
+            dirty_closed_by_tk_cid,
+            (step_num, old_inv, old_tk, old_cid),
+            call,
+        )
+        if (new_inv, new_tk) != (old_inv, old_tk):
+            _remove_closed_live(
+                closed_by_tk,
+                live_closed_by_tk,
+                dirty_closed_by_tk,
+                (step_num, old_inv, old_tk),
+                call,
+            )
+        if (new_inv, new_cid) != (old_inv, old_cid):
+            _remove_closed_live(
+                closed_by_cid,
+                live_closed_by_cid,
+                dirty_closed_by_cid,
+                (step_num, old_inv, old_cid),
+                call,
+            )
+        if new_inv != old_inv:
+            _remove_closed_live(
+                closed_any,
+                live_closed_any,
+                dirty_closed_any,
+                (step_num, old_inv),
+                call,
+            )
 
     def _read_closed_bucket(
-        entry: tuple[float, float, float, float] | None,
+        store: dict[Any, tuple[float, float, float, float]],
+        live: dict[Any, dict[int, _HookCall]],
+        dirty: set[Any],
+        b_key: Any,
         cur_at: float,
     ) -> float:
+        if b_key in dirty:
+            dirty.discard(b_key)
+            members = live.get(b_key)
+            if not members:
+                store.pop(b_key, None)
+                return 0.0
+            r_cur_end = 0.0
+            r_cur_max = 0.0
+            for c in members.values():
+                if c.end_key is None:
+                    continue
+                ce = float(c.end_key[0])
+                cm = c.max_at
+                if ce > r_cur_end:
+                    r_cur_end = ce
+                if cm > r_cur_max:
+                    r_cur_max = cm
+            r_prev_end = 0.0
+            r_prev_max = 0.0
+            for c in members.values():
+                if c.end_key is None:
+                    continue
+                ce = float(c.end_key[0])
+                if ce < r_cur_end - 1e-9:
+                    cm = c.max_at
+                    if ce > r_prev_end:
+                        r_prev_end = ce
+                    if cm > r_prev_max:
+                        r_prev_max = cm
+            store[b_key] = (r_cur_end, r_cur_max, r_prev_end, r_prev_max)
+        entry = store.get(b_key)
         if entry is None:
             return 0.0
         cur_end, cur_max, prev_end, prev_max = entry
@@ -1979,17 +2134,40 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
             return prev_max
         return 0.0
 
-    def _note_step_inv_max(step_num: int, call_inv: str, max_at: float) -> None:
-        rec = step_last_other_inv.setdefault(step_num, [])
-        for idx_r, (r_inv, r_at) in enumerate(rec):
-            if r_inv == call_inv:
-                if max_at > r_at:
-                    rec[idx_r] = (r_inv, max_at)
-                return
-        rec.append((call_inv, max_at))
-        if len(rec) > 2:
-            rec.sort(key=lambda pair: pair[1], reverse=True)
-            del rec[2:]
+    def _inv_live_max(step_num: int, target_inv: str) -> float:
+        si = (step_num, target_inv)
+        h = inv_max_heap.get(si)
+        if not h:
+            inv_live_max.pop(si, None)
+            return 0.0
+        while h:
+            neg_at, _, c = h[0]
+            if c.inv != target_inv or abs(-neg_at - c.max_at) > 1e-12:
+                heapq.heappop(h)
+                continue
+            val = -neg_at
+            inv_live_max[si] = val
+            return val
+        inv_max_heap.pop(si, None)
+        inv_live_max.pop(si, None)
+        return 0.0
+
+    def _note_step_inv_max(step_num: int, call_inv: str, call: _HookCall) -> None:
+        nonlocal inv_max_seq
+        max_at = call.max_at
+        if max_at <= 0.0:
+            return
+        inv_max_seq += 1
+        si = (step_num, call_inv)
+        heapq.heappush(inv_max_heap.setdefault(si, []), (-max_at, inv_max_seq, call))
+        if max_at > inv_live_max.get(si, 0.0):
+            inv_live_max[si] = max_at
+            heapq.heappush(step_inv_heap.setdefault(step_num, []), (-max_at, call_inv))
+
+    def _refresh_step_inv_max(step_num: int, old_inv: str) -> None:
+        new_max = _inv_live_max(step_num, old_inv)
+        if new_max > 0.0:
+            heapq.heappush(step_inv_heap.setdefault(step_num, []), (-new_max, old_inv))
 
     def _mark_non_concurrent_passed(
         step_num: int,
@@ -2088,28 +2266,50 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         cur_cid: str,
     ) -> float:
         other_end = 0.0
-        for r_inv, r_at in step_last_other_inv.get(step_num, ()):
-            if not (cur_inv and r_inv == cur_inv):
-                if r_at > other_end:
-                    other_end = r_at
+        sh = step_inv_heap.get(step_num)
+        if sh:
+            held_same: tuple[float, str] | None = None
+            while sh:
+                neg_at, r_inv = sh[0]
+                live_at = inv_live_max.get((step_num, r_inv), 0.0)
+                if live_at <= 0.0 or abs(-neg_at - live_at) > 1e-12:
+                    heapq.heappop(sh)
+                    continue
+                if cur_inv and r_inv == cur_inv:
+                    popped = heapq.heappop(sh)
+                    if held_same is None:
+                        held_same = popped
+                    continue
+                other_end = -neg_at
+                break
+            if held_same is not None:
+                heapq.heappush(sh, held_same)
         same_end = 0.0
         if cur_inv:
             cur_tk = _tool_compat_key(cur_tool)
             if not cur_tk and not cur_cid:
                 same_end = _read_closed_bucket(
-                    closed_any.get((step_num, cur_inv)), cur_at
+                    closed_any, live_closed_any, dirty_closed_any, (step_num, cur_inv), cur_at
                 )
             elif cur_tk and not cur_cid:
                 for tk_q in (cur_tk, ""):
                     v = _read_closed_bucket(
-                        closed_by_tk.get((step_num, cur_inv, tk_q)), cur_at
+                        closed_by_tk,
+                        live_closed_by_tk,
+                        dirty_closed_by_tk,
+                        (step_num, cur_inv, tk_q),
+                        cur_at,
                     )
                     if v > same_end:
                         same_end = v
             elif not cur_tk and cur_cid:
                 for cid_q in (cur_cid, ""):
                     v = _read_closed_bucket(
-                        closed_by_cid.get((step_num, cur_inv, cid_q)), cur_at
+                        closed_by_cid,
+                        live_closed_by_cid,
+                        dirty_closed_by_cid,
+                        (step_num, cur_inv, cid_q),
+                        cur_at,
                     )
                     if v > same_end:
                         same_end = v
@@ -2121,7 +2321,10 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     ("", ""),
                 ):
                     v = _read_closed_bucket(
-                        closed_by_tk_cid.get((step_num, cur_inv, tk_q, cid_q)),
+                        closed_by_tk_cid,
+                        live_closed_by_tk_cid,
+                        dirty_closed_by_tk_cid,
+                        (step_num, cur_inv, tk_q, cid_q),
                         cur_at,
                     )
                     if v > same_end:
@@ -2308,8 +2511,12 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 if inv and not cur.inv:
                     cur.inv = inv
                 _rekey_unpassed(step, cur, old_inv, old_tk, old_cid)
-                _note_closed_inv(step, cur.inv or inv, cur)
-                _note_step_inv_max(step, cur.inv or inv, cur.max_at)
+                _rekey_closed_inv(step, cur, old_inv, old_tk, old_cid)
+                eff_inv_s = cur.inv or inv
+                _note_closed_inv(step, eff_inv_s, cur)
+                if old_inv != cur.inv:
+                    _refresh_step_inv_max(step, old_inv)
+                _note_step_inv_max(step, eff_inv_s, cur)
             else:
                 _mark_non_concurrent_passed(
                     step,
@@ -2348,7 +2555,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 step_calls.append(new_c)
                 _push_active(step, new_c, True)
                 _note_unpassed(step, inv, new_c)
-                _note_step_inv_max(step, inv, new_c.max_at)
+                _note_step_inv_max(step, inv, new_c)
             last_hook_at = max(last_hook_at, float(key[0]))
             placed.append((key, row))
             continue
@@ -2389,7 +2596,9 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 provisional_calls.append(cur)
                 eff_inv_c = cur.inv or inv
                 _note_closed_inv(step, eff_inv_c, cur)
-                _note_step_inv_max(step, eff_inv_c, cur.max_at)
+                if old_inv != cur.inv:
+                    _refresh_step_inv_max(step, old_inv)
+                _note_step_inv_max(step, eff_inv_c, cur)
             else:
                 _mark_non_concurrent_passed(
                     step,
@@ -2433,7 +2642,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 _push_active(step, new_c, False)
                 _note_unpassed(step, inv, new_c)
                 _note_closed_inv(step, inv, new_c)
-                _note_step_inv_max(step, inv, new_c.max_at)
+                _note_step_inv_max(step, inv, new_c)
             last_hook_at = max(last_hook_at, float(key[0]))
             continue
 
