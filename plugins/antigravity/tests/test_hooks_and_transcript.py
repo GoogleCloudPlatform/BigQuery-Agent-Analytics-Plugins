@@ -81203,6 +81203,220 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
         ["read_file"],
     )
 
+  def test_id_proven_reused_step_coarse_overlap_gates_caught_up_and_nonzero_exit_code(
+      self,
+  ) -> None:
+    """id_proven + reused_step coarse same-second overlap requires prior_tx_caught_up for scrubbed meta and rejects mismatched exit codes."""
+    ts_10 = 1798761610000
+    step_err = {
+        "step_index": 2,
+        "type": "RUN_COMMAND",
+        "status": "ERROR",
+        "tool_call_id": "tc1",
+        "error": "old err",
+        "exit_code": 1,
+        "created_at": "2027-01-01T00:00:10Z",
+    }
+    step_ok_0 = {
+        "step_index": 2,
+        "type": "RUN_COMMAND",
+        "status": "DONE",
+        "tool_call_id": "tc1",
+        "exit_code": 0,
+        "created_at": "2027-01-01T00:00:10Z",
+    }
+    step_ok_none = {
+        "step_index": 2,
+        "type": "RUN_COMMAND",
+        "status": "DONE",
+        "tool_call_id": "tc1",
+        "created_at": "2027-01-01T00:00:10Z",
+    }
+    base_meta = {
+        "tool_name": "run_command",
+        "tool_call_id": "tc1",
+        "trace_id": "t1",
+        "reused_step": True,
+        "same_id_after_ms": ts_10 + 500,
+        "ended_ms": ts_10 + 800,
+    }
+    # Scrubbed metadata (meta_code=None, meta_failed=None) requires prior_tx_caught_up=True and no newer non-failed step.
+    self.assertEqual(
+        transcript.step_matches_tool_meta(
+            step_err, {**base_meta, "prior_tx_caught_up": False}, trace_id="t1"
+        ),
+        (False, ""),
+    )
+    self.assertEqual(
+        transcript.step_matches_tool_meta(step_err, dict(base_meta), trace_id="t1"),
+        (False, ""),
+    )
+    self.assertEqual(
+        transcript.step_matches_tool_meta(
+            step_err,
+            {**base_meta, "prior_tx_caught_up": True},
+            trace_id="t1",
+            has_newer_non_failed_step=True,
+        ),
+        (False, ""),
+    )
+    self.assertEqual(
+        transcript.step_matches_tool_meta(
+            step_err,
+            {**base_meta, "prior_tx_caught_up": True},
+            trace_id="t1",
+            has_newer_non_failed_step=False,
+        ),
+        (True, ""),
+    )
+    # Same-second ERROR step with explicit meta_code=0 is rejected; explicit nonzero meta_code matches step_err.
+    self.assertEqual(
+        transcript.step_matches_tool_meta(
+            step_err,
+            {**base_meta, "exit_code": 0, "prior_tx_caught_up": True},
+            trace_id="t1",
+        ),
+        (False, ""),
+    )
+    self.assertEqual(
+        transcript.step_matches_tool_meta(
+            step_err,
+            {**base_meta, "exit_code": 2, "ended_ms": None},
+            trace_id="t1",
+        ),
+        (True, ""),
+    )
+    # Non-failed step vs nonzero meta_code is rejected unless allow_zero_exit_override=True.
+    for ok_step in (step_ok_0, step_ok_none):
+      for meta_extra in ({"exit_code": 2, "failed": True}, {"exit_code": 2}):
+        self.assertEqual(
+            transcript.step_matches_tool_meta(
+                ok_step, {**base_meta, **meta_extra}, trace_id="t1"
+            ),
+            (False, ""),
+        )
+        self.assertEqual(
+            transcript.step_matches_tool_meta(
+                ok_step,
+                {**base_meta, **meta_extra},
+                trace_id="t1",
+                allow_zero_exit_override=True,
+            ),
+            (True, ""),
+        )
+
+  def test_provisional_ok_then_transcript_error_stores_fallback_digest_for_replay(
+      self,
+  ) -> None:
+    """Provisional OK PostToolUse followed by transcript ERROR stores fallback exit-code digest so fallback replays dedup."""
+    for pm, phase, rep_err, rep_res, expect_override in (
+        ("full", "active", "Command exited with code 2", "Command exited with code 2.", False),
+        ("full", "post_stop", "Command exited with code 2", "Command exited with code 2.", False),
+        ("full", "active", "Command exited with code 2", "", False),
+        ("full", "post_stop", "Command exited with code 2", "", False),
+        ("full", "active", "Different boom", "Command exited with code 2.", True),
+        ("full", "post_stop", "Different boom", "Command exited with code 2.", True),
+        ("metadata_only", "active", "Command exited with code 2", "Command exited with code 2.", False),
+        ("metadata_only", "post_stop", "Command exited with code 2", "Command exited with code 2.", False),
+    ):
+      with self.subTest(pm=pm, phase=phase, rep_err=rep_err, rep_res=rep_res):
+        tag = f"prov_ok_eh2_{pm}_{phase}_{len(rep_err)}_{len(rep_res)}"
+        env, tf, st_dir = self._make_env(tag)
+        env["BQAA_PRIVACY_MODE"] = pm
+        base = {
+            "conversationId": f"conv-{tag}",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+        }
+
+        def fire(
+            ev: str, t_sec: float, **kw: object
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          with mock.patch("time.time", return_value=t_sec):
+            hook_entrypoint.handle_hook(
+                ev, {**base, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+            )
+          return out
+
+        tc = {"id": "cid-eh2", "name": "run_command"}
+        fire("PreInvocation", 1700000009.0, lastUserInput="fallback eh2")
+        fire("PreToolUse", 1700000010.0, stepIdx=2, toolCall=tc)
+        fire(
+            "PostToolUse",
+            1700000010.1,
+            stepIdx=2,
+            toolCall=tc,
+            error="",
+            result="Command exited with code 0.\nok",
+        )
+        self._append(
+            tf,
+            {
+                "step_index": 2,
+                "type": "RUN_COMMAND",
+                "status": "ERROR",
+                "tool_call_id": "cid-eh2",
+                "exit_code": 2,
+                "error": "boom from transcript",
+                "created_at": "2023-11-14T22:13:30Z",
+                "content": "Command exited with code 2.\nboom from transcript",
+            },
+        )
+        fire("PreToolUse", 1700000011.0, stepIdx=2, toolCall=tc)
+        self._append(
+            tf,
+            {
+                "step_index": 2,
+                "type": "RUN_COMMAND",
+                "status": "DONE",
+                "tool_call_id": "cid-eh2",
+                "exit_code": 0,
+                "created_at": "2023-11-14T22:13:31Z",
+                "content": "Command exited with code 0.\nretry ok",
+            },
+        )
+        r_ok = fire(
+            "PostToolUse",
+            1700000011.2,
+            stepIdx=2,
+            toolCall=tc,
+            error="",
+            result="Command exited with code 0.\nretry ok",
+        )
+        ok_span = [
+            r["span_id"] for r in r_ok if r["event_type"] == "TOOL_COMPLETED"
+        ][-1]
+        if phase == "post_stop":
+          fire("Stop", 1700000012.0)
+        r_rep = fire(
+            "PostToolUse",
+            1700000012.5,
+            stepIdx=2,
+            toolCall=tc,
+            error=rep_err,
+            result=rep_res,
+        )
+        rep_tcs = [r for r in r_rep if r["event_type"] == "TOOL_COMPLETED"]
+        if expect_override:
+          self.assertEqual(len(rep_tcs), 1)
+          self.assertEqual(rep_tcs[0]["span_id"], ok_span)
+          self.assertEqual(rep_tcs[0]["status"], "ERROR")
+          self.assertEqual(rep_tcs[0].get("error_message"), rep_err)
+        else:
+          self.assertEqual(rep_tcs, [])
+        if pm == "metadata_only":
+          with state.locked_conversation_state(
+              st_dir, base["conversationId"]
+          ) as st_doc:
+            for item in st_doc.get("turn_completed_tools", []):
+              self.assertNotIn("eh", item)
+              self.assertNotIn("eh2", item)
+            lst = st_doc.get("last_stopped_turn") or {}
+            for item in lst.get("tl", []):
+              self.assertNotIn("eh", item)
+              self.assertNotIn("eh2", item)
+
 
 if __name__ == "__main__":
   unittest.main()

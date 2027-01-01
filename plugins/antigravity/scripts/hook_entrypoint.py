@@ -3419,6 +3419,9 @@ def _record_completed_tool_rows(
         matched_entry.pop("eh", None)
         matched_entry.pop("eh2", None)
       else:
+        had_hook_err_digest = bool(
+            matched_entry.get("h") and matched_entry.get("eh")
+        )
         if err_hash:
           _store_error_digest(
               matched_entry,
@@ -3428,7 +3431,7 @@ def _record_completed_tool_rows(
           )
         if (
             fallback_err_hash
-            and not matched_entry.get("h")
+            and not had_hook_err_digest
             and "eh2" not in matched_entry
             and matched_entry.get("eh") != fallback_err_hash
         ):

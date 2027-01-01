@@ -1339,12 +1339,23 @@ def step_matches_tool_meta(
     if step_failed and (
         meta_code == 0
         or meta_failed is False
-        or (meta_failed is None and meta.get("ended_ms") is None)
         or (
             meta_code is None
             and meta_failed is None
-            and has_newer_non_failed_step
+            and not (
+                meta.get("ended_ms") is not None
+                and meta.get("prior_tx_caught_up") is True
+                and not has_newer_non_failed_step
+            )
         )
+    ):
+      return False, ""
+    if (
+        not step_failed
+        and meta_code is not None
+        and meta_code != 0
+        and step_code in (None, 0)
+        and not allow_zero_exit_override
     ):
       return False, ""
 
