@@ -29293,6 +29293,46 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"docker -D , podman login -u bob -p {red} r.example",
         ),
         (
+            "mysql -u root. docker exec -i , curl -u bob:S3cr3tPW9 https://x",
+            f"mysql -u root. docker exec -i , curl -u bob:{red} https://x",
+        ),
+        (
+            "docker run --rm --entrypoint=mysql , -c curl -u bob:S3cr3tPW9 https://x",
+            f"docker run --rm --entrypoint=mysql , -c curl -u bob:{red} https://x",
+        ),
+        (
+            "docker -D , -c curl -u bob:S3cr3tPW9 https://x",
+            f"docker -D , -c curl -u bob:{red} https://x",
+        ),
+        (
+            "mysql -u root. docker -H tcp://h , -l curl -u bob:S3cr3tPW9 https://x",
+            f"mysql -u root. docker -H tcp://h , -l curl -u bob:{red} https://x",
+        ),
+        (
+            "docker -D , env -i mysql -u root -p S3cr3tPW9",
+            f"docker -D , env -i mysql -u root -p {red}",
+        ),
+        (
+            "docker -D , xargs -0 curl -u bob:S3cr3tPW9 https://x",
+            f"docker -D , xargs -0 curl -u bob:{red} https://x",
+        ),
+        (
+            "docker -v -D , -c curl -u bob:S3cr3tPW9 https://x",
+            f"docker -v -D , -c curl -u bob:{red} https://x",
+        ),
+        (
+            "docker -v foo , curl -u bob:S3cr3tPW9 https://x",
+            f"docker -v foo , curl -u bob:{red} https://x",
+        ),
+        (
+            "docker -v , --foo mysql -u root -p S3cr3tPW9 db",
+            f"docker -v , --foo mysql -u root -p {red} db",
+        ),
+        (
+            "mysql -u root. sshpass -p S1 ssh -p 2222 , -l curl -u bob:S3cr3tPW9 https://x",
+            f"mysql -u root. sshpass -p {red} ssh -p 2222 , -l curl -u bob:{red} https://x",
+        ),
+        (
             "Run mysql --version and mkdir -p /data",
             "Run mysql --version and mkdir -p /data",
         ),

@@ -21822,6 +21822,7 @@ class _CliString:
     self.in_args = False  # A command whose arguments are no commands.
     self.args_only = False  # No later word is a command, not even in prose.
     self.saw_flag = False  # If so, the end of a phrase leaves that as it is.
+    self.saw_subcommand_v = False  # True only immediately after `docker -v`.
     # What the next word is after docker or ssh: a "subcommand", an "image", an
     # "entrypoint", an "entrypoint_target", or a "target" (a host or a
     # container). With a "port", flags before that word may take one, as ssh is
@@ -21898,6 +21899,7 @@ def _collect_short_flag_spans(
     start, line.word = line.word, -1
     if start == -1:
       return
+    saw_subcommand_v, line.saw_subcommand_v = line.saw_subcommand_v, False
     parts, line.parts = line.parts, []
     first_end, quote = 0, ""
     if parts and parts[0][0] == start:
@@ -21967,7 +21969,7 @@ def _collect_short_flag_spans(
     is_flag_comma = (
         not line.is_value
         and line.saw_flag
-        and (bool(line.flags) or line.want == "subcommand")
+        and ((bool(line.flags) and not line.want) or saw_subcommand_v)
         and word == ","
     )
     if (
@@ -21992,7 +21994,7 @@ def _collect_short_flag_spans(
       line.new_command()
     elif is_flag_comma:
       line.args_only = False
-      if line.value_flag_re is _ANY_FLAG_RE:
+      if not line.want:
         line.value_flag_re = _NAME_VALUE_FLAG_RE
       return
     elif ends_phrase and not line.is_value and not line.saw_flag:
@@ -22013,6 +22015,7 @@ def _collect_short_flag_spans(
       line.args_only = line.saw_flag = True
       if line.want == "subcommand" and word == "-v":
         line.is_value = line.is_name_value = False
+        line.saw_subcommand_v = True
         return
       line.is_value = line.value_flag_re.fullmatch(word) is not None
       line.is_name_value = (
