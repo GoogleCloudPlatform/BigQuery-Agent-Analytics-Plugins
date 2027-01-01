@@ -777,10 +777,7 @@ def _planner_slot_id_is_unambiguous(
       if step_type and step_type.strip().upper() not in ("", "GENERIC", "TOOL")
       else ""
   )
-  if not hint_tool and not hint_stype:
-    hint_tool = str(best_calls[slot_pos].get("name") or "")
-  if not hint_tool and not hint_stype:
-    return True
+  unidentified = not hint_tool and not hint_stype
   explicit_used_set: set[int] = set()
   if planner_key and isinstance(explicit_used_planner_slots, Mapping):
     raw_explicit = explicit_used_planner_slots.get(planner_key)
@@ -800,13 +797,13 @@ def _planner_slot_id_is_unambiguous(
     s_id = str(slot.get("id") or "")
     if s_id == chosen_id:
       continue
-    if (
-        _slot_name_matches_hint(
+    if i not in explicit_used_set and (
+        unidentified
+        or _slot_name_matches_hint(
             str(slot.get("name") or ""),
             tool_name=hint_tool,
             step_type=hint_stype,
         )
-        and i not in explicit_used_set
     ):
       return False
   return True
@@ -1069,6 +1066,14 @@ def step_matches_tool_meta(
     skew_tol = _UNIQUE_ID_TIMESTAMP_SKEW_MS if unique_turn_id else 0
     if ceil_c + skew_tol < floor_ms:
       return False, ""
+  if (
+      allow_zero_exit_override
+      and not id_proven
+      and after_ms > 0
+      and floor_c is not None
+      and floor_c < after_ms
+  ):
+    return False, ""
 
   if not same_turn:
     ended_raw = meta.get("ended_ms")

@@ -6852,6 +6852,77 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
         rows3 = builder.extend(steps, len(steps))
         tc3 = [r for r in rows3 if r["event_type"] == "TOOL_COMPLETED"]
         self.assertEqual(len(tc3), 3)
+        self.assertNotEqual(tc3[1]["event_id"], tc3[2]["event_id"])
+        self.assertNotEqual(tc3[1]["span_id"], tc3[2]["span_id"])
+
+        # Same-tool [run_command(c1), run_command(c2)] out-of-order:
+        # explicit c2 first leaves c1 unambiguous for the subsequent ID-less step;
+        # without explicit consumption first, an ID-less step must not steal c1's ID.
+        ooo_builder = ti._RowBuilder(cfg, "conv-builder-ooo")
+        ooo_steps: list[dict[str, Any]] = [
+            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "ooo"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {"id": "c1", "name": "run_command"},
+                    {"id": "c2", "name": "run_command"},
+                ],
+            },
+            {
+                "step_index": 2,
+                "type": "RUN_COMMAND",
+                "status": "DONE",
+                "tool_call_id": "c2",
+                "exit_code": 0,
+                "content": "second first",
+            },
+        ]
+        ooo_rows1 = ooo_builder.extend(ooo_steps, len(ooo_steps))
+        ooo_tc1 = [r for r in ooo_rows1 if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(ooo_tc1), 1)
+        self.assertEqual(json.loads(str(ooo_tc1[0]["attributes"])).get("tool_call_id"), "c2")
+        ooo_steps.append(
+            {
+                "step_index": 3,
+                "type": "RUN_COMMAND",
+                "status": "DONE",
+                "exit_code": 0,
+                "content": "first second",
+            }
+        )
+        ooo_rows2 = ooo_builder.extend(ooo_steps, len(ooo_steps))
+        ooo_tc2 = [r for r in ooo_rows2 if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(ooo_tc2), 2)
+        self.assertEqual(json.loads(str(ooo_tc2[1]["attributes"])).get("tool_call_id"), "c1")
+
+        ambig_builder = ti._RowBuilder(cfg, "conv-builder-ooo-ambig")
+        ambig_steps = [
+            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "ambig"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {"id": "c1", "name": "run_command"},
+                    {"id": "c2", "name": "run_command"},
+                ],
+            },
+            {
+                "step_index": 2,
+                "type": "RUN_COMMAND",
+                "status": "DONE",
+                "exit_code": 0,
+                "content": "idless first",
+            },
+        ]
+        ambig_rows = ambig_builder.extend(ambig_steps, len(ambig_steps))
+        ambig_tc = [r for r in ambig_rows if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(ambig_tc), 1)
+        self.assertEqual(
+            json.loads(str(ambig_tc[0]["attributes"])).get("tool_call_id") or "", ""
+        )
 
         # Turn reset clears planner slot maps cleanly.
         steps.append(
@@ -6950,10 +7021,39 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
         self.assertNotIn("exit_code", json.loads(str(by_span["sp-2"]["attributes"])))
         self.assertNotIn("exit_code", json.loads(str(by_span["sp-2"]["content"])))
 
-        # Unattributed legacy row (inv == "") cannot steal a later invocation-scoped
-        # override via call_id-only fallback when span_id does not match.
+        # Same-step (step=5) conflicting spans sharing tool_call_id must NOT merge.
+        same_step_items = [
+            _row(10.0, 1, "inv-1", "sp-2", 5, "run_command", "cid-dup", exit_code=0),
+            _row(
+                10.5,
+                2,
+                "inv-1",
+                "sp-1",
+                5,
+                "run_command",
+                "cid-dup",
+                status="ERROR",
+                override=True,
+                error_msg="attempt 1 failed",
+            ),
+        ]
+        same_step_out = ti._timeline(same_step_items)
+        same_step_by_span = {
+            r["span_id"]: r
+            for r in same_step_out
+            if r["event_type"] == "TOOL_COMPLETED"
+        }
+        self.assertEqual(len(same_step_by_span), 2)
+        self.assertEqual(same_step_by_span["sp-2"]["status"], "OK")
+        self.assertEqual(
+            json.loads(str(same_step_by_span["sp-2"]["attributes"])).get("exit_code"), 0
+        )
+        self.assertEqual(same_step_by_span["sp-1"]["status"], "ERROR")
+
+        # Unattributed legacy row (inv == "", span == "") cannot steal a later
+        # invocation-scoped override via call_id-only fallback.
         unattr_items = [
-            _row(10.0, 1, "", "sp-legacy", 5, "run_command", "cid-dup", exit_code=0),
+            _row(10.0, 1, "", "", 5, "run_command", "cid-dup", exit_code=0),
             _row(
                 20.0,
                 2,
@@ -6968,11 +7068,11 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
             ),
         ]
         unattr_out = ti._timeline(unattr_items)
-        unattr_by_span = {
-            r["span_id"]: r for r in unattr_out if r["event_type"] == "TOOL_COMPLETED"
-        }
-        self.assertEqual(unattr_by_span["sp-legacy"]["status"], "OK")
-        self.assertEqual(unattr_by_span["sp-inv2"]["status"], "ERROR")
+        unattr_comps = [r for r in unattr_out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(unattr_comps), 2)
+        self.assertEqual(unattr_comps[0]["status"], "OK")
+        self.assertEqual(unattr_comps[1]["status"], "ERROR")
+        self.assertEqual(unattr_comps[1]["span_id"], "sp-inv2")
 
     def test_same_invocation_reconciled_provisional_hidden_despite_outcome_mismatch(
         self,
@@ -7003,10 +7103,13 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
                             "step_index": 5,
                             "tool_name": "run_command",
                             "tool_call_id": "c-1",
+                            "exit_code": 0,
                             "transcript_pending": True,
                         }
                     ),
-                    "content": json.dumps({"tool": "run_command", "tool_call_id": "c-1"}),
+                    "content": json.dumps(
+                        {"tool": "run_command", "tool_call_id": "c-1", "exit_code": 0}
+                    ),
                 },
             ),
             (
@@ -7036,6 +7139,159 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
         self.assertEqual(len(comps), 1)
         self.assertEqual(comps[0]["status"], "ERROR")
         self.assertNotIn("transcript_pending", json.loads(str(comps[0]["attributes"])))
+
+        # Non-command tool (read_file): OK provisional reconciled with ERROR transcript row.
+        rf_items = [
+            items[0],
+            (
+                (10.2, "f", 2),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": "sp-rf",
+                    "status": "OK",
+                    "attributes": json.dumps(
+                        {
+                            "step_index": 6,
+                            "tool_name": "read_file",
+                            "tool_call_id": "rf-1",
+                            "transcript_pending": True,
+                        }
+                    ),
+                    "content": json.dumps({"tool": "read_file", "tool_call_id": "rf-1"}),
+                },
+            ),
+            (
+                (10.4, "f", 3),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": "sp-rf",
+                    "status": "ERROR",
+                    "error_message": "file not found",
+                    "attributes": json.dumps(
+                        {
+                            "step_index": 6,
+                            "tool_name": "read_file",
+                            "tool_call_id": "rf-1",
+                        }
+                    ),
+                    "content": json.dumps({"tool": "read_file", "tool_call_id": "rf-1"}),
+                },
+            ),
+        ]
+        rf_out = ti._timeline(rf_items)
+        rf_comps = [r for r in rf_out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(rf_comps), 1)
+        self.assertEqual(rf_comps[0]["status"], "ERROR")
+        self.assertNotIn("transcript_pending", json.loads(str(rf_comps[0]["attributes"])))
+
+    def test_same_turn_retry_with_distinct_spans_kept_and_ordered(self) -> None:
+        """Same-turn retry sharing tool_call_id with distinct spans keeps both calls visible and ordered."""
+        import trace_inspector as ti
+
+        def _ev(
+            ts: float,
+            seq: int,
+            et: str,
+            span: str,
+            *,
+            status: str = "OK",
+            pending: bool = False,
+            exit_code: int | None = None,
+            tag: str = "",
+        ) -> tuple[tuple[float, str, int], dict[str, Any]]:
+            attrs: dict[str, Any] = {
+                "step_index": 5,
+                "tool_name": "run_command",
+                "tool_call_id": "cid-retry",
+            }
+            if pending:
+                attrs["transcript_pending"] = True
+            if exit_code is not None:
+                attrs["exit_code"] = exit_code
+            content: dict[str, Any] = {
+                "tool": "run_command",
+                "tool_call_id": "cid-retry",
+            }
+            if tag:
+                content["result"] = tag
+            return (
+                (ts, "f", seq),
+                {
+                    "event_type": et,
+                    "invocation_id": "inv-1",
+                    "span_id": span,
+                    "status": status,
+                    "attributes": json.dumps(attrs),
+                    "content": json.dumps(content),
+                },
+            )
+
+        begin = (
+            (10.0, "f", 1),
+            {
+                "event_type": "INVOCATION_STARTING",
+                "invocation_id": "inv-1",
+                "span_id": "i1",
+                "attributes": "{}",
+                "content": "{}",
+            },
+        )
+
+        # (a) Attempt 1 reconciled OK + Attempt 2 provisional ERROR -> prov-2 stays visible.
+        out_a = ti._timeline(
+            [
+                begin,
+                _ev(10.1, 2, "TOOL_STARTING", "sp-1"),
+                _ev(10.2, 3, "TOOL_COMPLETED", "sp-1", status="OK", exit_code=0, tag="tx-1"),
+                _ev(10.3, 4, "TOOL_STARTING", "sp-2"),
+                _ev(10.4, 5, "TOOL_COMPLETED", "sp-2", status="ERROR", pending=True, exit_code=2, tag="prov-2"),
+            ]
+        )
+        comps_a = [r for r in out_a if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual([(r["span_id"], r["status"]) for r in comps_a], [("sp-1", "OK"), ("sp-2", "ERROR")])
+
+        # (b) Both provisional, only tx-2 present -> prov-1 stays visible, prov-2 hidden.
+        out_b = ti._timeline(
+            [
+                begin,
+                _ev(10.1, 2, "TOOL_STARTING", "sp-1"),
+                _ev(10.2, 3, "TOOL_COMPLETED", "sp-1", status="ERROR", pending=True, exit_code=2, tag="prov-1"),
+                _ev(10.3, 4, "TOOL_STARTING", "sp-2"),
+                _ev(10.4, 5, "TOOL_COMPLETED", "sp-2", status="OK", pending=True, exit_code=0, tag="prov-2"),
+                _ev(10.5, 6, "TOOL_COMPLETED", "sp-2", status="OK", exit_code=0, tag="tx-2"),
+            ]
+        )
+        comps_b = [r for r in out_b if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(
+            [
+                (r["span_id"], json.loads(str(r["content"])).get("result"))
+                for r in comps_b
+            ],
+            [("sp-1", "prov-1"), ("sp-2", "tx-2")],
+        )
+
+        # (c) Both transcript rows present -> tx-1 ordered before tx-2.
+        out_c = ti._timeline(
+            [
+                begin,
+                _ev(10.1, 2, "TOOL_STARTING", "sp-1"),
+                _ev(10.2, 3, "TOOL_COMPLETED", "sp-1", status="ERROR", pending=True, exit_code=2, tag="prov-1"),
+                _ev(10.3, 4, "TOOL_STARTING", "sp-2"),
+                _ev(10.4, 5, "TOOL_COMPLETED", "sp-2", status="OK", pending=True, exit_code=0, tag="prov-2"),
+                _ev(10.5, 6, "TOOL_COMPLETED", "sp-1", status="ERROR", exit_code=2, tag="tx-1"),
+                _ev(10.6, 7, "TOOL_COMPLETED", "sp-2", status="OK", exit_code=0, tag="tx-2"),
+            ]
+        )
+        comps_c = [r for r in out_c if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(
+            [
+                (r["span_id"], json.loads(str(r["content"])).get("result"))
+                for r in comps_c
+            ],
+            [("sp-1", "tx-1"), ("sp-2", "tx-2")],
+        )
 
 
 if __name__ == "__main__":

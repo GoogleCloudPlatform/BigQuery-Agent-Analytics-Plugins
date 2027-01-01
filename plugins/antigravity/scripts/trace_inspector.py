@@ -1202,6 +1202,15 @@ def _call_matches_tx_step(
         return False
     id_match = bool(call.tool_call_id and s_id and call.tool_call_id == s_id)
     span_match = bool(call.span_id and s_span and call.span_id == s_span)
+    if (
+        id_match
+        and not span_match
+        and call.span_id
+        and s_span
+        and call.inv
+        and call.inv == s_inv
+    ):
+        return False
     if (id_match or span_match) and call.inv and s_inv and call.inv != s_inv:
         return False
     if span_match and not id_match:
@@ -1781,6 +1790,8 @@ def _hook_pair_matches(
     if inv and cur.inv and inv != cur.inv:
         return False
     if tool_call_id and cur.tool_call_id and tool_call_id != cur.tool_call_id:
+        return False
+    if span_id and cur.span_id and span_id != cur.span_id:
         return False
     if tool_call_id and cur.tool_call_id and tool_call_id == cur.tool_call_id:
         return True

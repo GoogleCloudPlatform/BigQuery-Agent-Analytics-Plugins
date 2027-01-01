@@ -2450,12 +2450,15 @@ def _sanitize_open_tool_spans(raw: Any) -> dict[str, dict[str, Any]]:
         "name": str(name)[:128] if isinstance(name, str) else "unknown",
         "step_idx": clean_step,
     }
-    tc_id = v.get("tool_call_id")
-    if isinstance(tc_id, str) and tc_id:
-      entry["tool_call_id"] = tc_id[:128]
-    tr_id = v.get("trace_id")
-    if isinstance(tr_id, str) and tr_id:
-      entry["trace_id"] = tr_id[:64]
+    for id_key, max_len in (
+        ("tool_call_id", 128),
+        ("trace_id", 64),
+        ("invocation_id", 128),
+        ("parent_span_id", 64),
+    ):
+      val = v.get(id_key)
+      if isinstance(val, str) and val:
+        entry[id_key] = val[:max_len]
     turn_ms = v.get("turn_ms")
     if (
         isinstance(turn_ms, int)
@@ -3790,9 +3793,25 @@ def _read_replay_file(
       merged["transcript_emitted_user_hashes"] = [
           x for x in t_hashes if _is_hex_hash(x)
       ][-_MAX_USER_INPUT_HASHES:]
-  merged["open_tool_spans"] = _sanitize_open_tool_spans(
-      parsed.get("open_tool_spans")
-  )
+  raw_ots = parsed.get("open_tool_spans")
+  if isinstance(raw_ots, Mapping):
+    expanded_ots: dict[str, Any] = {}
+    for k, v in raw_ots.items():
+      if isinstance(v, Mapping) and not v.get("invocation_id"):
+        raw_inv_n = v.get("inv_n")
+        if (
+            isinstance(raw_inv_n, int)
+            and not isinstance(raw_inv_n, bool)
+            and raw_inv_n > 0
+        ):
+          v_copy = dict(v)
+          v_copy["invocation_id"] = f"{conversation_id}:inv-{raw_inv_n}"
+          expanded_ots[k] = v_copy
+          continue
+      expanded_ots[k] = v
+    merged["open_tool_spans"] = _sanitize_open_tool_spans(expanded_ots)
+  else:
+    merged["open_tool_spans"] = {}
   raw_cts = parsed.get("completed_tool_spans")
   if isinstance(raw_cts, Mapping):
     expanded_cts: dict[str, Any] = {}
@@ -8537,7 +8556,12 @@ def _build_replay_checkpoint(
       if turn_preseeded and isinstance(t_emitted_raw, list)
       else []
   )
-  open_spans = _sanitize_open_tool_spans(raw_state.get("open_tool_spans"))
+  open_spans = {
+      k: _scrub_inv_field_for_checkpoint(v, key="invocation_id")
+      for k, v in _sanitize_open_tool_spans(
+          raw_state.get("open_tool_spans")
+      ).items()
+  }
   completed_spans = {
       k: _scrub_inv_field_for_checkpoint(v, key="invocation_id")
       for k, v in _sanitize_completed_tool_spans(
