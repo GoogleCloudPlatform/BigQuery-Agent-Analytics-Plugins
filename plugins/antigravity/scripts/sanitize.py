@@ -19446,7 +19446,19 @@ _B64_JSON_TAIL_RE = re.compile(
     r"|[ \t]+(?:[\r\n|&;()<>,}\]#]|\\+(?:[rn]|\"(?=[,}\]]|\Z))"
     r"|\"(?=[,}\]]|\Z)|\Z|-(?:[A-Za-z0-9]|-)|[\w.-]{1,64}[=:]))"
 )
+_B64_STRICT_TAIL_RE = re.compile(
+    r"[^\s|&;()<>,'\"}\\\[\]]*"
+    r"(?:[\r\n]|\Z|;(?=[ \t\r\n]|\Z)"
+    r"|[ \t]+(?:[\r\n]|\Z|&&|\|\||;|--|[\w.-]{1,64}[=:]))"
+)
+_B64_STRICT_JSON_TAIL_RE = re.compile(
+    r"[^\s|&;()<>,'\"}\\\[\]]*"
+    r"(?:[\r\n]|\Z|;(?=[ \t\r\n]|\Z)|\\+(?:[rn]|\"(?=[,}\]]|\Z))|\"(?=[,}\]]|\Z)"
+    r"|[ \t]+(?:[\r\n]|\Z|&&|\|\||;|\\+(?:[rn]|\"(?=[,}\]]|\Z))"
+    r"|\"(?=[,}\]]|\Z)|--|[\w.-]{1,64}[=:]))"
+)
 _B64_KEYED_SPACE_TAIL_RE = re.compile(r"[^\s|&;()<>,'\"}\\\[\]]*[ \t]+")
+_B64_PUNCT_SEPS = frozenset("!$@")
 _B64_PREFIX_STOP_CHARS = frozenset("'\"\\;|&,()[]{}<>`")
 
 
@@ -19608,46 +19620,52 @@ def _next_entry_before_quote(
       not (secret and outer)
       and text[key_end:key_pos] == "="
       and end > lo
-      and text[i - 1] in "+/"
+      and (text[i - 1] in "+/" or text[i - 1] in _B64_PUNCT_SEPS)
       and all(
           not ch.isspace() and ch not in _B64_PREFIX_STOP_CHARS
           for ch in text[lo:i]
       )
   ):
-    if not secret:
-      return None
-    tail_stop = stop if (closed or string_end == -1) else string_end
-    tail_re = (
-        _B64_JSON_TAIL_RE
-        if (text[quote_at] != '"' or run > 0)
-        else _B64_TAIL_RE
+    sep_ch = text[i - 1]
+    seg = text[i:key_end]
+    is_opaque = bool(seg) and (
+        seg[0] == "-" or any(ch.isdigit() for ch in seg)
     )
-    if tail_re.match(text, quote_at + 1, tail_stop) is not None:
-      # Padded Base64/token values inside quotes (`'ab+cde0='xy`,
-      # `'ab+token='xy`) are not a new entry.
+    if sep_ch in "+/" and not secret:
       return None
-    q_open = lo - 1 - _leading_backslashes(text, lo - 1)
-    if (
-        q_open > 0
-        and (
-            text[q_open - 1] in "=:"
-            or (
-                q_open > 1
-                and text[q_open - 1] in " \t"
-                and text[q_open - 2] in "=:"
+    if sep_ch in "+/" or is_opaque:
+      tail_stop = stop if (closed or string_end == -1) else string_end
+      use_json_tail = text[quote_at] != '"' or run > 0
+      if sep_ch in "+/" and is_opaque:
+        tail_re = _B64_JSON_TAIL_RE if use_json_tail else _B64_TAIL_RE
+      else:
+        tail_re = (
+            _B64_STRICT_JSON_TAIL_RE if use_json_tail else _B64_STRICT_TAIL_RE
+        )
+      if tail_re.match(text, quote_at + 1, tail_stop) is not None:
+        # Padded Base64/token values inside quotes (`'ab+cde0='xy`,
+        # `'ab+token='xy`) are not a new entry.
+        return None
+      if sep_ch in "+/" and is_opaque and not (
+          closed and _AFTER_STRING_RE.match(text, string_end, stop) is not None
+      ):
+        q_open = lo - 1 - _leading_backslashes(text, lo - 1)
+        if (
+            q_open > 0
+            and (
+                text[q_open - 1] in "=:"
+                or (
+                    q_open > 1
+                    and text[q_open - 1] in " \t"
+                    and text[q_open - 2] in "=:"
+                )
             )
-        )
-        and _PLAIN_SECRET_KEY_RE.fullmatch(text, i, key_end) is None
-        and (
-            text[i - 1] == "+"
-            or not any(ch in "_-." for ch in text[i:key_end])
-        )
-        and _B64_KEYED_SPACE_TAIL_RE.match(text, quote_at + 1, tail_stop)
-        is not None
-    ):
-      # Padded Base64/token values inside keyed quotes (`k='ab+tok='xy done`)
-      # are not a new entry.
-      return None
+            and _B64_KEYED_SPACE_TAIL_RE.match(text, quote_at + 1, tail_stop)
+            is not None
+        ):
+          # Padded Base64/token values inside keyed quotes
+          # (`k='ab+tok9='xy done`) are not a new entry.
+          return None
   if secret and not outer:
     # No string ends right before a word.
     fits = (
@@ -21185,6 +21203,38 @@ def _is_sq_quoted_key(text: str, val_start: int) -> bool:
   )
 
 
+def _is_sq_quoted_key_boundary(text: str, after: int, stop: int) -> bool:
+  """True when ``after`` (past closing ``'`` of a single-quoted key inside
+  double quotes) is a genuine delimiter rather than a glued secret payload."""
+  if after >= stop:
+    return True
+  ch = text[after]
+  if ch in " \t":
+    return True
+  if ch in ",}])":
+    nxt = after + 1
+    while nxt < stop and text[nxt] in ",}])":
+      nxt += 1
+    if nxt >= stop or text[nxt] in " \t'\"|&;":
+      return True
+    if text[nxt] == "\\":
+      after_bs = _backslash_run_end(text, nxt, stop)
+      return (
+          (after_bs - nxt) % 2 == 1
+          and after_bs < stop
+          and text[after_bs] in "rnt'\""
+      )
+    return False
+  if ch == "\\":
+    after_bs = _backslash_run_end(text, after, stop)
+    return (
+        (after_bs - after) % 2 == 1
+        and after_bs < stop
+        and text[after_bs] in "rnt"
+    )
+  return False
+
+
 def _find_quote_outside_prior(
     text: str,
     quote: str,
@@ -21390,14 +21440,9 @@ def _scan_assign_val_part(
                       not later
                       and dq_open
                       and _is_sq_quoted_key(text, val_start)
-                      and text[
-                          (
-                              after_bs := _backslash_run_end(
-                                  text, val_start + 1, line_end
-                              )
-                          ) : after_bs + 1
-                      ]
-                      not in ("'", '"')
+                      and _is_sq_quoted_key_boundary(
+                          text, val_start + 1, line_end
+                      )
                   )
               )
           )
@@ -22841,6 +22886,30 @@ _AFTER_PUNCT_STRAY_RE = re.compile(
     r"[,)\]}](?:[\s)\]}]|\\+[rnt]|\Z)|;(?:[\s]|\\+[rnt]|\Z)"
     r"|[ \t]+(?:[\w.-]{1,64}[=:]|--)"
 )
+_LIST_CHUNK_CLOSE_SEP_RE = re.compile(
+    r"[ \t]*(?:,[ \t]*(?:['\"\\\]})\r\n]|\Z)|[\]})](?:[\s\]}),;\\'\"]|\Z))"
+)
+
+
+def _continues_list_chunk(text: str, end: int, quote: str, stop: int) -> bool:
+  """True when ``end`` (right after a closed continuation chunk) is followed by
+  a list separator or another implicitly-concatenated quoted fragment rather
+  than a stray-quote command tail."""
+  if _LIST_CHUNK_CLOSE_SEP_RE.match(text, end, stop) is not None:
+    return True
+  next_start = _LINE_GAP_RE.match(text, end, stop).end()
+  next_q_at = _backslash_run_end(text, next_start, stop)
+  if next_q_at >= stop or text[next_q_at] not in ("'", '"'):
+    return False
+  if next_start > end:
+    return not (
+        text[next_q_at] == quote
+        and _AFTER_PUNCT_STRAY_RE.match(text, next_q_at + 1, stop) is not None
+    )
+  return (
+      next_q_at + 1 < stop
+      and _AFTER_STRING_RE.match(text, next_q_at + 1, stop) is None
+  )
 
 
 def _list_chunk_state(
@@ -22881,6 +22950,7 @@ def _list_chunk_state(
         and key_info[0] > quote_at + 1
         and text[key_info[0] - 1] in " \t,;(&|"
         and is_sensitive_key(text[key_info[0] : key_info[1]])
+        and not _continues_list_chunk(text, end, quote, stop)
     ):
       has_delimited_key = True
       break

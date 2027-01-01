@@ -234,33 +234,40 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                         )
 
         # Adjacent empty double-quoted strings after a list flag must also scale
-        # linearly across raw and JSON-escaped shapes without rescanning the run.
+        # linearly across raw, JSON-escaped, and stray-open shapes without rescanning.
         empty_builders: tuple[tuple[str, Callable[[int], str]], ...] = (
             ("adjacent_empty_dq", lambda n: '["--password", ' + '""' * n + "]"),
             (
                 "adjacent_empty_dq_json",
                 lambda n: json.dumps('["--password", ' + '""' * n + "]"),
             ),
+            (
+                "adjacent_empty_dq_stray_open",
+                lambda n: '5" ["--password", ' + '""' * n + "]",
+            ),
         )
         for case_name, build in empty_builders:
-            for label, fn, mod, attrs in (
+            for label, fn, mod, empty_attr, event_attr in (
                 (
                     "RT",
                     sanitize.redact_text,
                     sanitize,
-                    ("_EMPTY_STRINGS_RE", "_QUOTE_EVENT_RE"),
+                    "_EMPTY_STRINGS_RE",
+                    "_QUOTE_EVENT_RE",
                 ),
                 (
                     "RD",
                     lambda t: sanitize.redact_diagnostic(t, 0),
                     sanitize,
-                    ("_EMPTY_STRINGS_RE", "_QUOTE_EVENT_RE"),
+                    "_EMPTY_STRINGS_RE",
+                    "_QUOTE_EVENT_RE",
                 ),
                 (
                     "ST",
                     self._standalone,
                     self._bq_only,
-                    ("_DIAG_EMPTY_STRINGS_RE", "_DIAG_QUOTE_EVENT_RE"),
+                    "_DIAG_EMPTY_STRINGS_RE",
+                    "_DIAG_QUOTE_EVENT_RE",
                 ),
             ):
                 with self.subTest(case=case_name, surface=label):
@@ -275,19 +282,53 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                     )
                     self.assertEqual(fn(out), out)
                     totals = []
-                    per_attr = {a: [] for a in attrs}
+                    empty_scanned = []
+                    empty_calls = []
+                    event_scanned = []
                     for n in (200, 1600):
                         payload = build(n)
-                        counters = {a: _CountingRegex(getattr(mod, a)) for a in attrs}
-                        with mock.patch.multiple(mod, **counters):
+                        wrapped_empty = {
+                            u: _CountingRegex(p)
+                            for u, p in getattr(mod, empty_attr).items()
+                        }
+                        event_counter = _CountingRegex(getattr(mod, event_attr))
+                        with mock.patch.multiple(
+                            mod,
+                            **{
+                                empty_attr: wrapped_empty,
+                                event_attr: event_counter,
+                            },
+                        ):
                             fn(payload)
-                        totals.append(sum(c.scanned_chars for c in counters.values()))
-                        for a in attrs:
-                            per_attr[a].append(counters[a].scanned_chars)
+                        e_scan = sum(
+                            c.scanned_chars for c in wrapped_empty.values()
+                        )
+                        e_calls = sum(c.calls for c in wrapped_empty.values())
+                        empty_scanned.append(e_scan)
+                        empty_calls.append(e_calls)
+                        event_scanned.append(event_counter.scanned_chars)
+                        totals.append(e_scan + event_counter.scanned_chars)
+                    self.assertGreater(
+                        empty_scanned[0],
+                        0,
+                        f"{case_name}/{label} {empty_attr} scanned 0 chars",
+                    )
+                    self.assertGreater(
+                        empty_calls[0],
+                        0,
+                        f"{case_name}/{label} {empty_attr} recorded 0 calls",
+                    )
+                    self.assertLess(
+                        empty_scanned[1],
+                        16 * empty_scanned[0],
+                        f"{case_name}/{label} {empty_attr} grew superlinearly: "
+                        f"scanned={empty_scanned} calls={empty_calls}",
+                    )
                     self.assertLess(
                         totals[1],
                         16 * max(totals[0], 1),
-                        f"{case_name}/{label} scanned_chars grew superlinearly: {totals} ({per_attr})",
+                        f"{case_name}/{label} scanned_chars grew superlinearly: "
+                        f"{totals} (empty={empty_scanned}, event={event_scanned})",
                     )
 
     def test_embedded_assign_quote_cursor_scales_linearly(self) -> None:
@@ -2022,16 +2063,315 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
         for pat in (
             sanitize._B64_TAIL_RE,
             sanitize._B64_JSON_TAIL_RE,
+            sanitize._B64_STRICT_TAIL_RE,
+            sanitize._B64_STRICT_JSON_TAIL_RE,
             sanitize._B64_KEYED_SPACE_TAIL_RE,
+            sanitize._LIST_CHUNK_CLOSE_SEP_RE,
             self._bq_only._DIAG_B64_TAIL_RE,
             self._bq_only._DIAG_B64_JSON_TAIL_RE,
+            self._bq_only._DIAG_B64_STRICT_TAIL_RE,
+            self._bq_only._DIAG_B64_STRICT_JSON_TAIL_RE,
             self._bq_only._DIAG_B64_KEYED_SPACE_TAIL_RE,
+            self._bq_only._DIAG_LIST_CHUNK_CLOSE_SEP_RE,
         ):
             probe = "xy" + " \t" * 2000 + "\\" * 2000 + "!"
             t0 = time.perf_counter()
             pat.match(probe)
             elapsed = time.perf_counter() - t0
             self.assertLess(elapsed, 0.25)
+
+    def test_pure_identifier_keys_delimiter_tails_and_opaque_b64_separators(
+        self,
+    ) -> None:
+        # Pure-identifier sensitive keys after '+' or '/' must split and redact
+        # multi-word and delimiter-tailed secrets without leaking.
+        for text, want in (
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            'tool --password abc_token="a+auth_token="my '
+                            "Zz9SecretToken42"
+                        )
+                    }
+                ),
+                json.dumps(
+                    {
+                        "cmd": (
+                            "tool --password [REDACTED]+auth_token=[REDACTED]"
+                        )
+                    }
+                ),
+            ),
+            (
+                "abc_token='a/secret='my Zz9SecretToken42",
+                "abc_token=[REDACTED]/secret=[REDACTED]",
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            'tool --password abc_token="a/clientSecret="my '
+                            "Zz9SecretToken42"
+                        )
+                    }
+                ),
+                json.dumps(
+                    {
+                        "cmd": (
+                            "tool --password [REDACTED]/clientSecret=[REDACTED]"
+                        )
+                    }
+                ),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            'tool --password abc_token="a/token="my -p '
+                            "Zz9SecretToken42"
+                        )
+                    }
+                ),
+                json.dumps(
+                    {"cmd": "tool --password [REDACTED]/token=[REDACTED]"}
+                ),
+            ),
+            (
+                "tool --password abc_token='a/token='my,Zz9SecretToken42'",
+                "tool --password [REDACTED]/token=[REDACTED]",
+            ),
+            (
+                "tool --password abc_token='a/token='my|Zz9SecretToken42",
+                "tool --password [REDACTED]/token=[REDACTED]",
+            ),
+            (
+                "tool --password 'a/token='my&Zz9SecretToken42",
+                "tool --password [REDACTED]/token=[REDACTED]",
+            ),
+        ):
+            for label, fn in (
+                ("RT", sanitize.redact_text),
+                ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+            ):
+                with self.subTest(surface=label, text=text):
+                    got = fn(text)
+                    self.assertEqual(got, want)
+                    self.assertEqual(fn(got), got)
+                    self.assertNotIn("Zz9SecretToken42", got)
+
+        # Closed multi-word quoted values after '+'/'/' must split and redact
+        # across RT/RD/ST for both pure-identifier and digit-bearing keys.
+        for text, want_san, want_st in (
+            (
+                'token: "ab+credential="my Zz9SecretToken42" host=KeepSafeVal88',
+                'token: "[REDACTED]+credential=[REDACTED] host=KeepSafeVal88',
+                'token: "ab+credential="[REDACTED]" host=KeepSafeVal88',
+            ),
+            (
+                "token: 'ab+credential='my Zz9SecretToken42' host=KeepSafeVal88",
+                "token: '[REDACTED]+credential=[REDACTED] host=KeepSafeVal88",
+                "token: 'ab+credential='[REDACTED]' host=KeepSafeVal88",
+            ),
+            (
+                'token: "ab+a1_token="my Zz9SecretToken42" host=KeepSafeVal88',
+                'token: "[REDACTED]+a1_token=[REDACTED] host=KeepSafeVal88',
+                'token: "ab+a1_token="[REDACTED]" host=KeepSafeVal88',
+            ),
+            (
+                "token: 'ab+a1_token='my Zz9SecretToken42' host=KeepSafeVal88",
+                "token: '[REDACTED]+a1_token=[REDACTED] host=KeepSafeVal88",
+                "token: 'ab+a1_token='[REDACTED]' host=KeepSafeVal88",
+            ),
+            (
+                'token: "ab+token1="my Zz9SecretToken42" host=KeepSafeVal88',
+                'token: "[REDACTED]+token1=[REDACTED] host=KeepSafeVal88',
+                None,
+            ),
+            (
+                "token: 'ab+token1='my Zz9SecretToken42' host=KeepSafeVal88",
+                "token: '[REDACTED]+token1=[REDACTED] host=KeepSafeVal88",
+                None,
+            ),
+            (
+                'token: "ab+Secret99="my Zz9SecretToken42" host=KeepSafeVal88',
+                'token: "[REDACTED]+Secret99=[REDACTED] host=KeepSafeVal88',
+                None,
+            ),
+        ):
+            for label, fn in self._surfaces():
+                want = want_st if label == "ST" else want_san
+                if want is None:
+                    continue
+                with self.subTest(surface=label, text=text):
+                    got = fn(text)
+                    self.assertEqual(got, want)
+                    self.assertEqual(fn(got), got)
+                    self.assertNotIn("Zz9SecretToken42", got)
+                    self.assertIn("KeepSafeVal88", got)
+
+        # Standalone parity for delimiter-tailed /token= and Base64url/punct tokens.
+        for text, want in (
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            "tool --password abc_token='ab_c/-Q7mSecret991ZxK='xy "
+                            "KeepSafeNeighbor42"
+                        )
+                    }
+                ),
+                json.dumps(
+                    {
+                        "cmd": (
+                            "tool --password [REDACTED] KeepSafeNeighbor42"
+                        )
+                    }
+                ),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            "tool --password abc_token='ab_c/-Q7m_token='xy "
+                            "KeepSafeNeighbor42"
+                        )
+                    }
+                ),
+                json.dumps(
+                    {
+                        "cmd": (
+                            "tool --password [REDACTED] KeepSafeNeighbor42"
+                        )
+                    }
+                ),
+            ),
+            (
+                "tool --password abc_token='ab!Q7mSecret991ZxK='xy",
+                "tool --password [REDACTED]",
+            ),
+            (
+                "tool --password abc_token='ab$MyKey99='xy",
+                "tool --password [REDACTED]",
+            ),
+            (
+                "tool --password abc_token='ab@MyAuth99='xy",
+                "tool --password [REDACTED]",
+            ),
+            (
+                "tool --password abc_token='ab!Q7m_token='xy",
+                "tool --password [REDACTED]",
+            ),
+            (
+                json.dumps(
+                    {"cmd": "tool --password abc_token='ab!Q7mSecret991ZxK='xy"}
+                ),
+                json.dumps({"cmd": "tool --password [REDACTED]"}),
+            ),
+            (
+                json.dumps(
+                    {
+                        "outer": json.dumps(
+                            {
+                                "cmd": (
+                                    "tool --password "
+                                    "abc_token='ab@MyAuth99='xy"
+                                )
+                            }
+                        )
+                    }
+                ),
+                json.dumps(
+                    {
+                        "outer": json.dumps(
+                            {"cmd": "tool --password [REDACTED]"}
+                        )
+                    }
+                ),
+            ),
+            (
+                json.dumps(
+                    {
+                        "outer": json.dumps(
+                            {
+                                "cmd": (
+                                    "tool --password "
+                                    "abc_token='ab$MyKey99='xy"
+                                )
+                            }
+                        )
+                    }
+                ),
+                json.dumps(
+                    {
+                        "outer": json.dumps(
+                            {"cmd": "tool --password [REDACTED]"}
+                        )
+                    }
+                ),
+            ),
+        ):
+            self._assert_all_surfaces_exact(text, want)
+
+    def test_single_quoted_key_closing_punctuation_glued_secrets_redacted(
+        self,
+    ) -> None:
+        # Glued secrets immediately following closing punctuation or escaped
+        # characters after a single-quoted key inside JSON must be redacted
+        # across depths 1 and 2 and stored telemetry rows.
+        for suffix in (",", "]", ")", "}", "\\", "\\$", "\\,", "\\n"):
+            inner = (
+                "kubectl create secret generic db "
+                f"--from-literal='password='{suffix}Zz9SecretToken42"
+            )
+            want_inner = (
+                "kubectl create secret generic db "
+                "--from-literal='password=[REDACTED]"
+            )
+            for payload, expected in (
+                (json.dumps({"cmd": inner}), json.dumps({"cmd": want_inner})),
+                (
+                    json.dumps({"outer": json.dumps({"cmd": inner})}),
+                    json.dumps({"outer": json.dumps({"cmd": want_inner})}),
+                ),
+            ):
+                for label, fn in (
+                    ("RT", sanitize.redact_text),
+                    ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+                ):
+                    with self.subTest(
+                        surface=label, suffix=suffix, payload=payload
+                    ):
+                        got = fn(payload)
+                        self.assertEqual(got, expected)
+                        self.assertEqual(fn(got), got)
+                        self.assertNotIn("Zz9SecretToken42", got)
+                row = sanitize.sanitize_value({"cmd": payload})
+                self.assertEqual(row["cmd"], expected)
+                self.assertNotIn("Zz9SecretToken42", row["cmd"])
+            if suffix in ("\\", "\\$", "\\n"):
+                st_payload = json.dumps({"cmd": inner})
+                st_got = self._standalone(st_payload)
+                self.assertEqual(st_got, json.dumps({"cmd": want_inner}))
+                self.assertNotIn("Zz9SecretToken42", st_got)
+
+        # Genuine JSON/shell closing delimiters after single-quoted keys stay intact.
+        for payload in (
+            json.dumps({"cmd": "grep 'token=' f"}),
+            json.dumps({"cmd": "['token=', 'other']"}),
+            json.dumps({"cmd": "['token=']"}),
+            json.dumps({"cmd": "(grep 'token=')"}),
+            json.dumps({"cmd": "{'token='}"}),
+            json.dumps({"cmd": "grep 'token='\nnext"}),
+        ):
+            for label, fn in (
+                ("RT", sanitize.redact_text),
+                ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+            ):
+                with self.subTest(surface=label, control=payload):
+                    got = fn(payload)
+                    self.assertEqual(got, payload)
+                    self.assertEqual(fn(got), got)
 
     def test_list_flag_chunk_state_json_end_and_cross_quote_stray_guards(self) -> None:
         # Continuation chunks must not leak secrets on trailing odd quotes,
@@ -2125,8 +2465,127 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 '[\'"\', \'--password\', \'-p\' "!S3cr3tVal", \'keep\']',
                 '[\'"\', \'--password\', \'[REDACTED]\' "[REDACTED]", \'keep\']',
             ),
+            # Valid implicitly-concatenated list elements ending in a delimited
+            # key before a list separator or another continuation fragment must
+            # still redact across RT/RD/ST and stored rows, preserving trailing
+            # arguments such as "--host", "db".
+            (
+                '["--credentials", "user=alice" " password=" "Zz9SecretToken42", "--host", "db"]',
+                '["--credentials", "[REDACTED]" "[REDACTED]" "[REDACTED]", "--host", "db"]',
+            ),
+            (
+                "['--credentials', 'user=alice' ' password=' 'Zz9SecretToken42', '--host', 'db']",
+                "['--credentials', '[REDACTED]' '[REDACTED]' '[REDACTED]', '--host', 'db']",
+            ),
+            (
+                '["--credentials", "user=alice" " password=""Zz9SecretToken42", "--host", "db"]',
+                '["--credentials", "[REDACTED]" "[REDACTED]""[REDACTED]", "--host", "db"]',
+            ),
+            (
+                "['--password', 'part1' ' Zz9SecretToken42 token=', 'KeepSafeVal88']",
+                "['--password', '[REDACTED]' '[REDACTED]', 'KeepSafeVal88']",
+            ),
+            (
+                "['--password', 'part1'',Zz9SecretToken42 token=', 'KeepSafeVal88']",
+                "['--password', '[REDACTED]''[REDACTED]', 'KeepSafeVal88']",
+            ),
+            (
+                '["--password", "part1"\',Zz9SecretToken42 token=\', "KeepSafeVal88"]',
+                '["--password", "[REDACTED]"' + "'[REDACTED]', \"KeepSafeVal88\"]",
+            ),
+            (
+                "['--password', 'part1' ' Zz9SecretToken42 token=']",
+                "['--password', '[REDACTED]' '[REDACTED]']",
+            ),
+            (
+                "('--password', 'part1' ' Zz9SecretToken42 token=')",
+                "('--password', '[REDACTED]' '[REDACTED]')",
+            ),
+            (
+                json.dumps(
+                    '["--password", "part1" " Zz9SecretToken42 token=", "KeepSafeVal88"]'
+                ),
+                json.dumps(
+                    '["--password", "[REDACTED]" "[REDACTED]", "KeepSafeVal88"]'
+                ),
+            ),
         ):
             self._assert_all_surfaces_exact(text, want)
+
+        # Multi-line implicitly-concatenated list fragments with credential keys
+        # and stored telemetry row sanitization (both quote styles).
+        for text, want_rt, want_diag in (
+            (
+                '["--credentials", "user=alice"\n " password="\n "Zz9SecretToken42", "--host", "db"]',
+                '["--credentials", "[REDACTED]"\n "[REDACTED]"\n "[REDACTED]", "--host", "db"]',
+                '["--credentials", "[REDACTED]" "[REDACTED]" "[REDACTED]", "--host", "db"]',
+            ),
+            (
+                "['--credentials', 'user=alice'\n ' password='\n 'Zz9SecretToken42', '--host', 'db']",
+                "['--credentials', '[REDACTED]'\n '[REDACTED]'\n '[REDACTED]', '--host', 'db']",
+                "['--credentials', '[REDACTED]' '[REDACTED]' '[REDACTED]', '--host', 'db']",
+            ),
+            (
+                json.dumps(
+                    '["--credentials", "user=alice"\n " password="\n "Zz9SecretToken42", "--host", "db"]'
+                ),
+                json.dumps(
+                    '["--credentials", "[REDACTED]"\n "[REDACTED]"\n "[REDACTED]", "--host", "db"]'
+                ),
+                json.dumps(
+                    '["--credentials", "[REDACTED]"\n "[REDACTED]"\n "[REDACTED]", "--host", "db"]'
+                ),
+            ),
+        ):
+            for label, fn, want in (
+                ("RT", sanitize.redact_text, want_rt),
+                ("RD", lambda t: sanitize.redact_diagnostic(t, 0), want_diag),
+                ("ST", self._standalone, want_diag),
+            ):
+                with self.subTest(surface=label, text=text):
+                    got = fn(text)
+                    self.assertEqual(got, want)
+                    self.assertEqual(fn(got), got)
+                    self.assertNotIn("Zz9SecretToken42", got)
+                    self.assertIn("--host", got)
+                    self.assertIn("db", got)
+            row = sanitize.sanitize_value({"cmd": text})
+            self.assertEqual(row["cmd"], want_rt)
+            self.assertNotIn("Zz9SecretToken42", row["cmd"])
+            self.assertIn("--host", row["cmd"])
+
+        # Stray quotes before command tails opening a quoted value after key=
+        # (including comma-prefixed quoted values) must still keep the tail.
+        for text, want_san, want_st in (
+            (
+                "['--password', '-p'' tool --token='Zz9SecretToken42' && echo KeepSafeVal88",
+                "['--password', '-p'' tool --token=[REDACTED] && echo KeepSafeVal88",
+                "['--password', '-p'' tool --token='[REDACTED]' && echo KeepSafeVal88",
+            ),
+            (
+                "['--password', '-p'' tool --token=',Zz9SecretToken42' && echo KeepSafeVal88",
+                "['--password', '-p'' tool --token=[REDACTED] && echo KeepSafeVal88",
+                "['--password', '-p'' tool --token='[REDACTED]' && echo KeepSafeVal88",
+            ),
+            (
+                "['--password', '-p'' tool --token=', secret' && echo KeepSafeVal88",
+                "['--password', '-p'' tool --token=[REDACTED] && echo KeepSafeVal88",
+                "['--password', '-p'' tool --token='[REDACTED]' && echo KeepSafeVal88",
+            ),
+            (
+                "['--password', '-p' ' tool --token='Zz9SecretToken42' && echo KeepSafeVal88",
+                "['--password', '-p' ' tool --token=[REDACTED] && echo KeepSafeVal88",
+                "['--password', '-p' ' tool --token='[REDACTED]' && echo KeepSafeVal88",
+            ),
+        ):
+            for label, fn in self._surfaces():
+                with self.subTest(surface=label, text=text):
+                    want = want_st if label == "ST" else want_san
+                    got = fn(text)
+                    self.assertEqual(got, want)
+                    self.assertEqual(fn(got), got)
+                    self.assertNotIn("Zz9SecretToken42", got)
+                    self.assertIn("KeepSafeVal88", got)
 
         # Symmetric cross-quote and single-quote stray guards prevent swallowing
         # following flags across RT/RD/ST (standalone preserves outer quotes on =value).
