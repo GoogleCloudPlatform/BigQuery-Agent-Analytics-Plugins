@@ -21183,6 +21183,7 @@ def _is_sq_quoted_key_boundary(
     text: str,
     after: int,
     stop: int,
+    json_stop: int,
     opened: int,
     memo: dict[tuple[int, int, int, bool], bool],
 ) -> bool:
@@ -21198,7 +21199,9 @@ def _is_sq_quoted_key_boundary(
       nxt += 1
     if nxt >= stop or (
         (text[nxt] == '"' or text[nxt - 1] in "}])")
-        and _closes_enclosing_json_quote(text, nxt, anchor, stop, opened, memo)
+        and _closes_enclosing_json_quote(
+            text, nxt, anchor, json_stop, opened, memo
+        )
     ):
       return True
     if not (
@@ -21237,7 +21240,7 @@ def _is_sq_quoted_key_boundary(
                   text,
                   nxt if bs_run % 2 == 1 else after_bs,
                   anchor,
-                  stop,
+                  json_stop,
                   opened,
                   memo,
               )
@@ -21247,7 +21250,9 @@ def _is_sq_quoted_key_boundary(
     if nxt >= stop:
       return True
     if text[nxt] == '"':
-      return _closes_enclosing_json_quote(text, nxt, anchor, stop, opened, memo)
+      return _closes_enclosing_json_quote(
+          text, nxt, anchor, json_stop, opened, memo
+      )
     m = _SQ_PLAIN_ARG_RE.match(text, nxt, stop)
     if m is None:
       return False
@@ -21255,7 +21260,32 @@ def _is_sq_quoted_key_boundary(
     if nxt >= stop:
       return True
     if text[nxt] == ";":
-      return nxt + 1 >= stop or text[nxt + 1] in " \t"
+      if nxt + 1 >= stop:
+        return True
+      if text[nxt + 1] not in " \t\"\\":
+        return False
+      nxt += 1
+      while nxt < stop and text[nxt] in " \t":
+        nxt += 1
+      if nxt >= stop:
+        return True
+      if text[nxt] == "[":
+        m_lf = _LIST_FLAG_RE.match(text, nxt, stop)
+        if m_lf is None or not is_sensitive_key(m_lf.group(3)):
+          return False
+        p = m_lf.end()
+        while True:
+          rb = text.find("]", p, stop)
+          if rb == -1:
+            return False
+          if rb >= 9 and text[rb - 9 : rb + 1] == "[REDACTED]":
+            p = rb + 1
+            continue
+          nxt = rb + 1
+          break
+        if nxt < stop and text[nxt] == "|":
+          nxt += 1
+      continue
     if text[nxt] not in " \t\"\\":
       return False
 
@@ -21469,6 +21499,7 @@ def _scan_assign_val_part(
                           text,
                           val_start + 1,
                           line_end,
+                          n,
                           _open_dq_levels(text, quote_cursor, val_start),
                           pair_memo,
                       )
@@ -23139,6 +23170,52 @@ def _adj_empty_glued_end(
   return -1, False, cur
 
 
+_GLUE_DELIM_RE = re.compile(r"[,;\])]")
+_GLUE_CHAIN_AFTER_RE = re.compile(r"(?:&&|\|\||[|;])")
+_GLUE_FLAG_AFTER_RE = re.compile(
+    r"\{?[ \t]*\\*['\"]?--([A-Za-z0-9][A-Za-z0-9_-]{1,63})"
+    r"(?=\\*['\"\s,;\]}):=]|$)"
+)
+_GLUE_KEY_PREFIX_RE = re.compile(
+    r"\{?[ \t]*\\*['\"]?([A-Za-z0-9_.-]{1,64})(?:\\*['\"])?[ \t]*[:=]"
+)
+
+
+def _starts_sensitive_flag_or_key(
+    text: str, pos: int, stop: int, allow_quoted_flag: bool = True
+) -> bool:
+  """True when ``text[pos:stop]`` begins with a sensitive flag or key."""
+  fm = _GLUE_FLAG_AFTER_RE.match(text, pos, stop)
+  if fm is not None and is_sensitive_key(fm.group(1)):
+    if allow_quoted_flag or text[pos] == "-":
+      return True
+  km = _GLUE_KEY_PREFIX_RE.match(text, pos, stop)
+  return km is not None and is_sensitive_key(km.group(1))
+
+
+def _glue_delim_collides(
+    text: str, scan_from: int, scan_end: int, stop: int
+) -> bool:
+  """True when a delimiter in ``text[scan_from:scan_end]`` introduces a shell
+  chain or sensitive flag/key rather than continuing a glued value. This is
+  bigquery_rest._diag_glue_delim_collides."""
+  pos = scan_from
+  while (m := _GLUE_DELIM_RE.search(text, pos, scan_end)) is not None:
+    d_pos = m.start()
+    p = d_pos + 1
+    while p < stop and text[p] in " \t\r\n":
+      p += 1
+    if p < stop and (
+        _GLUE_CHAIN_AFTER_RE.match(text, p, stop) is not None
+        or _starts_sensitive_flag_or_key(
+            text, p, stop, allow_quoted_flag=(text[d_pos] != ";")
+        )
+    ):
+      return True
+    pos = max(d_pos + 1, min(p, scan_end))
+  return False
+
+
 def _list_chunk_state(
     text: str,
     quote_at: int,
@@ -23173,6 +23250,7 @@ def _list_chunk_state(
   unquoted_scan_from = -1
   quoted_glue_start = -1
   quoted_scan_from = -1
+  quoted_delim_from = -1
   while closed:
     if quote == "'" and run:
       end, closed = _escaped_quote_end(text, end, run, unit, opened, stop)
@@ -23186,11 +23264,15 @@ def _list_chunk_state(
         continue
     content_end = end - unit if quote == '"' else end - 1 - run
     if unquoted_scan_from != -1:
-      if any(c in ",;])" for c in text[unquoted_scan_from:content_end]):
+      if _glue_delim_collides(text, unquoted_scan_from, content_end, stop):
         collided = True
         break
       unquoted_scan_from = content_end
     if quoted_scan_from != -1:
+      if _glue_delim_collides(text, quoted_delim_from, content_end, stop):
+        collided = True
+        break
+      quoted_delim_from = content_end
       rb = text.find("]", quoted_scan_from, content_end)
       while rb != -1:
         if (
@@ -23234,6 +23316,7 @@ def _list_chunk_state(
       elif quoted_glue_start == -1:
         quoted_glue_start = glued_at
         quoted_scan_from = glued_at
+        quoted_delim_from = glued_at
       end = glued_at
       continue
     if empty_end > end:
@@ -23253,26 +23336,37 @@ def _list_chunk_state(
       if content_end < quote_at + 1 or not _is_word_char(
           text, content_end - 1, stop
       ):
+        if unquoted_scan_from != -1 or quoted_scan_from != -1:
+          continue
         collided = True
         break
       continue
     break
   limit = end - 1 if closed else end
-  if not closed and unquoted_scan_from != -1 and any(
-      c in ",;])" for c in text[unquoted_scan_from:end]
+  if (
+      not closed
+      and quote == "'"
+      and run
+      and unquoted_scan_from != -1
+      and _glue_delim_collides(text, unquoted_scan_from, end, stop)
   ):
     collided = True
   if not closed and not collided and quoted_scan_from != -1:
-    rb = text.find("]", quoted_scan_from, end)
-    while rb != -1:
-      if (
-          rb > quoted_glue_start
-          and rb + 1 < end
-          and text[rb + 1] in " \t\r\n,;)]}"
-      ):
-        collided = True
-        break
-      rb = text.find("]", rb + 1, end)
+    if quote == "'" and run and _glue_delim_collides(
+        text, quoted_delim_from, end, stop
+    ):
+      collided = True
+    else:
+      rb = text.find("]", quoted_scan_from, end)
+      while rb != -1:
+        if (
+            rb > quoted_glue_start
+            and rb + 1 < end
+            and text[rb + 1] in " \t\r\n,;)]}"
+        ):
+          collided = True
+          break
+        rb = text.find("]", rb + 1, end)
   if not (has_delimited_key or collided):
     scan_end = end if closed else stop
     red_at = text.find("[REDACTED]", quote_at + 1, scan_end)
@@ -23550,19 +23644,21 @@ def _collect_list_flag_spans(
                 end_cache,
             )
             if not chunk_clean or (
-                (next_q == '"' or next_run == 0)
-                and _AFTER_PUNCT_STRAY_RE.match(text, next_quote_at + 1, stop)
+                _AFTER_PUNCT_STRAY_RE.match(text, next_quote_at + 1, stop)
                 is not None
                 and (
                     not chunk_closed
-                    or _quotes_pair_up(
-                        text,
-                        next_quote_at + 1,
-                        q_unit,
-                        q_opened,
-                        False,
-                        stop,
-                        pair_memo,
+                    or (
+                        (next_q == '"' or next_run == 0)
+                        and _quotes_pair_up(
+                            text,
+                            next_quote_at + 1,
+                            q_unit,
+                            q_opened,
+                            False,
+                            stop,
+                            pair_memo,
+                        )
                     )
                 )
             ):

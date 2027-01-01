@@ -3564,6 +3564,177 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 san_got = sanitize.redact_diagnostic(case, 0)
                 self.assertNotIn("S3cr3t", san_got)
 
+    def test_glued_delim_and_sq_key_semicolon_indent_regressions(self) -> None:
+        secret = "Zz9SecretToken42"
+        other_secret = "Qq8OtherSecret99"
+
+        # Glued empty-literal list chunks after short flags must keep masking
+        # unclosed payloads before list delimiters while colliding only on
+        # genuine sensitive flags, sensitive keys, or shell chains.
+        glued_cases = (
+            (f'["--password", "-p"""{secret}]', ()),
+            (f'["--api-key", "-p"\'\'{secret}, "ok"]', ()),
+            (f'["--api-key", "-p" " safe""{secret}, "ok"]', ()),
+            (f'["--password", "-p"""{secret}, "--host", "db"]', ()),
+            (
+                f'["--api-key", "-p"\'\'{secret}, "--host", "db", "--token", "{other_secret}"]',
+                (),
+            ),
+            (
+                f'["--api-key", "-p" " safe""{secret}, "--host", "db", "--token", "{other_secret}"]',
+                (),
+            ),
+            (
+                f'["--api-key", "-p"""x, "--clientSecret", "{secret}"]',
+                ('"-p"',),
+            ),
+            # Escaped single-quote chunks followed by unescaped flags or chains.
+            (
+                rf"'[\'--password\', \'-p\' \' a!\'\', '--token', '{secret}']'",
+                (r"\'-p\'",),
+            ),
+            (
+                rf"'[\'--password\', \'-p\' \' safe\'\', '--token', '{secret}']'",
+                (r"\'-p\'",),
+            ),
+            (
+                rf"'[\'--password\', \'-p\' \' a!\'\'\'\', '--token', '{secret}']'",
+                (r"\'-p\'",),
+            ),
+            (
+                rf"'[\'--password\', \'-p\' \', '--token', '{secret}']'",
+                (r"\'-p\'",),
+            ),
+            (
+                rf"'[\'--password\', \'-p\' \' a!\'\', \"--token\", \"{secret}\"]'",
+                (r"\'-p\'",),
+            ),
+            (
+                rf"'[\'--password\', \'-p\' \' a!\'\'] && tool --token='{secret}' '",
+                (r"\'-p\'",),
+            ),
+            (
+                rf"'[\'--password\', \'-p\' \' a!\'\'] | tool --token='{secret}' '",
+                (r"\'-p\'",),
+            ),
+            (
+                rf"'[\'--password\', \'-p\' \' a!\'\'{secret}]'",
+                (),
+            ),
+            # JSON-wrapped depth-1 and depth-2 forms.
+            (json.dumps({"cmd": f'["--password", "-p"""{secret}]'}), ()),
+            (
+                json.dumps(
+                    {
+                        "outer": json.dumps(
+                            {"cmd": f'["--api-key", "-p" " safe""{secret}, "ok"]'}
+                        )
+                    }
+                ),
+                (),
+            ),
+        )
+        for text, keep_tokens in glued_cases:
+            for label, fn in self._surfaces():
+                with self.subTest(surface=label, text=text[:64]):
+                    got = fn(text)
+                    self.assertNotIn(secret, got)
+                    self.assertNotIn(other_secret, got)
+                    self.assertEqual(fn(got), got)
+                    for tok in keep_tokens:
+                        self.assertIn(tok, got)
+                    if label == "RT" and text.startswith("{"):
+                        json.loads(got)
+            row = sanitize.sanitize_value({"cmd": text})
+            self.assertNotIn(secret, row["cmd"])
+            self.assertNotIn(other_secret, row["cmd"])
+            for tok in keep_tokens:
+                self.assertIn(tok, row["cmd"])
+
+        # Semicolon-chained trailing quoted secrets after single-quoted keys
+        # inside JSON strings must fail closed across compact, pretty-printed,
+        # and nested JSON forms.
+        semi_secret_obj = {
+            "before": "it's ok",
+            "cmd": f'grep \'token=\' f; echo "{secret}"',
+            "after": "can't drop KeepSafeVal88",
+        }
+        for payload, keep_tokens in (
+            (json.dumps(semi_secret_obj), ("KeepSafeVal88",)),
+            (json.dumps(semi_secret_obj, indent=2), ("KeepSafeVal88",)),
+            (
+                json.dumps({"outer": json.dumps(semi_secret_obj)}),
+                ("KeepSafeVal88",),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            f'grep \'token=\' f; ["--password", "x"]; echo "{secret}"'
+                        )
+                    }
+                ),
+                (),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            f'[\'--password=\' f; ["--token", "x"], "{secret}"]'
+                        )
+                    }
+                ),
+                (),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            f'grep \'token=\' f; ["--password", "x"]|grep "{secret}"'
+                        )
+                    }
+                ),
+                (),
+            ),
+        ):
+            for label, fn in (
+                ("RT", sanitize.redact_text),
+                ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+            ):
+                with self.subTest(surface=label, semi=payload[:64]):
+                    got = fn(payload)
+                    self.assertNotIn(secret, got)
+                    self.assertEqual(fn(got), got)
+                    for tok in keep_tokens:
+                        self.assertIn(tok, got)
+                    if label == "RT":
+                        json.loads(got)
+            row = sanitize.sanitize_value({"cmd": payload})
+            self.assertNotIn(secret, row["cmd"])
+            for tok in keep_tokens:
+                self.assertIn(tok, row["cmd"])
+
+        # Pretty-printed indent=2 JSON strings ending with benign single-quoted
+        # key commands must remain intact across RT, RD, and sanitize_value.
+        for control in (
+            json.dumps({"cmd": "grep 'token=' f", "note": "plain"}, indent=2),
+            json.dumps(
+                {"cmd": "grep 'token=' f; echo done", "note": "plain"}, indent=2
+            ),
+            json.dumps(
+                {"cmd": "grep 'token=' f\tfile2", "note": "plain"}, indent=2
+            ),
+        ):
+            with self.subTest(indent_control=control[:64]):
+                got_rt = sanitize.redact_text(control)
+                self.assertEqual(got_rt, control)
+                self.assertEqual(sanitize.redact_text(got_rt), got_rt)
+                got_rd = sanitize.redact_diagnostic(control, 0)
+                self.assertEqual(got_rd, " ".join(control.split()))
+                self.assertEqual(sanitize.redact_diagnostic(got_rd, 0), got_rd)
+                row = sanitize.sanitize_value({"cmd": control})
+                self.assertEqual(row["cmd"], control)
+
 
 if __name__ == "__main__":
     unittest.main()

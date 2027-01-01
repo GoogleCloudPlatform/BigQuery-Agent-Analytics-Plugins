@@ -3756,6 +3756,51 @@ def _diag_adj_empty_glued_end(
     return -1, False, cur
 
 
+_DIAG_GLUE_DELIM_RE = re.compile(r"[,;\])]")
+_DIAG_GLUE_CHAIN_AFTER_RE = re.compile(r"(?:&&|\|\||[|;])")
+_DIAG_GLUE_FLAG_AFTER_RE = re.compile(
+    r"\{?[ \t]*\\*['\"]?--([A-Za-z0-9][A-Za-z0-9_-]{1,63})"
+    r"(?=\\*['\"\s,;\]}):=]|$)"
+)
+_DIAG_GLUE_KEY_PREFIX_RE = re.compile(
+    r"\{?[ \t]*\\*['\"]?([A-Za-z0-9_.-]{1,64})(?:\\*['\"])?[ \t]*[:=]"
+)
+
+
+def _diag_starts_sensitive_flag_or_key(
+    text: str, pos: int, allow_quoted_flag: bool = True
+) -> bool:
+    """True when ``text[pos:]`` begins with a sensitive flag or key."""
+    fm = _DIAG_GLUE_FLAG_AFTER_RE.match(text, pos)
+    if fm is not None and _diag_is_sensitive_list_flag(fm.group(1)):
+        if allow_quoted_flag or text[pos] == "-":
+            return True
+    km = _DIAG_GLUE_KEY_PREFIX_RE.match(text, pos)
+    return km is not None and _diag_is_sensitive_list_flag(km.group(1))
+
+
+def _diag_glue_delim_collides(text: str, scan_from: int, scan_end: int) -> bool:
+    """True when a delimiter in ``text[scan_from:scan_end]`` introduces a shell
+    chain or sensitive flag/key rather than continuing a glued value. This is
+    sanitize._glue_delim_collides."""
+    stop = len(text)
+    pos = scan_from
+    while (m := _DIAG_GLUE_DELIM_RE.search(text, pos, scan_end)) is not None:
+        d_pos = m.start()
+        p = d_pos + 1
+        while p < stop and text[p] in " \t\r\n":
+            p += 1
+        if p < stop and (
+            _DIAG_GLUE_CHAIN_AFTER_RE.match(text, p) is not None
+            or _diag_starts_sensitive_flag_or_key(
+                text, p, allow_quoted_flag=(text[d_pos] != ";")
+            )
+        ):
+            return True
+        pos = max(d_pos + 1, min(p, scan_end))
+    return False
+
+
 def _diag_list_chunk_state(
     text: str,
     quote_at: int,
@@ -3799,6 +3844,7 @@ def _diag_list_chunk_state(
     unquoted_scan_from = -1
     quoted_glue_start = -1
     quoted_scan_from = -1
+    quoted_delim_from = -1
     while closed:
         if quote == "'" and run:
             end, closed = _diag_escaped_quote_end(
@@ -3816,11 +3862,15 @@ def _diag_list_chunk_state(
                 continue
         content_end = end - unit if quote == '"' else end - 1 - run
         if unquoted_scan_from != -1:
-            if any(c in ",;])" for c in text[unquoted_scan_from:content_end]):
+            if _diag_glue_delim_collides(text, unquoted_scan_from, content_end):
                 collided = True
                 break
             unquoted_scan_from = content_end
         if quoted_scan_from != -1:
+            if _diag_glue_delim_collides(text, quoted_delim_from, content_end):
+                collided = True
+                break
+            quoted_delim_from = content_end
             rb = text.find("]", quoted_scan_from, content_end)
             while rb != -1:
                 if (
@@ -3863,6 +3913,7 @@ def _diag_list_chunk_state(
             elif quoted_glue_start == -1:
                 quoted_glue_start = glued_at
                 quoted_scan_from = glued_at
+                quoted_delim_from = glued_at
             end = glued_at
             continue
         if empty_end > end:
@@ -3882,26 +3933,37 @@ def _diag_list_chunk_state(
             if content_end < quote_at + 1 or not _diag_is_word_char(
                 text, content_end - 1
             ):
+                if unquoted_scan_from != -1 or quoted_scan_from != -1:
+                    continue
                 collided = True
                 break
             continue
         break
     limit = end - 1 if closed else end
-    if not closed and unquoted_scan_from != -1 and any(
-        c in ",;])" for c in text[unquoted_scan_from:end]
+    if (
+        not closed
+        and quote == "'"
+        and run
+        and unquoted_scan_from != -1
+        and _diag_glue_delim_collides(text, unquoted_scan_from, end)
     ):
         collided = True
     if not closed and not collided and quoted_scan_from != -1:
-        rb = text.find("]", quoted_scan_from, end)
-        while rb != -1:
-            if (
-                rb > quoted_glue_start
-                and rb + 1 < end
-                and text[rb + 1] in " \t\r\n,;)]}"
-            ):
-                collided = True
-                break
-            rb = text.find("]", rb + 1, end)
+        if quote == "'" and run and _diag_glue_delim_collides(
+            text, quoted_delim_from, end
+        ):
+            collided = True
+        else:
+            rb = text.find("]", quoted_scan_from, end)
+            while rb != -1:
+                if (
+                    rb > quoted_glue_start
+                    and rb + 1 < end
+                    and text[rb + 1] in " \t\r\n,;)]}"
+                ):
+                    collided = True
+                    break
+                rb = text.find("]", rb + 1, end)
     if not (has_delimited_key or collided):
         scan_end = end if closed else len(text)
         red_at = text.find("[REDACTED]", quote_at + 1, scan_end)
@@ -4201,20 +4263,22 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                             end_cache,
                         )
                         if not chunk_clean or (
-                            (next_q == '"' or next_run == 0)
-                            and _DIAG_AFTER_PUNCT_STRAY_RE.match(
+                            _DIAG_AFTER_PUNCT_STRAY_RE.match(
                                 text, next_quote_at + 1
                             )
                             is not None
                             and (
                                 not chunk_closed
-                                or _diag_quotes_pair_up(
-                                    text,
-                                    next_quote_at + 1,
-                                    q_unit,
-                                    q_opened,
-                                    False,
-                                    pair_memo,
+                                or (
+                                    (next_q == '"' or next_run == 0)
+                                    and _diag_quotes_pair_up(
+                                        text,
+                                        next_quote_at + 1,
+                                        q_unit,
+                                        q_opened,
+                                        False,
+                                        pair_memo,
+                                    )
                                 )
                             )
                         ):
