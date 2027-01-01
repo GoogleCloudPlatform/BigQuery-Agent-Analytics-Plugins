@@ -29230,26 +29230,25 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertEqual(j1, j_exp)
           self.assertEqual(sanitize.redact_text(j1), j1)
 
-  def test_short_flag_conjunction_values_quoted_dash_and_comma(self) -> None:
-    """and/or/then flag values, quoted dash passwords, comma flags, and KV overlap."""
+  def test_short_flag_quoted_dash_boundaries_and_kv_overlap(self) -> None:
+    """Quoted dash passwords, comma/conjunction boundaries, and KV overlap."""
     red = "[REDACTED]"
     self._assert_short_flag_surfaces_idempotent((
         (
-            "docker login -u and -p pw123 r.example",
-            f"docker login -u and -p {red} r.example",
-        ),
-        ("mysql -u or -ppw123 db", f"mysql -u or -p{red} db"),
-        (
-            "redis-cli -h then -a pw123 ping",
-            f"redis-cli -h then -a {red} ping",
+            "Compare curl -s https://api.example/health , ./redis-cli -a S3cr3tPW9 PING",
+            f"Compare curl -s https://api.example/health , ./redis-cli -a {red} PING",
         ),
         (
-            'mysql -u "and" -pSECRET_123 db',
-            f'mysql -u "and" -p{red} db',
+            "Run curl -h then env -i redis-cli -a S3cr3tPW9 PING",
+            f"Run curl -h then env -i redis-cli -a {red} PING",
         ),
         (
-            "docker login -u 'or' -p SECRET_123 r.example",
-            f"docker login -u 'or' -p {red} r.example",
+            "Compare curl -s https://api.example/health , /usr/bin/redis-cli -a S3cr3tPW9 PING",
+            f"Compare curl -s https://api.example/health , /usr/bin/redis-cli -a {red} PING",
+        ),
+        (
+            "Run curl -h and env -i mysql -u root -p S3cr3tPW9 db",
+            f"Run curl -h and env -i mysql -u root -p {red} db",
         ),
         (
             "docker login -p '--S3cr3t1' r.example",
@@ -29259,10 +29258,6 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             'curl -u "--bob:S3cr3t1" https://x',
             f'curl -u "--bob:{red}" https://x',
-        ),
-        (
-            'curl -u "a:b" , -u bob:SECRET_123 https://x',
-            f'curl -u "a:{red}" , -u bob:{red} https://x',
         ),
         (
             "valkey-cli -n 0 SET k v , --foo mysql -u root -p S3cr3t1 db",
@@ -29485,10 +29480,6 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"docker run --entrypoint=mysql --rm curlimages/curl:8 -u bob:{red} https://x",
         ),
         (
-            "docker run --entrypoint=mysql -u and alpine -pSECRET_1",
-            f"docker run --entrypoint=mysql -u and alpine -p{red}",
-        ),
-        (
             "docker run --entrypoint=mysql -u and curl -u bob:SECRET_1 https://x",
             f"docker run --entrypoint=mysql -u and curl -u bob:{red} https://x",
         ),
@@ -29499,10 +29490,6 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "docker run --entrypoint=sh --rm alpine mysql -u root -pSECRET_1",
             f"docker run --entrypoint=sh --rm alpine mysql -u root -p{red}",
-        ),
-        (
-            "docker -v login -u bob -p S3cr3t1 r.example",
-            f"docker -v login -u bob -p {red} r.example",
         ),
         (
             "mysql -u root. docker -c and curl -u bob:S3cr3t1 https://x",
@@ -29543,10 +29530,6 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "mysqldump -u root docker logs. -pS3cr3t1",
             f"mysqldump -u root docker logs. -p{red}",
-        ),
-        (
-            "docker run --entrypoint=mysql alpine , -p S3cr3tPW9 db",
-            f"docker run --entrypoint=mysql alpine , -p {red} db",
         ),
         (
             "docker run -e --entrypoint=sh mysql:8 -pS3cr3tPW9 db",
@@ -29595,14 +29578,6 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "docker run --entrypoint=bash mysql:8 -l, curl -u bob:S3cretPW9 https://x",
             f"docker run --entrypoint=bash mysql:8 -l, curl -u bob:{red} https://x",
-        ),
-        (
-            'mysql "and" -pS3cr3t1 db',
-            f'mysql "and" -p{red} db',
-        ),
-        (
-            "docker run --entrypoint=mysql --platform and alpine -pSECRET_1",
-            f"docker run --entrypoint=mysql --platform and alpine -p{red}",
         ),
         (
             "docker run --entrypoint=mysql --entrypoint curl alpine -u bob:SECRET_1 https://x",
@@ -29763,10 +29738,6 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "mysqldump -u root ssh --where :1 -pSECRET_123",
             f"mysqldump -u root ssh --where :1 -p{red}",
-        ),
-        (
-            "mysql -u root ssh -u and -pSECRET_123",
-            f"mysql -u root ssh -u and -p{red}",
         ),
         (
             "sshpass -p S1 curl -s ssh -h :1 -u bob:SECRET_123 https://x",

@@ -21818,11 +21818,9 @@ class _CliString:
     self.pending: re.Pattern[str] | None = None
     self.value_flag_re = _NAME_VALUE_FLAG_RE
     self.is_value = False  # The next word belongs to the word before it.
-    self.is_name_value = False  # True only for known value-taking flags.
     self.in_args = False  # A command whose arguments are no commands.
     self.args_only = False  # No later word is a command, not even in prose.
     self.saw_flag = False  # If so, the end of a phrase leaves that as it is.
-    self.saw_subcommand_v = False  # True only immediately after `docker -v`.
     # What the next word is after docker or ssh: a "subcommand", an "image", an
     # "entrypoint", an "entrypoint_target", or a "target" (a host or a
     # container). With a "port", flags before that word may take one, as ssh is
@@ -21901,7 +21899,6 @@ def _collect_short_flag_spans(
     start, line.word = line.word, -1
     if start == -1:
       return
-    saw_subcommand_v, line.saw_subcommand_v = line.saw_subcommand_v, False
     parts, line.parts = line.parts, []
     first_end, quote = 0, ""
     if parts and parts[0][0] == start:
@@ -21941,7 +21938,7 @@ def _collect_short_flag_spans(
           )
         if not is_port:
           _mask(pending, start, end, parts)
-        line.is_value = line.is_name_value = False
+        line.is_value = False
         return
     is_flag = False
     # A word may fit the flags of two clients (`-puser` is `-p -u ser` for
@@ -21965,44 +21962,21 @@ def _collect_short_flag_spans(
       is_flag = True
     if is_flag:
       line.args_only = line.saw_flag = True
-      line.is_value = line.is_name_value = False
+      line.is_value = False
       return
     ends_phrase = word[-1:] in (",", ".", ":") and word[-2:-1].isalnum()
-    is_flag_comma = (
-        not line.is_value
-        and line.saw_flag
-        and ((bool(line.flags) and not line.want) or saw_subcommand_v)
-        and word == ","
-    )
     if (
-        (
-            not (
-                line.is_name_value
-                and line.flags
-                and line.want != "subcommand"
-            )
-            and not parts
-            and word.lower() in ("and", "or", "then")
-        )
-        or (
-            not line.is_value
-            and _CLI_JSON_SIGN_RE.match(word)
-            and not is_flag_comma
-        )
+        word.lower() in ("and", "or", "then")
+        or (not line.is_value and _CLI_JSON_SIGN_RE.match(word))
         # `Run ls -la, mysql -pPW`. This misses no password, as only commands
         # that take none end here.
         or (ends_phrase and line.in_args and not line.flags)
     ):
       line.new_command()
-    elif is_flag_comma:
-      line.args_only = False
-      if not line.want:
-        line.value_flag_re = _NAME_VALUE_FLAG_RE
-      return
     elif ends_phrase and not line.is_value and not line.saw_flag:
       line.args_only = False
     if word == "--":
-      line.args_only = line.is_value = line.is_name_value = False  # `kubectl exec x -- mysql`
+      line.args_only = line.is_value = False  # `kubectl exec x -- mysql`
       return
     if (
         not line.is_value
@@ -22022,22 +21996,11 @@ def _collect_short_flag_spans(
       return
     if word.startswith("-"):
       line.args_only = line.saw_flag = True
-      if line.want == "subcommand" and word == "-v":
-        line.is_value = line.is_name_value = False
-        line.saw_subcommand_v = True
-        return
       line.is_value = (
           not ends_phrase and line.value_flag_re.fullmatch(word) is not None
       )
-      line.is_name_value = (
-          _NAME_VALUE_FLAG_RE.fullmatch(word) is not None
-          or (
-              line.value_flag_re is not _ANY_FLAG_RE
-              and line.value_flag_re.fullmatch(word) is not None
-          )
-      )
       return
-    is_value, line.is_value, line.is_name_value = line.is_value, False, False
+    is_value, line.is_value = line.is_value, False
     if is_value:
       return
     # The name may follow a comment sign or the like (`#mysql -pPW`).
