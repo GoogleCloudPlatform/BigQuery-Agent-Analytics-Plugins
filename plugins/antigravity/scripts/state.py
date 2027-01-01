@@ -2095,14 +2095,15 @@ def _sanitize_completed_tool_entries(
         and _MIN_INT64 <= ec_val <= _MAX_INT64
     ):
       entry["ec"] = ec_val
-    eh_val = item.get("eh")
-    if (
-        privacy_mode != "metadata_only"
-        and isinstance(eh_val, str)
-        and len(eh_val) == 16
-        and _is_hex_hash(eh_val)
-    ):
-      entry["eh"] = eh_val
+    for eh_key in ("eh", "eh2"):
+      eh_val = item.get(eh_key)
+      if (
+          privacy_mode != "metadata_only"
+          and isinstance(eh_val, str)
+          and len(eh_val) == 16
+          and _is_hex_hash(eh_val)
+      ):
+        entry[eh_key] = eh_val
     if "sp" in entry or "id" in entry or "st" in entry:
       out.append(entry)
   return out
@@ -2485,6 +2486,13 @@ def _sanitize_open_tool_spans(raw: Any) -> dict[str, dict[str, Any]]:
         and 0 <= turn_ms <= _MAX_TIME_MS
     ):
       entry["turn_ms"] = turn_ms
+    exec_fp = v.get("exec_fp")
+    if (
+        isinstance(exec_fp, str)
+        and len(exec_fp) == 24
+        and _is_hex_hash(exec_fp)
+    ):
+      entry["exec_fp"] = exec_fp
     out[k[:128]] = entry
   return out
 
@@ -2778,14 +2786,15 @@ def _sanitize_step_tool_meta_entry(
       and privacy_mode != "metadata_only"
   ):
     entry["hook_error"] = sanitize_mod.redact_text(raw_hook_err)[:256]
-  eh_val = v.get("eh")
-  if (
-      privacy_mode != "metadata_only"
-      and isinstance(eh_val, str)
-      and len(eh_val) == 16
-      and _is_hex_hash(eh_val)
-  ):
-    entry["eh"] = eh_val
+  for eh_key in ("eh", "eh2"):
+    eh_val = v.get(eh_key)
+    if (
+        privacy_mode != "metadata_only"
+        and isinstance(eh_val, str)
+        and len(eh_val) == 16
+        and _is_hex_hash(eh_val)
+    ):
+      entry[eh_key] = eh_val
   for bkey in (
       "stale",
       "unnumbered_bleed",
@@ -2793,6 +2802,7 @@ def _sanitize_step_tool_meta_entry(
       "reused_step",
       "reconciled_failed",
       "opened",
+      "prior_tx_caught_up",
   ):
     if v.get(bkey) is True:
       entry[bkey] = True
