@@ -17619,8 +17619,9 @@ class ChangedContentTest(_ExporterTestBase):
                 self.assertEqual(got, [(None, "metadata_only"), ({"text": "FULL_V2"}, "full")])
 
         # Trigger D: pre-downgrade load-job dead_letter@t0 (batch_seq=0) vs newer
-        # spool.quarantine_rows meta@t1 (origin_seq=-1) must suppress full@t0, while
-        # backward-clock dead_letter@(t0+100, batch_seq=0) vs meta@(t0, batch_seq=1) preserves full.
+        # spool.quarantine_rows meta@t1 (origin_seq=-1) must suppress full@t0, and
+        # backward-clock dead_letter@(t0+100, batch_seq=0) vs meta@(t0, batch_seq=1)
+        # must also suppress full@seq=0 because recorded batch_seq is authoritative.
         with self.subTest(case="load_dl_older_than_spool_quarantine_meta_suppressed"):
             self._fresh()
             self._envelope("f_old.json", [full_secret])
@@ -17639,7 +17640,7 @@ class ChangedContentTest(_ExporterTestBase):
                 got = [r.get("content") for r in self.server.table]
             self.assertEqual(got, [None])
 
-        with self.subTest(case="backward_clock_newer_timestamp_load_dl_preserved"):
+        with self.subTest(case="backward_clock_newer_timestamp_load_dl_suppressed_by_seq"):
             self._fresh()
             self.clock.advance(100)
             self._envelope("f_clock.json", [full_v2])
@@ -17653,10 +17654,10 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
             res = self._run(force=True)
             self.assertEqual(res, _DONE)
-            self.assertEqual(res.rows_already_loaded, 0)
+            self.assertEqual(res.rows_already_loaded, 1)
             with self.server.lock:
                 got = [r.get("content") for r in self.server.table]
-            self.assertEqual(got, [None, {"text": "FULL_V2"}])
+            self.assertEqual(got, [None])
 
         # Trigger E: a non-metadata_only replay naming a metadata_only uncertain copy must NOT
         # bypass downgrade ordering ahead of a newer co-pending metadata_only replay.
@@ -22329,16 +22330,16 @@ class ChangedContentTest(_ExporterTestBase):
             ]
         )
         listed = runner._listed_rows()
-        # Batch 0 (1100.0, 0) vs Batch 1 (1000.0, 1): tuple min is (1000.0, 1), NOT (1000.0, 0).
-        self.assertEqual(listed.ended_copy_origins[dl_base_a], (1000.0, 1))
+        # Batch 0 (1100.0, 0) vs Batch 1 (1000.0, 1): sequence-first min is (1100.0, 0), NOT (1000.0, 0).
+        self.assertEqual(listed.ended_copy_origins[dl_base_a], (1100.0, 0))
         self.assertEqual(listed.ended_copy_origins[dl_base_b], (1000.0, 2))
-        # Uncertain batch 3 files: (1100.0, 0) vs (1000.0, 2) -> tuple min (1000.0, 2).
+        # Uncertain batch 3 files: (1100.0, 0) vs (1000.0, 2) -> sequence-first min (1100.0, 0).
         unc_pos = listed.ended_uncertain_pos[row_id][
             "antigravity-load-33333333333333333333333333333333"
         ]
-        self.assertEqual(unc_pos[:2], (1000.0, 2))
+        self.assertEqual(unc_pos[:2], (1100.0, 0))
 
-        # Now check _envelope_origin with distinct copy origins (1100.0, 0) vs (1000.0, 2).
+        # Now check _envelope_origin with distinct copy origins (1100.0, 0) vs (1000.0, 1).
         runner._index(
             [
                 {
@@ -22355,12 +22356,18 @@ class ChangedContentTest(_ExporterTestBase):
                 },
             ]
         )
+        env_later_q = {
+            "replayed_from": dl_base_a,
+            "replayed_origins": [dl_base_b],
+            "quarantined_at": 1150.0,
+        }
+        self.assertEqual(runner._envelope_origin(env_later_q), (1100.0, 0))
         env_both = {
             "replayed_from": dl_base_a,
             "replayed_origins": [dl_base_b],
             "quarantined_at": 1050.0,
         }
-        self.assertEqual(runner._envelope_origin(env_both), (1000.0, 1))
+        self.assertEqual(runner._envelope_origin(env_both), (1050.0, -1))
         env_earlier_q = {"replayed_from": dl_base_b, "quarantined_at": 900.0}
         self.assertEqual(runner._envelope_origin(env_earlier_q), (900.0, -1))
         env_same_q = {"replayed_from": dl_base_b, "quarantined_at": 1000.0}
@@ -26196,6 +26203,259 @@ class ChangedContentTest(_ExporterTestBase):
                 self._until_quiet(force=True, ignore_backoff=True)
                 v_texts = [self._text(r) for r in self.server.table if r["event_id"] == v1["event_id"]]
                 self.assertEqual(v_texts, ["v1", "v2"], (label, v_texts))
+
+    def test_sequence_first_ordering_under_backward_clock_and_unknown_origin_seq(self) -> None:
+        """Sequence numbers take precedence over wall-clock steps; unknown origins fall back to time."""
+        with self.subTest(case="backward_clock_1s_later_meta_recovery_survives"):
+            self._fresh()
+            self.server.reply_done = True
+            ev = "ev-bclk-meta-survive"
+            f0 = _row(ev, user_id="u0", content=json.dumps({"text": "FULL0"}), status="ERROR", attributes=json.dumps({"model": "m1", "privacy_mode": "full"}))
+            m1 = _row(ev, user_id="u1", content=None, status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}))
+            m2 = _row(ev, user_id="u2", content=None, status="ERROR", attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}))
+            self._envelope(f"20261231T200000Z-bc0-b000-{'0' * 16}.json", [f0])
+            self.assertEqual(self._run(force=True).rows_already_loaded, 0)
+            self.clock.wall -= 1.0
+            self._envelope(f"20261231T200001Z-bc1-b000-{'1' * 16}.json", [m1])
+            self.assertEqual(self._run(force=True).rows_already_loaded, 0)
+            self._envelope(f"20261231T200002Z-bc2-b000-{'2' * 16}.json", [m2])
+            res = self._run(force=True)
+            self.assertEqual(res.rows_already_loaded, 0)
+            self.assertEqual([r["user_id"] for r in self.server.table], ["u0", "u1", "u2"])
+
+        with self.subTest(case="backward_clock_1s_later_full_recovery_survives"):
+            self._fresh()
+            self.server.reply_done = True
+            ev = "ev-bclk-full-survive"
+            m0 = _row(ev, user_id="u0", content=None, status="ERROR", attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}))
+            f1 = _row(ev, user_id="u1", content=json.dumps({"text": "DIRECT1"}), status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "full"}))
+            f2 = _row(ev, user_id="u2", content=json.dumps({"text": "RECOVERY2"}), status="ERROR", attributes=json.dumps({"model": "m1", "privacy_mode": "full"}))
+            self._envelope(f"20261231T200100Z-bf0-b000-{'0' * 16}.json", [m0])
+            self.assertEqual(self._run(force=True).rows_already_loaded, 0)
+            self.clock.wall -= 1.0
+            self._envelope("1735536000000000010-0-abcd1234.json", [f1])
+            self.assertEqual(self._run(force=True).rows_already_loaded, 0)
+            self._envelope(f"20261231T200102Z-bf2-b000-{'2' * 16}.json", [f2])
+            res = self._run(force=True)
+            self.assertEqual(res.rows_already_loaded, 0)
+            self.assertEqual([r["user_id"] for r in self.server.table], ["u0", "u1", "u2"])
+
+        with self.subTest(case="backward_clock_1s_post_downgrade_full_projected"):
+            self._fresh()
+            self.server.reply_done = True
+            ev = "ev-bclk-post-down"
+            f0 = _row(ev, user_id="u0", content=json.dumps({"text": "PRE_FULL"}), status="ERROR", attributes=json.dumps({"model": "m1", "privacy_mode": "full"}))
+            m1 = _row(ev, user_id="u1", content=None, status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}))
+            f2 = _row(ev, user_id="u2", content=json.dumps({"text": "POST_DOWNGRADE_SECRET"}), status="OK", attributes=json.dumps({"model": "m2", "privacy_mode": "full"}))
+            self._envelope(f"20261231T200200Z-pd0-b000-{'0' * 16}.json", [f0])
+            self._run(force=True)
+            self.clock.wall -= 1.0
+            self._envelope(f"20261231T200201Z-pd1-b000-{'1' * 16}.json", [m1])
+            self._run(force=True)
+            self._envelope(f"20261231T200202Z-pd2-b000-{'2' * 16}.json", [f2])
+            self._run(force=True)
+            self.assertEqual([r["user_id"] for r in self.server.table], ["u0", "u1", "u2"])
+            self.assertNotIn("POST_DOWNGRADE_SECRET", json.dumps(self.server.table))
+            self.assertEqual(batch_exporter._row_privacy_mode(self.server.table[2]), "metadata_only")
+
+        with self.subTest(case="has_origin_without_aside_seq_falls_back_to_minus_one"):
+            self._fresh()
+            self.server.reply_done = True
+            ev = "ev-ext-origin-seq"
+            m_old = _row(ev, user_id="m-old", content=None, status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}))
+            f_new = _row(ev, user_id="f-new", content=json.dumps({"text": "NEWER_FULL_ALLOWED"}), status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "full"}))
+            # f_new dead-letters at t0 + 100 as batch_seq=0.
+            self.clock.advance(100)
+            self._envelope("f_newer_ext.json", [f_new])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            # External metadata_only quarantine stamped at t0 (100s older!) loads as batch_seq=1.
+            t_old = self.clock.wall - 100.0
+            with (
+                mock.patch.object(spool.time, "time", return_value=t_old),
+                mock.patch.object(spool.time, "time_ns", return_value=int(t_old * 1_000_000_000)),
+            ):
+                spool.quarantine_rows(
+                    self.dest,
+                    self._envelope_dict([m_old]),
+                    [m_old],
+                    "insertAll_rejected",
+                )
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 2)
+            # Run external meta replay first so it loads as batch_seq=1 with origin_at=t_old, seq=-1.
+            replays = sorted(self.dest.glob("replay-*.json"))
+            meta_rep = next(p for p in replays if json.loads(p.read_bytes())["rows"][0]["user_id"] == "m-old")
+            full_rep = next(p for p in replays if p != meta_rep)
+            full_backup = full_rep.read_bytes()
+            full_rep.unlink()
+            self.assertEqual(self._run(force=True), _DONE)
+            # Legacy entry without digests but with origin_at also keeps seq=-1.
+            comp_path = self.dest / batch_exporter.COMPLETED_FILENAME
+            comp = json.loads(comp_path.read_text(encoding="utf-8"))
+            run_check = batch_exporter._Run.__new__(batch_exporter._Run)
+            run_check.ended = comp["batches"]
+            run_check.ended_rows = None
+            listed = run_check._listed_rows()
+            rid = batch_exporter._row_ids(
+                (_PROJECT, _DATASET, _TABLE),
+                [m_old],
+                [batch_exporter.ndjson_line(m_old)],
+            )[0]
+            self.assertEqual(listed.loaded_metadata_only_seq.get(rid), -1)
+            # Also verify legacy entry (no row_digests) with origin_at records seq=-1.
+            legacy_batches = json.loads(json.dumps(comp["batches"]))
+            legacy_batches[1]["files"][0].pop("row_digests", None)
+            run_legacy = batch_exporter._Run.__new__(batch_exporter._Run)
+            run_legacy.ended = legacy_batches
+            run_legacy.ended_rows = None
+            self.assertEqual(run_legacy._listed_rows().loaded_metadata_only_seq.get(rid), -1)
+            # Restore f_new replay: because m_old had unknown origin_seq=-1 and t_old < t0+100,
+            # f_new at t0+100 must NOT be suppressed by m_old's later load batch_seq=1.
+            full_rep.write_bytes(full_backup)
+            res = self._run(force=True)
+            self.assertEqual(res.rows_already_loaded, 0)
+            self.assertIn("NEWER_FULL_ALLOWED", json.dumps(self.server.table))
+
+        with self.subTest(case="backward_clock_uncertain_replay_suppressed_by_later_meta_seq"):
+            self._fresh()
+            self.server.reply_done = True
+            ev = "ev-bclk-unc-replay"
+            f0 = _row(ev, user_id="u-unc", content=json.dumps({"text": "UNC_PRIMARY"}), status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "full"}))
+            f_parked = _row(ev, user_id="u-parked", content=json.dumps({"text": "UNC_PRE_DOWNGRADE_SECRET"}), status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "full"}))
+            m1 = _row(ev, user_id="u-meta", content=None, status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}))
+            self.clock.advance(100)
+            self._end_uncertain(self._envelope("u_bclk.json", [f0]))
+            unc_copies = sorted(batch_exporter.uncertain_dir(self.dest).iterdir())
+            self.assertEqual(len(unc_copies), 1)
+            unc_env = json.loads(unc_copies[0].read_text(encoding="utf-8"))
+            unc_copies[0].unlink()
+            # Clock steps backward 100s before metadata_only loads as batch_seq=1.
+            self.clock.wall -= 100.0
+            self._envelope("m_bclk.json", [m1])
+            self.assertEqual(self._run(force=True), _DONE)
+            # Replay a parked copy referencing the pre-downgrade uncertain job_id
+            # (same structural digest, distinct non-primary parked file).
+            self._envelope(
+                "replay-u-bclk.json",
+                [f_parked],
+                replayed_from=f"lu-{int(unc_env['quarantined_at'] * 1_000_000_000):020d}-{'a' * 32}.json",
+                replayed_job_ids=[unc_env["job_id"]],
+                quarantined_at=unc_env["quarantined_at"],
+            )
+            res = self._run(force=True)
+            self.assertEqual(res.rows_already_loaded, 1)
+            self.assertNotIn("UNC_PRE_DOWNGRADE_SECRET", json.dumps(self.server.table))
+
+    def test_preview_depth1_scanner_and_make_row_metadata_only_retention(self) -> None:
+        """Depth-1 JSON preview scanner ignores nested keys; schema.make_row keeps metadata_only marker."""
+        import schema as schema_mod  # noqa: PLC0415
+
+        with self.subTest(case="depth1_scanner_edge_cases_and_linear_runtime"):
+            cases = (
+                ('{"privacy_mode":"metadata_only","metric_000":1,"trun', "metadata_only"),
+                ('{"ctx":{"privacy_mode":"full"},"metric_000":1,"trun', None),
+                ('{"tags":{"privacy_mode":"full"},"a":1}', None),
+                ('{"arr":[{"privacy_mode":"full"}],"a":1}', None),
+                ('{"note":"\\"privacy_mode\\":\\"full\\"","a":1', None),
+                ('{"privacy_mode":"meta', None),
+                ('{"privacy_mode":', None),
+                ('{"privacy_mode":"metadata_only","privacy_mode":"full"}', None),
+                ('{"privacy_mode":"metadata_only","privacy_mode":"fu', None),
+                ('{"privacy_mode":"full" BAD}', None),
+                ('{"privacy_mode":"full"} trailing', None),
+                ('{"ctx":{"privacy_mode":"full"},"privacy_mode":"metadata_only","tail":"cut', "metadata_only"),
+                ('{"a":1,"b":true,"c":null,"d":-3.5e+2,"privacy_mode":"full"}', "full"),
+                ('{"privacy_mode":"metadata_only","n":1.2e+', "metadata_only"),
+            )
+            for preview, expected in cases:
+                row = _row(
+                    "ev-scan",
+                    content=None,
+                    attributes=json.dumps({"truncated": True, "preview": preview}),
+                )
+                self.assertEqual(batch_exporter._row_privacy_mode(row), expected, preview)
+                self.assertEqual(
+                    batch_exporter._row_privacy_uncertain(row),
+                    expected is None,
+                    preview,
+                )
+            # Adversarial 200KB deeply-nested + escaped-quote input stays fast and iterative.
+            adv_nested = '{"a":' + ("[" * 50000) + '"\\"privacy_mode\\":\\"full\\""' + ("]" * 50000)
+            t_start = time.monotonic()
+            self.assertIsNone(batch_exporter._preview_top_level_privacy_mode(adv_nested))
+            self.assertLess(time.monotonic() - t_start, 1.0)
+
+        with self.subTest(case="nested_full_in_truncated_preview_does_not_leak_same_prefix_retry"):
+            self._fresh()
+            self.server.reply_done = True
+            ev = "ev-nested-preview"
+            bid = "20261231T200500Z-np1"
+            nested_trunc = _row(
+                ev,
+                content=None,
+                status="OK",
+                is_truncated=True,
+                attributes=json.dumps({
+                    "truncated": True,
+                    "original_chars": 1400,
+                    "preview": '{"ctx":{"privacy_mode":"full"},"metric_000":',
+                }),
+            )
+            self.assertIsNone(batch_exporter._row_privacy_mode(nested_trunc))
+            self.assertTrue(batch_exporter._row_privacy_uncertain(nested_trunc))
+            self._envelope(f"{bid}-b000-{'0' * 16}.json", [nested_trunc])
+            self._run(force=True)
+            retry_full = _row(
+                ev,
+                content=json.dumps({"text": "WITHHELD_NESTED_SECRET"}),
+                status="ERROR",
+                attributes=json.dumps({"privacy_mode": "full", "ctx": {"privacy_mode": "full"}}),
+            )
+            self._envelope(f"{bid}-b000-{'1' * 16}.json", [retry_full])
+            self._run(force=True)
+            self.assertEqual(len(self.server.table), 2)
+            self.assertNotIn("WITHHELD_NESTED_SECRET", json.dumps(self.server.table))
+            self.assertEqual(batch_exporter._row_privacy_mode(self.server.table[1]), "metadata_only")
+
+        with self.subTest(case="make_row_metadata_only_tight_cap_blocks_cross_prefix_full_retry"):
+            self._fresh()
+            self.server.reply_done = True
+            ev = "ev-makerow-meta-cap"
+
+            class _FakeCfg:
+                agy_project = "demo-proj"
+                user_id = "u1"
+                privacy_mode = "metadata_only"
+                max_row_bytes = 550
+                tags = {"privacy_mode": "full", "env": "prod"}
+
+            big_attrs = {f"metric_{i:03d}": i for i in range(60)}
+            meta_row = schema_mod.make_row(
+                event_type="TOOL_COMPLETED",
+                event_id=ev,
+                session_id="sess-mr",
+                invocation_id="inv-1",
+                trace_id="0" * 32,
+                span_id="1" * 16,
+                content={"prompt": "SECRET_MAKE_ROW_INIT"},
+                attributes=big_attrs,
+                cfg=_FakeCfg(),
+            )
+            self.assertEqual(batch_exporter._row_privacy_mode(meta_row), "metadata_only")
+            self.assertNotIn("SECRET_MAKE_ROW_INIT", json.dumps(meta_row))
+            self._envelope(f"20261231T200600Z-mr0-b000-{'0' * 16}.json", [meta_row])
+            self._run(force=True)
+            cross_full = _row(
+                ev,
+                content=json.dumps({"text": "CROSS_PREFIX_FULL_SECRET"}),
+                status="ERROR",
+                attributes=json.dumps({"privacy_mode": "full", "model": "m2"}),
+            )
+            self._envelope(f"20261231T200700Z-mr1-b000-{'1' * 16}.json", [cross_full])
+            self._run(force=True)
+            self.assertEqual(len(self.server.table), 2)
+            self.assertNotIn("CROSS_PREFIX_FULL_SECRET", json.dumps(self.server.table))
+            self.assertEqual(batch_exporter._row_privacy_mode(self.server.table[1]), "metadata_only")
 
 
 if __name__ == "__main__":

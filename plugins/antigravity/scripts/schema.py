@@ -267,6 +267,84 @@ def _serialize_json_col(value: Any) -> str | None:
   return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def preserve_metadata_only_marker(
+    fitted: dict[str, Any], max_row_bytes: int
+) -> dict[str, Any]:
+  """Ensures ``attributes`` retains a top-level ``privacy_mode: metadata_only``."""
+  raw_attrs = fitted.get("attributes")
+  parsed: Any = None
+  if isinstance(raw_attrs, str) and raw_attrs:
+    try:
+      parsed = json.loads(raw_attrs)
+    except ValueError:
+      parsed = None
+  elif isinstance(raw_attrs, dict):
+    parsed = raw_attrs
+  if isinstance(parsed, dict) and parsed.get("privacy_mode") == "metadata_only":
+    return fitted
+
+  def _fits(obj: Mapping[str, Any]) -> bool:
+    if max_row_bytes <= 0:
+      return True
+    encoded = json.dumps(
+        obj, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    return len(encoded) <= max_row_bytes
+
+  out = dict(fitted)
+  out["is_truncated"] = True
+  if (
+      isinstance(parsed, dict)
+      and parsed.get("truncated") is True
+      and isinstance(parsed.get("preview"), str)
+  ):
+    base_attrs: dict[str, Any] = {
+        "privacy_mode": "metadata_only",
+        "truncated": True,
+    }
+    if "original_chars" in parsed:
+      base_attrs["original_chars"] = parsed["original_chars"]
+    preview = parsed["preview"]
+    lo, hi = 0, len(preview)
+    best_attrs: dict[str, Any] | None = None
+    while lo <= hi:
+      mid = (lo + hi) // 2
+      cand_attrs = dict(base_attrs)
+      if mid > 0:
+        cand_attrs["preview"] = preview[:mid]
+      out["attributes"] = json.dumps(
+          cand_attrs, ensure_ascii=False, separators=(",", ":")
+      )
+      if _fits(out):
+        best_attrs = cand_attrs
+        lo = mid + 1
+      else:
+        hi = mid - 1
+    if best_attrs is not None:
+      out["attributes"] = json.dumps(
+          best_attrs, ensure_ascii=False, separators=(",", ":")
+      )
+      return out
+
+  minimal_trunc = json.dumps(
+      {"privacy_mode": "metadata_only", "truncated": True},
+      ensure_ascii=False,
+      separators=(",", ":"),
+  )
+  for drop_payload in (False, True):
+    cand = dict(out)
+    if drop_payload:
+      cand["content"] = None
+      cand["error_message"] = None
+    cand["attributes"] = minimal_trunc
+    if _fits(cand):
+      return cand
+  out["content"] = None
+  out["error_message"] = None
+  out["attributes"] = minimal_trunc
+  return out
+
+
 def make_row(
     *,
     event_type: str,
@@ -312,14 +390,19 @@ def make_row(
       else (cfg.max_row_bytes if cfg is not None else 512 * 1024)
   )
 
-  attrs_in: dict[str, Any] = (
-      dict(attributes) if isinstance(attributes, Mapping) else {}
-  )
+  attrs_in: dict[str, Any] = {}
+  if isinstance(attributes, Mapping) and "privacy_mode" in attributes:
+    attrs_in["privacy_mode"] = attributes["privacy_mode"]
+  else:
+    attrs_in["privacy_mode"] = eff_privacy
+  if isinstance(attributes, Mapping):
+    for key, value in attributes.items():
+      if key != "privacy_mode":
+        attrs_in[key] = value
   if cfg is not None:
     attrs_in.setdefault("agy_project", cfg.agy_project)
     if cfg.tags and "tags" not in attrs_in:
       attrs_in["tags"] = dict(cfg.tags)
-  attrs_in.setdefault("privacy_mode", eff_privacy)
   writer_meta = attrs_in.get("writer")
   if not isinstance(writer_meta, dict):
     attrs_in["writer"] = {
@@ -403,7 +486,13 @@ def make_row(
       "error_message": clean_err,
       "is_truncated": bool(is_truncated or stats.truncated),
   }
-  return sanitize_mod.fit_row_bytes(row, eff_max_row_bytes)
+  fitted = sanitize_mod.fit_row_bytes(row, eff_max_row_bytes)
+  if (
+      eff_privacy == "metadata_only"
+      or clean_attrs.get("privacy_mode") == "metadata_only"
+  ):
+    return preserve_metadata_only_marker(fitted, eff_max_row_bytes)
+  return fitted
 
 
 def add_latency(

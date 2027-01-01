@@ -385,9 +385,12 @@ _NUMBERED_COPY_BASE_RE = re.compile(
 _FILTERED_ERROR_RE = re.compile(
     r"(?:(?:error_code|exit_code)=-?[0-9]+ )*\[REDACTED: [0-9]+ bytes\]"
 )
-# metadata_only rows that fit_row_bytes() shrank keep this in their preview.
-_META_MARKER_RE = re.compile(r'"privacy_mode"\s*:\s*"metadata_only"')
-_FULL_MARKER_RE = re.compile(r'(?<!\\)"privacy_mode"\s*:\s*"full"')
+# JSON whitespace and number grammar for linear-time truncated preview scans.
+_JSON_WS = " \t\r\n"
+_JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+_JSON_NUMBER_PREFIX_RE = re.compile(
+    r"-?(?:(?:0|[1-9][0-9]*)(?:\.[0-9]*)?(?:[eE][+-]?[0-9]*)?)?\Z"
+)
 _LINK_UNSUPPORTED_ERRNOS = frozenset(
     code
     for code in (
@@ -1199,11 +1202,44 @@ def _row_attrs_truncated(row: Mapping[str, Any]) -> bool:
     return row.get("is_truncated") is True and (not isinstance(parsed, Mapping) or not parsed)
 
 
+def _pos_cmp(a: tuple[float, int], b: tuple[float, int]) -> int:
+    """Compare ``(timestamp, seq)`` provenance/execution positions.
+
+    When both sequence numbers are known (``>= 0``), the monotonic sequence is
+    authoritative (tie-breaking on timestamp only for equal sequences). When
+    either sequence is unknown (``< 0``), compare timestamps only so same-tick
+    ties return ``0``.
+    """
+    a_at, a_seq = a
+    b_at, b_seq = b
+    if a_seq >= 0 and b_seq >= 0:
+        if a_seq != b_seq:
+            return 1 if a_seq > b_seq else -1
+        if a_at != b_at:
+            return 1 if a_at > b_at else -1
+        return 0
+    if a_at != b_at:
+        return 1 if a_at > b_at else -1
+    return 0
+
+
+def _pos_gt_prefer_seq(cand: tuple[float, int], prev: tuple[float, int]) -> bool:
+    """Whether ``cand`` is newer than ``prev``, preferring a known seq on ties."""
+    cmp_val = _pos_cmp(cand, prev)
+    return cmp_val > 0 or (cmp_val == 0 and cand[1] > prev[1])
+
+
+def _pos_lt_prefer_seq(cand: tuple[float, int], prev: tuple[float, int]) -> bool:
+    """Whether ``cand`` is older than ``prev``, preferring a known seq on ties."""
+    cmp_val = _pos_cmp(cand, prev)
+    return cmp_val < 0 or (
+        cmp_val == 0 and cand[1] >= 0 and (prev[1] < 0 or cand[1] < prev[1])
+    )
+
+
 def _exec_pos_gt(cand: tuple[float, int], prev: tuple[float, int]) -> bool:
     """Order BigQuery load execution positions by monotonic ``batch_seq`` when available."""
-    if cand[1] >= 0 and prev[1] >= 0:
-        return cand[1] > prev[1]
-    return cand > prev
+    return _pos_gt_prefer_seq(cand, prev)
 
 
 def _matching_struct_exec_pos(
@@ -1302,6 +1338,146 @@ def _split_meta_digests(joined: str) -> list[str]:
     ]
 
 
+def _is_eof_string_truncation(exc: json.JSONDecodeError, text_len: int) -> bool:
+    """Whether ``scanstring`` failed only because ``preview`` was cut at EOF."""
+    if exc.msg.startswith("Unterminated string"):
+        return True
+    return exc.msg.startswith("Invalid \\uXXXX") and exc.pos + 6 > text_len
+
+
+def _preview_top_level_privacy_mode(preview: str) -> str | None:
+    """Extract top-level ``privacy_mode`` from a truncated JSON object preview.
+
+    Only depth-1 object keys are inspected; nested objects/arrays and escaped
+    string contents are skipped iteratively in linear time. Malformed syntax,
+    truncated ``privacy_mode`` values, or conflicting duplicate top-level
+    ``privacy_mode`` keys return ``None`` so callers fail closed.
+    """
+    n = len(preview)
+    i = 0
+    while i < n and preview[i] in _JSON_WS:
+        i += 1
+    if i >= n or preview[i] != "{":
+        return None
+    i += 1
+    seen_pm = False
+    found_mode: str | None = None
+    expect_first = True
+
+    def _skip_ws(pos: int) -> int:
+        while pos < n and preview[pos] in _JSON_WS:
+            pos += 1
+        return pos
+
+    def _skip_value(pos: int) -> tuple[int, bool]:
+        pos = _skip_ws(pos)
+        if pos >= n:
+            return n, True
+        ch = preview[pos]
+        if ch == '"':
+            try:
+                _, end = json.decoder.scanstring(preview, pos + 1, True)
+                return end, False
+            except json.JSONDecodeError as exc:
+                if _is_eof_string_truncation(exc, n):
+                    return n, True
+                return -1, False
+        if ch in "{[":
+            stack = [ch]
+            pos += 1
+            while pos < n and stack:
+                c = preview[pos]
+                if c == '"':
+                    try:
+                        _, pos = json.decoder.scanstring(preview, pos + 1, True)
+                    except json.JSONDecodeError as exc:
+                        if _is_eof_string_truncation(exc, n):
+                            return n, True
+                        return -1, False
+                elif c in "{[":
+                    stack.append(c)
+                    pos += 1
+                elif c == "}":
+                    if stack[-1] != "{":
+                        return -1, False
+                    stack.pop()
+                    pos += 1
+                elif c == "]":
+                    if stack[-1] != "[":
+                        return -1, False
+                    stack.pop()
+                    pos += 1
+                else:
+                    pos += 1
+            return (n, True) if stack else (pos, False)
+        for lit in ("true", "false", "null"):
+            if preview.startswith(lit, pos):
+                return pos + len(lit), False
+            if lit.startswith(preview[pos:]):
+                return n, True
+        if ch == "-" or ("0" <= ch <= "9"):
+            if _JSON_NUMBER_PREFIX_RE.match(preview, pos) is not None:
+                return n, True
+            m = _JSON_NUMBER_RE.match(preview, pos)
+            if m is not None:
+                return m.end(), False
+            return -1, False
+        return -1, False
+
+    while True:
+        i = _skip_ws(i)
+        if i >= n:
+            return found_mode
+        ch = preview[i]
+        if ch == "}":
+            i = _skip_ws(i + 1)
+            return found_mode if i == n else None
+        if not expect_first:
+            if ch != ",":
+                return None
+            i = _skip_ws(i + 1)
+            if i >= n:
+                return found_mode
+            ch = preview[i]
+        expect_first = False
+        if ch != '"':
+            return None
+        try:
+            key, i = json.decoder.scanstring(preview, i + 1, True)
+        except json.JSONDecodeError as exc:
+            return found_mode if _is_eof_string_truncation(exc, n) else None
+        i = _skip_ws(i)
+        if i >= n:
+            return None if key == "privacy_mode" else found_mode
+        if preview[i] != ":":
+            return None
+        i = _skip_ws(i + 1)
+        if i >= n:
+            return None if key == "privacy_mode" else found_mode
+        if key == "privacy_mode":
+            if preview[i] == '"':
+                try:
+                    val, i = json.decoder.scanstring(preview, i + 1, True)
+                except json.JSONDecodeError:
+                    return None
+                val_mode: str | None = val if val else None
+            else:
+                i, truncated = _skip_value(i)
+                if i < 0 or truncated:
+                    return None
+                val_mode = None
+            if seen_pm and val_mode != found_mode:
+                return None
+            seen_pm = True
+            found_mode = val_mode
+        else:
+            i, truncated = _skip_value(i)
+            if i < 0:
+                return None
+            if truncated:
+                return found_mode
+
+
 def _row_privacy_mode(row: Any) -> str | None:
     """Return ``attributes.privacy_mode`` for a spooled row when present, else None.
 
@@ -1327,10 +1503,7 @@ def _row_privacy_mode(row: Any) -> str | None:
     if isinstance(attrs, dict):
         preview = attrs.get("preview")
         if attrs.get("truncated") is True and isinstance(preview, str):
-            if _META_MARKER_RE.search(preview) is not None:
-                return "metadata_only"
-            if _FULL_MARKER_RE.search(preview) is not None:
-                return "full"
+            return _preview_top_level_privacy_mode(preview)
     return None
 
 
@@ -3914,9 +4087,9 @@ class _Run:
                                 if entry_meta_digests is None:
                                     loaded_meta_without_struct.update(entry_meta_ids)
                                 for mid in entry_meta_ids:
-                                    pos = (effective_at, batch_seq)
+                                    pos = (effective_at, -1 if has_origin else batch_seq)
                                     prev_pos = loaded_metadata_only_pos.get(mid)
-                                    if prev_pos is None or pos > prev_pos:
+                                    if prev_pos is None or _pos_gt_prefer_seq(pos, prev_pos):
                                         loaded_metadata_only_pos[mid] = pos
                                         if has_origin:
                                             loaded_metadata_only_from_replay.add(mid)
@@ -3956,7 +4129,7 @@ class _Run:
                                 effective_seq = (
                                     aside_origin_seq.get(
                                         (row_id, digest, effective_at),
-                                        batch_seq if row_id in entry_meta_ids else -1,
+                                        -1,
                                     )
                                     if has_origin
                                     else batch_seq
@@ -3964,7 +4137,7 @@ class _Run:
                                 pos = (effective_at, effective_seq)
                                 if row_id in entry_meta_ids:
                                     prev_pos = loaded_metadata_only_pos.get(row_id)
-                                    if prev_pos is None or pos > prev_pos:
+                                    if prev_pos is None or _pos_gt_prefer_seq(pos, prev_pos):
                                         loaded_metadata_only_pos[row_id] = pos
                                         if has_origin:
                                             loaded_metadata_only_from_replay.add(row_id)
@@ -4064,7 +4237,7 @@ class _Run:
                                         unc_prefixes.update(entry_row_prefixes)
                                 elif has_privacy:
                                     prev_pos = loaded_non_metadata_only_pos.get(row_id)
-                                    if prev_pos is None or pos > prev_pos:
+                                    if prev_pos is None or _pos_gt_prefer_seq(pos, prev_pos):
                                         loaded_non_metadata_only_pos[row_id] = pos
                                     if exec_pos is not None:
                                         prev_exec = loaded_non_meta_exec_pos.get(row_id)
@@ -4148,7 +4321,7 @@ class _Run:
                     )
                     cand_origin = (effective_at, min_entry_seq)
                     prev_origin = ended_copy_origins.get(copy_base)
-                    if prev_origin is None or cand_origin < prev_origin:
+                    if prev_origin is None or _pos_lt_prefer_seq(cand_origin, prev_origin):
                         ended_copy_origins[copy_base] = cand_origin
                     for row_id, found in _asides(
                         batch,
@@ -4168,8 +4341,12 @@ class _Run:
                                     found.metadata_only,
                                 )
                             else:
-                                best_at, best_seq = min(
-                                    (prev_u[0], prev_u[1]), (effective_at, found.origin_seq)
+                                cand_u = (effective_at, found.origin_seq)
+                                prev_u_pos = (prev_u[0], prev_u[1])
+                                best_at, best_seq = (
+                                    cand_u
+                                    if _pos_lt_prefer_seq(cand_u, prev_u_pos)
+                                    else prev_u_pos
                                 )
                                 by_job[batch["job_id"]] = (
                                     best_at,
@@ -4304,7 +4481,9 @@ class _Run:
                 base = _copy_base_name(source)
                 if base is not None:
                     origin = copy_origins.get(base)
-                    if origin is not None and (best_copy is None or origin < best_copy):
+                    if origin is not None and (
+                        best_copy is None or _pos_lt_prefer_seq(origin, best_copy)
+                    ):
                         best_copy = origin
         if best_copy is None:
             return q_at, -1
@@ -4323,6 +4502,7 @@ class _Run:
         cross_mode_at: float | None = None,
         cross_mode_seq: int | None,
         quarantined_at: float | None = None,
+        quarantined_seq: int = -1,
         row: Any = None,
         filename: str | None = None,
     ) -> tuple[bool, bool]:
@@ -4342,6 +4522,27 @@ class _Run:
             if envelope is not None
             else ()
         )
+        cross_pos = (
+            (cross_mode_at, -1 if cross_mode_seq is None else cross_mode_seq)
+            if cross_mode_at is not None
+            else None
+        )
+        q_pos = (quarantined_at, quarantined_seq) if quarantined_at is not None else None
+
+        def _postdates_cross(cand_pos: tuple[float, int], *, allow_equal: bool = False) -> bool:
+            if cross_pos is None:
+                return True
+            cmp_val = _pos_cmp(cand_pos, cross_pos)
+            return cmp_val >= 0 if allow_equal else cmp_val > 0
+
+        def _q_postdates_cross(cand_pos: tuple[float, int]) -> bool:
+            if cross_pos is None:
+                return True
+            if q_pos is None:
+                return _pos_cmp(cand_pos, cross_pos) > 0
+            q_cmp = _pos_cmp(q_pos, cross_pos)
+            return q_cmp > 0 or (q_cmp == 0 and _pos_cmp(cand_pos, cross_pos) > 0)
+
         matched_pre_switch_dl = False
         for found in listed.aside.get(row_id, ()):
             is_uncertain = found.batch["outcome"] == "uncertain"
@@ -4371,35 +4572,7 @@ class _Run:
                             if _is_finite(found_origin)
                             else found_completed_at
                         )
-                        if cross_mode_at is None or (
-                            (
-                                found_at > cross_mode_at
-                                or (
-                                    found_at == cross_mode_at
-                                    and (
-                                        cross_mode_seq is None
-                                        or found.origin_seq > cross_mode_seq
-                                    )
-                                )
-                            )
-                            if quarantined_at is None
-                            else (
-                                quarantined_at > cross_mode_at
-                                or (
-                                    quarantined_at == cross_mode_at
-                                    and (
-                                        found_at > cross_mode_at
-                                        or (
-                                            found_at == cross_mode_at
-                                            and (
-                                                cross_mode_seq is None
-                                                or found.origin_seq > cross_mode_seq
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        ):
+                        if _q_postdates_cross((found_at, found.origin_seq)):
                             return True, False
                         matched_pre_switch_dl = True
                         continue
@@ -4419,15 +4592,7 @@ class _Run:
                 if found_has_origin
                 else found_completed_at
             )
-            found_seq = found.origin_seq
-            if (
-                cross_mode_at is None
-                or found_at > cross_mode_at
-                or (
-                    found_at == cross_mode_at
-                    and (cross_mode_seq is None or found_seq > cross_mode_seq)
-                )
-            ):
+            if _postdates_cross((found_at, found.origin_seq)):
                 return True, False
             matched_pre_switch_dl = True
         uncertain_pos = listed.ended_uncertain_pos.get(row_id)
@@ -4437,41 +4602,11 @@ class _Run:
                 if isinstance(job_id, str) and job_id:
                     pos = uncertain_pos.get(job_id)
                     if pos is not None:
+                        u_pos = (pos[0], pos[1])
                         if not row_is_meta and pos[2]:
-                            if cross_mode_at is not None and (
-                                pos[0] < cross_mode_at
-                                or (
-                                    pos[0] == cross_mode_at
-                                    and (cross_mode_seq is None or pos[1] <= cross_mode_seq)
-                                )
-                            ):
+                            if cross_pos is not None and _pos_cmp(u_pos, cross_pos) <= 0:
                                 matched_pre_switch_dl = True
-                        elif cross_mode_at is None or (
-                            (
-                                quarantined_at > cross_mode_at
-                                or (
-                                    quarantined_at == cross_mode_at
-                                    and (
-                                        pos[0] > cross_mode_at
-                                        or (
-                                            pos[0] == cross_mode_at
-                                            and (
-                                                cross_mode_seq is None
-                                                or pos[1] > cross_mode_seq
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                            if quarantined_at is not None
-                            else (
-                                pos[0] > cross_mode_at
-                                or (
-                                    pos[0] == cross_mode_at
-                                    and (cross_mode_seq is None or pos[1] > cross_mode_seq)
-                                )
-                            )
-                        ):
+                        elif _q_postdates_cross(u_pos):
                             return True, False
                         else:
                             matched_pre_switch_dl = True
@@ -4492,54 +4627,24 @@ class _Run:
                     pos = uncertain_pos.get(job_id)
                     if pos is None:
                         continue
+                    u_pos = (pos[0], pos[1])
                     if not row_is_meta and pos[2] and not is_legacy_parked_lu:
-                        if cross_mode_at is not None and (
-                            pos[0] < cross_mode_at
-                            or (
-                                pos[0] == cross_mode_at
-                                and (cross_mode_seq is None or pos[1] <= cross_mode_seq)
-                            )
-                        ):
+                        if cross_pos is not None and _pos_cmp(u_pos, cross_pos) <= 0:
                             matched_pre_switch_dl = True
                         continue
                     if quarantined_at is None:
-                        if (
-                            cross_mode_at is None
-                            or pos[0] > cross_mode_at
-                            or (
-                                pos[0] == cross_mode_at
-                                and (cross_mode_seq is None or pos[1] >= cross_mode_seq)
-                            )
-                        ):
+                        if _postdates_cross(u_pos, allow_equal=True):
                             return True, False
                         matched_pre_switch_dl = True
-                    elif cross_mode_at is None or (
-                        quarantined_at > cross_mode_at
-                        or (
-                            quarantined_at == cross_mode_at
-                            and (
-                                pos[0] > cross_mode_at
-                                or (
-                                    pos[0] == cross_mode_at
-                                    and (cross_mode_seq is None or pos[1] > cross_mode_seq)
-                                )
-                            )
-                        )
-                    ):
+                    elif _q_postdates_cross(u_pos):
                         return True, False
                     else:
                         matched_pre_switch_dl = True
-        if not matched_pre_switch_dl and cross_mode_at is not None and sources:
+        if not matched_pre_switch_dl and cross_pos is not None and sources:
             for source in sources:
                 base = _copy_base_name(source)
                 origin = listed.ended_copy_origins.get(base) if base is not None else None
-                if origin is not None and (
-                    origin[0] < cross_mode_at
-                    or (
-                        origin[0] == cross_mode_at
-                        and (cross_mode_seq is None or origin[1] <= cross_mode_seq)
-                    )
-                ):
+                if origin is not None and _pos_cmp(origin, cross_pos) <= 0:
                     matched_pre_switch_dl = True
                     break
         return False, matched_pre_switch_dl
@@ -4715,6 +4820,7 @@ class _Run:
         on_purpose: bool = False,
         envelope: Mapping[str, Any] | None = None,
         origin_at: float | None = None,
+        origin_seq: int = -1,
         filename: str | None = None,
     ) -> str:
         """Return ``"loaded"``, ``"project_metadata_only"``, or ``"keep"`` for ``row_id``."""
@@ -4786,15 +4892,18 @@ class _Run:
             if origin_at is not None
             else _envelope_quarantined_at(envelope, filename=filename)
         )
+        quarantined_seq = origin_seq if origin_at is not None else -1
         meta_at = listed.loaded_metadata_only_at.get(row_id)
         meta_seq = listed.loaded_metadata_only_seq.get(row_id, -1)
         non_meta_at = listed.loaded_non_metadata_only_at.get(row_id)
         non_meta_seq = listed.loaded_non_metadata_only_seq.get(row_id, -1)
         latest_is_meta = meta_at is not None and (
-            non_meta_at is None or (meta_at, meta_seq) >= (non_meta_at, non_meta_seq)
+            non_meta_at is None
+            or _pos_cmp((meta_at, meta_seq), (non_meta_at, non_meta_seq)) >= 0
         )
         latest_is_non_meta = non_meta_at is not None and (
-            meta_at is None or (non_meta_at, non_meta_seq) > (meta_at, meta_seq)
+            meta_at is None
+            or _pos_cmp((non_meta_at, non_meta_seq), (meta_at, meta_seq)) > 0
         )
         if (
             row_id in listed.loaded_metadata_only
@@ -4811,15 +4920,16 @@ class _Run:
                 cross_mode_at=meta_at,
                 cross_mode_seq=meta_seq,
                 quarantined_at=quarantined_at,
+                quarantined_seq=quarantined_seq,
                 row=row,
                 filename=filename,
             )
             if exempt:
                 return "keep"
             post_load_quarantined = quarantined_at is not None and (
-                quarantined_at > meta_at
+                _pos_cmp((quarantined_at, quarantined_seq), (meta_at, meta_seq)) > 0
                 if (matched_pre_switch_dl or row_id in listed.loaded_metadata_only_from_replay)
-                else quarantined_at >= meta_at
+                else _pos_cmp((quarantined_at, quarantined_seq), (meta_at, meta_seq)) >= 0
             )
             on_purpose_allowed = (
                 on_purpose
@@ -4921,15 +5031,16 @@ class _Run:
                 cross_mode_at=non_meta_at,
                 cross_mode_seq=non_meta_seq,
                 quarantined_at=quarantined_at,
+                quarantined_seq=quarantined_seq,
                 row=row,
                 filename=filename,
             )
             if exempt:
                 return "keep"
             post_load_quarantined = quarantined_at is not None and (
-                quarantined_at > non_meta_at
+                _pos_cmp((quarantined_at, quarantined_seq), (non_meta_at, non_meta_seq)) > 0
                 if matched_pre_switch_dl
-                else quarantined_at >= non_meta_at
+                else _pos_cmp((quarantined_at, quarantined_seq), (non_meta_at, non_meta_seq)) >= 0
             )
             on_purpose_allowed = (
                 on_purpose
@@ -5011,6 +5122,7 @@ class _Run:
         on_purpose: bool = False,
         envelope: Mapping[str, Any] | None = None,
         origin_at: float | None = None,
+        origin_seq: int = -1,
         filename: str | None = None,
     ) -> bool:
         """Whether ``row_id`` from a pending file is already loaded under B-stem rules."""
@@ -5024,6 +5136,7 @@ class _Run:
                 on_purpose=on_purpose,
                 envelope=envelope,
                 origin_at=origin_at,
+                origin_seq=origin_seq,
                 filename=filename,
             )
             == "loaded"
@@ -5261,7 +5374,9 @@ class _Run:
             return path, rows, lines, ids
         listed = self._listed_rows()
         on_purpose = "replayed_from" in envelope or "quarantined_at" in envelope
-        origin_at = self._envelope_origin(envelope, filename=path.name)[0] if on_purpose else None
+        origin_at, origin_seq = (
+            self._envelope_origin(envelope, filename=path.name) if on_purpose else (None, -1)
+        )
         incoming_at = origin_at if on_purpose else float(self.now())
         pending_prefix = _outbox_batch_prefix(path.name)
         dest_table = (str(destination[0]), str(destination[1]), str(destination[2]))
@@ -5287,6 +5402,7 @@ class _Run:
                 on_purpose=on_purpose,
                 envelope=envelope,
                 origin_at=origin_at,
+                origin_seq=origin_seq,
                 filename=path.name,
             )
             if disp == "loaded":
@@ -6941,10 +7057,10 @@ class _Run:
         listed = self._listed_rows()
         pending_prefix = _outbox_batch_prefix(path.name)
         on_purpose = "replayed_from" in envelope or "quarantined_at" in envelope
-        origin_at = (
-            self._envelope_origin(envelope, filename=path.name)[0]
+        origin_at, origin_seq = (
+            self._envelope_origin(envelope, filename=path.name)
             if on_purpose
-            else None
+            else (None, -1)
         )
         dest_table = (str(destination[0]), str(destination[1]), str(destination[2]))
         live: set[tuple[tuple[str, str, str], str, bytes]] = set()
@@ -6960,6 +7076,7 @@ class _Run:
                 on_purpose=on_purpose,
                 envelope=envelope,
                 origin_at=origin_at,
+                origin_seq=origin_seq,
                 filename=path.name,
             )
             if disp == "loaded":
@@ -7040,6 +7157,7 @@ class _Run:
         listed: _ListedRows | None = None
         on_purpose = False
         origin_at: float | None = None
+        origin_seq = -1
         pending_prefix: str | None = None
         for row, line, row_id in zip(rows, lines, ids):
             if not row_id or (dest_table, row_id) not in keys:
@@ -7051,10 +7169,10 @@ class _Run:
             if listed is None:
                 listed = self._listed_rows()
                 on_purpose = "replayed_from" in envelope or "quarantined_at" in envelope
-                origin_at = (
-                    self._envelope_origin(envelope, filename=path.name)[0]
+                origin_at, origin_seq = (
+                    self._envelope_origin(envelope, filename=path.name)
                     if on_purpose
-                    else None
+                    else (None, -1)
                 )
                 pending_prefix = _outbox_batch_prefix(path.name)
             disp = self._loaded_disposition(
@@ -7066,6 +7184,7 @@ class _Run:
                 on_purpose=on_purpose,
                 envelope=envelope,
                 origin_at=origin_at,
+                origin_seq=origin_seq,
                 filename=path.name,
             )
             if disp == "project_metadata_only":

@@ -7121,6 +7121,48 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         if limit == 180:
           self.assertIsNone(row["content"])
 
+  def test_make_row_metadata_only_preserves_marker_under_tight_byte_cap(
+      self,
+  ) -> None:
+    """schema.make_row retains top-level privacy_mode=metadata_only under tight byte caps."""
+    import schema as schema_mod  # noqa: PLC0415
+
+    class _Cfg:
+      agy_project = "demo"
+      user_id = "u1"
+      privacy_mode = "metadata_only"
+      max_row_bytes = 550
+      tags = {"privacy_mode": "full", "region": "\u4e2d\u6587" * 20}
+
+    big_attrs = {f"metric_{i:03d}": f"\u6d4b\u8bd5-{i}" for i in range(60)}
+    for limit in (800, 550, 480, 420, 180):
+      with self.subTest(max_row_bytes=limit):
+        row = schema_mod.make_row(
+            event_type="TOOL_COMPLETED",
+            event_id="evt-mr-tight",
+            session_id="sess-mr",
+            invocation_id="inv-1",
+            trace_id="0" * 32,
+            span_id="1" * 16,
+            content={"prompt": "SECRET_MAKE_ROW_BODY"},
+            attributes=big_attrs,
+            max_row_bytes=limit,
+            cfg=_Cfg(),
+        )
+        self.assertEqual(set(row.keys()), set(schema_mod.AGENT_EVENTS_COLUMNS))
+        self.assertTrue(row["is_truncated"])
+        self.assertNotIn("SECRET_MAKE_ROW_BODY", json.dumps(row))
+        attrs = json.loads(str(row["attributes"]))
+        self.assertEqual(attrs.get("privacy_mode"), "metadata_only")
+        self.assertTrue(attrs.get("truncated"))
+        encoded_len = len(
+            json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+        if limit >= 480:
+          self.assertLessEqual(encoded_len, limit)
+        if limit == 180:
+          self.assertIsNone(row["content"])
+
   def test_nul_arg_boundaries_preserve_flags_and_safe_fields_across_passes(
       self,
   ) -> None:

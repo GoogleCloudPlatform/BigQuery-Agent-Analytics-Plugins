@@ -5958,84 +5958,6 @@ def promote_inflight_outbox_to_pending(handle: OutboxHandle) -> Path:
   return primary_target
 
 
-def _preserve_metadata_only_marker(
-    fitted: dict[str, Any], max_row_bytes: int
-) -> dict[str, Any]:
-  """Ensures ``attributes`` retains a top-level ``privacy_mode: metadata_only``."""
-  raw_attrs = fitted.get("attributes")
-  parsed: Any = None
-  if isinstance(raw_attrs, str) and raw_attrs:
-    try:
-      parsed = json.loads(raw_attrs)
-    except ValueError:
-      parsed = None
-  elif isinstance(raw_attrs, dict):
-    parsed = raw_attrs
-  if isinstance(parsed, dict) and parsed.get("privacy_mode") == "metadata_only":
-    return fitted
-
-  def _fits(obj: Mapping[str, Any]) -> bool:
-    if max_row_bytes <= 0:
-      return True
-    encoded = json.dumps(
-        obj, ensure_ascii=False, separators=(",", ":")
-    ).encode("utf-8")
-    return len(encoded) <= max_row_bytes
-
-  out = dict(fitted)
-  out["is_truncated"] = True
-  if (
-      isinstance(parsed, dict)
-      and parsed.get("truncated") is True
-      and isinstance(parsed.get("preview"), str)
-  ):
-    base_attrs: dict[str, Any] = {
-        "privacy_mode": "metadata_only",
-        "truncated": True,
-    }
-    if "original_chars" in parsed:
-      base_attrs["original_chars"] = parsed["original_chars"]
-    preview = parsed["preview"]
-    lo, hi = 0, len(preview)
-    best_attrs: dict[str, Any] | None = None
-    while lo <= hi:
-      mid = (lo + hi) // 2
-      cand_attrs = dict(base_attrs)
-      if mid > 0:
-        cand_attrs["preview"] = preview[:mid]
-      out["attributes"] = json.dumps(
-          cand_attrs, ensure_ascii=False, separators=(",", ":")
-      )
-      if _fits(out):
-        best_attrs = cand_attrs
-        lo = mid + 1
-      else:
-        hi = mid - 1
-    if best_attrs is not None:
-      out["attributes"] = json.dumps(
-          best_attrs, ensure_ascii=False, separators=(",", ":")
-      )
-      return out
-
-  minimal_trunc = json.dumps(
-      {"privacy_mode": "metadata_only", "truncated": True},
-      ensure_ascii=False,
-      separators=(",", ":"),
-  )
-  for drop_payload in (False, True):
-    cand = dict(out)
-    if drop_payload:
-      cand["content"] = None
-      cand["error_message"] = None
-    cand["attributes"] = minimal_trunc
-    if _fits(cand):
-      return cand
-  out["content"] = None
-  out["error_message"] = None
-  out["attributes"] = minimal_trunc
-  return out
-
-
 def sanitize_outbox_rows_for_privacy(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -6097,7 +6019,7 @@ def sanitize_outbox_rows_for_privacy(
     )
     row["error_message"] = filtered_err
     fitted = sanitize_mod.fit_row_bytes(row, max_row_bytes)
-    out.append(_preserve_metadata_only_marker(fitted, max_row_bytes))
+    out.append(schema_mod.preserve_metadata_only_marker(fitted, max_row_bytes))
   return out
 
 
