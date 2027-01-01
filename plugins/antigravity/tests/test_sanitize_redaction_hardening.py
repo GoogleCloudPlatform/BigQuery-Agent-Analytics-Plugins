@@ -3492,7 +3492,7 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
 
         # Standalone multiline diagnostic redaction must re-scan after line
         # break normalization so pass 1 masks and pass 2 stays idempotent.
-        for nl in ("\n", "\r\n"):
+        for nl in ("\n", "\r\n", "\u2028", "\u2029"):
             multiline_payload = (
                 f"['--api-key', '--other'[\\' \\{nl}\"{secret}\"'''']"
             )
@@ -3504,6 +3504,60 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                     got = fn(multiline_payload)
                     self.assertNotIn(secret, got)
                     self.assertEqual(fn(got), got)
+
+    def test_standalone_diag_glued_newline_and_redacted_marker_idempotency(
+        self,
+    ) -> None:
+        # Standalone post-newline rescan and second-pass idempotency must
+        # recognize already-redacted values after a secret key instead of
+        # collapsing the surrounding glued string into the first key.
+        import bigquery_rest
+
+        multi_nl = 'password="v1"\'ab; token=\nS3cr3tVal2\ny'
+        for alone in (False, True):
+            with self.subTest(case="multi_nl", alone=alone):
+                got = (
+                    self._standalone(multi_nl)
+                    if alone
+                    else bigquery_rest.redact_diagnostic(multi_nl, 0)
+                )
+                self.assertNotIn("S3cr3t", got)
+                self.assertIn("ab; token", got)
+                self.assertTrue(got.endswith(" y"))
+                twice = (
+                    self._standalone(got)
+                    if alone
+                    else bigquery_rest.redact_diagnostic(got, 0)
+                )
+                self.assertEqual(twice, got)
+
+        for case in (
+            'password="v1"\'ab; token=\nS3cr3tVal2 y',
+            "password='v1'\"ab; token:\n'S3cr3tVal2' y",
+        ):
+            with self.subTest(case=case):
+                got = self._standalone(case)
+                self.assertNotIn("S3cr3t", got)
+                self.assertIn("ab; token", got)
+                self.assertTrue(got.endswith(" y"))
+                self.assertEqual(self._standalone(got), got)
+
+        already = 'password="v1"\'ab; token=[REDACTED] y'
+        self.assertEqual(self._standalone(already), already)
+        self.assertEqual(self._standalone(self._standalone(already)), already)
+
+        # A [REDACTED] marker that does not follow a secret key must not bypass
+        # redaction of a subsequent secret or closing quote.
+        for case in (
+            'password="v1"\'ab; [REDACTED] S3cr3tVal2\'',
+            'password="v1"\'[REDACTED]S3cr3tVal2\'',
+            'password="v1"\'ab; [REDACTED] token="S3cr3tVal2" y',
+            'password="v1"\'ab; token=[REDACTED]S3cr3tVal2 y',
+        ):
+            with self.subTest(bypass_check=case):
+                got = self._standalone(case)
+                self.assertNotIn("S3cr3t", got)
+                self.assertEqual(self._standalone(got), got)
 
 
 if __name__ == "__main__":
