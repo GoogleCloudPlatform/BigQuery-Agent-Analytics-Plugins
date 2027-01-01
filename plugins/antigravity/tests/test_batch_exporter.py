@@ -26701,6 +26701,169 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertNotIn("CROSS_PREFIX_FULL_SECRET", json.dumps(self.server.table))
             self.assertEqual(batch_exporter._row_privacy_mode(self.server.table[1]), "metadata_only")
 
+    def test_reimport_attribute_order_matches_upgrade_baseline_and_edits_append(self) -> None:
+        """Unchanged reimports match prior attribute serialization order; edits still append."""
+        import schema as schema_mod  # noqa: PLC0415
+        import state as state_mod  # noqa: PLC0415
+
+        for mode in ("full", "metadata_only"):
+            with self.subTest(case=f"unchanged_reimport_and_edit_{mode}"):
+                self._fresh()
+                self.server.reply_done = True
+                ev = f"ev-reimport-{mode}"
+                ts = "2026-12-01T08:00:00.000000Z"
+                base_attrs = {
+                    "model": "gemini-2.5-pro",
+                    "usage": {"prompt_tokens": 10},
+                    "source": "transcript",
+                }
+                # Pre-upgrade baseline serialization: transcript attributes first,
+                # followed by privacy_mode and writer metadata.
+                baseline_attrs_json = json.dumps(
+                    {
+                        "model": "gemini-2.5-pro",
+                        "usage": {"prompt_tokens": 10},
+                        "source": "transcript",
+                        "privacy_mode": mode,
+                        "writer": {
+                            "plugin": schema_mod.PLUGIN_NAME,
+                            "version": schema_mod.PLUGIN_VERSION,
+                            "mode": "import",
+                        },
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                baseline_row = {
+                    "timestamp": ts,
+                    "event_id": ev,
+                    "event_type": "LLM_RESPONSE",
+                    "agent": "demo-agent",
+                    "session_id": "sess-reimport",
+                    "invocation_id": "inv-reimport",
+                    "user_id": "u-reimport",
+                    "trace_id": "0" * 32,
+                    "span_id": "1" * 16,
+                    "parent_span_id": None,
+                    "content": (
+                        json.dumps({"text": "unchanged reply"}, ensure_ascii=False, separators=(",", ":"))
+                        if mode == "full"
+                        else json.dumps(
+                            {"text_bytes": len("unchanged reply".encode("utf-8"))},
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
+                    ),
+                    "content_parts": [],
+                    "attributes": baseline_attrs_json,
+                    "latency_ms": None,
+                    "status": "OK",
+                    "error_message": None,
+                    "is_truncated": False,
+                }
+                self._envelope(f"baseline_{mode}.json", [baseline_row])
+                first_res = self._run(force=True)
+                self.assertEqual(first_res.rows_already_loaded, 0)
+                self.assertEqual(len(self.server.table), 1)
+
+                # Unchanged reimport built by make_row must match baseline bytes and dedup.
+                rebuilt = schema_mod.make_row(
+                    event_type="LLM_RESPONSE",
+                    agent="demo-agent",
+                    session_id="sess-reimport",
+                    invocation_id="inv-reimport",
+                    user_id="u-reimport",
+                    trace_id="0" * 32,
+                    span_id="1" * 16,
+                    event_id=ev,
+                    timestamp=ts,
+                    content={"text": "unchanged reply"},
+                    attributes=base_attrs,
+                    privacy_mode=mode,
+                    writer_mode="import",
+                )
+                self.assertEqual(rebuilt["attributes"], baseline_attrs_json)
+                self.assertEqual(
+                    list(json.loads(rebuilt["attributes"]).keys()),
+                    ["model", "usage", "source", "privacy_mode", "writer"],
+                )
+                self._envelope(f"reimport_same_{mode}.json", [rebuilt])
+                reimport_res = self._run(force=True)
+                self.assertEqual(reimport_res.rows_already_loaded, 1)
+                self.assertEqual(len(self.server.table), 1)
+
+                # A genuine edit to the same event must still be appended.
+                edited = schema_mod.make_row(
+                    event_type="LLM_RESPONSE",
+                    agent="demo-agent",
+                    session_id="sess-reimport",
+                    invocation_id="inv-reimport",
+                    user_id="u-reimport",
+                    trace_id="0" * 32,
+                    span_id="1" * 16,
+                    event_id=ev,
+                    timestamp=ts,
+                    content={"text": "edited reply"},
+                    attributes={
+                        "model": "gemini-2.5-pro",
+                        "usage": {"prompt_tokens": 25},
+                        "source": "transcript",
+                    },
+                    privacy_mode=mode,
+                    writer_mode="import",
+                )
+                self._envelope(f"reimport_edit_{mode}.json", [edited])
+                edit_res = self._run(force=True)
+                self.assertEqual(edit_res.rows_already_loaded, 0)
+                self.assertEqual(len(self.server.table), 2)
+
+        with self.subTest(case="sanitize_outbox_preserves_order_when_fitting_and_marker_when_truncated"):
+            full_row = schema_mod.make_row(
+                event_type="LLM_RESPONSE",
+                agent="demo-agent",
+                session_id="sess-outbox",
+                event_id="ev-outbox-order",
+                timestamp="2026-12-01T08:00:00.000000Z",
+                content={"text": "secret body"},
+                attributes={"model": "gemini-2.5-pro", "usage": {"prompt_tokens": 10}},
+                privacy_mode="full",
+                writer_mode="import",
+            )
+            scrubbed = state_mod.sanitize_outbox_rows_for_privacy(
+                [dict(full_row)],
+                source_privacy_mode="full",
+                active_privacy_mode="metadata_only",
+                max_row_bytes=512 * 1024,
+            )[0]
+            self.assertEqual(
+                list(json.loads(scrubbed["attributes"]).keys()),
+                ["model", "usage", "privacy_mode", "writer"],
+            )
+            self.assertEqual(
+                json.loads(scrubbed["content"]),
+                {"text_bytes": len("secret body".encode("utf-8"))},
+            )
+            # Tight cap triggers truncation while still keeping top-level privacy_mode marker.
+            big_row = schema_mod.make_row(
+                event_type="LLM_RESPONSE",
+                agent="demo-agent",
+                session_id="sess-outbox",
+                event_id="ev-outbox-trunc",
+                timestamp="2026-12-01T08:00:00.000000Z",
+                content={"text": "secret body"},
+                attributes={f"metric_{i:03d}": i for i in range(60)},
+                privacy_mode="full",
+                writer_mode="import",
+            )
+            scrubbed_trunc = state_mod.sanitize_outbox_rows_for_privacy(
+                [dict(big_row)],
+                source_privacy_mode="full",
+                active_privacy_mode="metadata_only",
+                max_row_bytes=520,
+            )[0]
+            self.assertEqual(batch_exporter._row_privacy_mode(scrubbed_trunc), "metadata_only")
+            self.assertTrue(scrubbed_trunc["is_truncated"])
+
 
 if __name__ == "__main__":
     unittest.main()

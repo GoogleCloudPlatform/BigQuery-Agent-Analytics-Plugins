@@ -390,19 +390,14 @@ def make_row(
       else (cfg.max_row_bytes if cfg is not None else 512 * 1024)
   )
 
-  attrs_in: dict[str, Any] = {}
-  if isinstance(attributes, Mapping) and "privacy_mode" in attributes:
-    attrs_in["privacy_mode"] = attributes["privacy_mode"]
-  else:
-    attrs_in["privacy_mode"] = eff_privacy
-  if isinstance(attributes, Mapping):
-    for key, value in attributes.items():
-      if key != "privacy_mode":
-        attrs_in[key] = value
+  attrs_in: dict[str, Any] = (
+      dict(attributes) if isinstance(attributes, Mapping) else {}
+  )
   if cfg is not None:
     attrs_in.setdefault("agy_project", cfg.agy_project)
     if cfg.tags and "tags" not in attrs_in:
       attrs_in["tags"] = dict(cfg.tags)
+  attrs_in.setdefault("privacy_mode", eff_privacy)
   writer_meta = attrs_in.get("writer")
   if not isinstance(writer_meta, dict):
     attrs_in["writer"] = {

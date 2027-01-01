@@ -6007,13 +6007,8 @@ def sanitize_outbox_rows_for_privacy(
         else json.dumps(filtered_content, ensure_ascii=False, separators=(",", ":"))
     )
     row["content_parts"] = []
-    ordered_attrs: dict[str, Any] = {"privacy_mode": "metadata_only"}
-    if isinstance(filtered_attrs, dict):
-      for key, value in filtered_attrs.items():
-        if key != "privacy_mode":
-          ordered_attrs[key] = value
     row["attributes"] = json.dumps(
-        ordered_attrs,
+        filtered_attrs if isinstance(filtered_attrs, dict) else {},
         ensure_ascii=False,
         separators=(",", ":"),
     )
