@@ -1112,7 +1112,7 @@ def step_matches_tool_meta(
             and step_code == 0
             and meta_code != 0
             and not unnumbered_bleed
-            and (id_proven or proven_same_turn)
+            and proven_same_turn
         ):
           return False, ""
       elif meta_code != 0 and not step_failed:
@@ -1120,7 +1120,7 @@ def step_matches_tool_meta(
             allow_zero_exit_override
             and step_code in (None, 0)
             and not unnumbered_bleed
-            and (id_proven or proven_same_turn)
+            and proven_same_turn
         ):
           return False, ""
       if meta_code == 0 and step_failed:
@@ -1132,17 +1132,21 @@ def step_matches_tool_meta(
         # single compatible open-call step); accept when positively identified
         # in the same turn.
         if not (
-            (
-                step_code is None
-                or (allow_zero_exit_override and step_code == 0)
+            not unnumbered_bleed
+            and (
+                (step_code is None and (id_proven or proven_same_turn))
+                or (
+                    allow_zero_exit_override
+                    and step_code == 0
+                    and proven_same_turn
+                )
             )
-            and not unnumbered_bleed
-            and (id_proven or proven_same_turn)
         ):
           return False, ""
     elif meta_failed is False:
       if step_failed and eff_tool.lower() not in _COMMAND_TOOL_NAMES:
-        return False, ""
+        if not (not unnumbered_bleed and (id_proven or proven_same_turn)):
+          return False, ""
 
   structured = _structured_exit_code(step)
   has_cmd_proof = (
@@ -1205,6 +1209,111 @@ def step_matches_tool_meta(
   if unnumbered_bleed and not id_proven:
     return False, ""
   return True, ""
+
+
+def zero_exit_override_allowed(
+    step: Mapping[str, Any],
+    meta: Mapping[str, Any],
+    *,
+    trace_id: str = "",
+    planner_tool_calls: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    emitted_tool_steps: Collection[int] | None = None,
+    used_planner_slots: Mapping[str, Collection[int]] | None = None,
+    explicit_used_planner_slots: Mapping[str, Collection[int]] | None = None,
+) -> bool:
+  """Returns True when `meta` may override a contradicted exit_code==0 on `step`.
+
+  Allowed when backed by an open call (`opened=True`), or for a completion-only
+  callback with positive current-turn evidence and exactly one compatible
+  planned call with no conflicting ID or sibling call.
+  """
+  if not isinstance(meta, Mapping):
+    return False
+  if meta.get("opened") is True:
+    return True
+  if meta.get("unnumbered_bleed") is True:
+    return False
+  raw_ec = meta.get("exit_code")
+  meta_ec = (
+      raw_ec
+      if isinstance(raw_ec, int) and not isinstance(raw_ec, bool)
+      else None
+  )
+  if meta.get("failed") is not True and not (
+      meta_ec is not None and meta_ec != 0
+  ):
+    return False
+  raw_idx = step.get("step_index")
+  if not (
+      isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 0
+  ):
+    return False
+  step_idx = int(raw_idx)
+  explicit_name, step_call_id = _step_tool_identity(step)
+  stype = str(step.get("type") or "").strip().upper()
+  meta_tool = str(meta.get("tool_name") or "")
+  meta_id = str(meta.get("tool_call_id") or "")
+  if step_call_id and meta_id and step_call_id != meta_id:
+    return False
+  meta_trace = str(meta.get("trace_id") or "")
+  proven_same_turn = bool(meta_trace and trace_id and meta_trace == trace_id)
+  if not proven_same_turn:
+    return False
+  eff_hint = explicit_name or (meta_tool if meta_tool != "unknown" else "")
+  active_p_key, best_calls, slot_pos = _planner_slot_with_step_key(
+      step_idx,
+      planner_tool_calls,
+      emitted_tool_steps,
+      used_planner_slots=used_planner_slots,
+      call_id=step_call_id or meta_id,
+      tool_name=eff_hint,
+      step_type=stype,
+  )
+  if best_calls is None or not (0 <= slot_pos < len(best_calls)):
+    return False
+  slot = best_calls[slot_pos]
+  if not isinstance(slot, Mapping):
+    return False
+  slot_id = str(slot.get("id") or "")
+  if step_call_id and slot_id and slot_id != step_call_id:
+    return False
+  if meta_id and slot_id and slot_id != meta_id:
+    return False
+  if meta_id and isinstance(planner_tool_calls, Mapping):
+    for raw_pk, raw_calls in planner_tool_calls.items():
+      if not isinstance(raw_calls, Sequence):
+        continue
+      for idx_c, call_item in enumerate(raw_calls):
+        if raw_pk == active_p_key and idx_c == slot_pos:
+          continue
+        if (
+            isinstance(call_item, Mapping)
+            and str(call_item.get("id") or "") == meta_id
+        ):
+          return False
+  explicit_used_set: set[int] = set()
+  if active_p_key and isinstance(explicit_used_planner_slots, Mapping):
+    raw_exp = explicit_used_planner_slots.get(active_p_key)
+    if isinstance(raw_exp, Collection) and not isinstance(
+        raw_exp, (str, bytes, bytearray)
+    ):
+      explicit_used_set = {
+          int(u)
+          for u in raw_exp
+          if isinstance(u, int)
+          and not isinstance(u, bool)
+          and 0 <= u < len(best_calls)
+      }
+  compat_slots = [
+      i
+      for i, sl in enumerate(best_calls)
+      if i not in explicit_used_set
+      and isinstance(sl, Mapping)
+      and _slot_name_matches_hint(
+          str(sl.get("name") or ""), tool_name=eff_hint, step_type=stype
+      )
+  ]
+  return len(compat_slots) == 1 and compat_slots[0] == slot_pos
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -1652,7 +1761,71 @@ def steps_to_rows(
   def _mark_meta_reconciled_failed(meta_obj: dict[str, Any]) -> None:
     meta_obj["reconciled_failed"] = True
 
-  def _convert_step(step: Mapping[str, Any]) -> dict[str, Any] | None:
+  def _match_zero_exit_override_meta(
+      cand_step: Mapping[str, Any],
+      candidates: Sequence[tuple[int, Mapping[str, Any]]],
+      *,
+      step_index: int,
+      cur_step_pos: int,
+      t_id_val: str,
+  ) -> tuple[int, Mapping[str, Any], str] | None:
+    if not candidates:
+      return None
+    turn_lo = 0
+    for idx_u in range(cur_step_pos - 1, -1, -1):
+      s_u = steps[idx_u]
+      if isinstance(s_u, Mapping) and str(s_u.get("type") or "").upper() == "USER_INPUT":
+        turn_lo = idx_u + 1
+        break
+    turn_hi = len(steps)
+    for idx_u in range(cur_step_pos + 1, len(steps)):
+      s_u = steps[idx_u]
+      if isinstance(s_u, Mapping) and str(s_u.get("type") or "").upper() == "USER_INPUT":
+        turn_hi = idx_u
+        break
+    same_idx_steps = sum(
+        1
+        for s_other in steps[turn_lo:turn_hi]
+        if isinstance(s_other, Mapping)
+        and s_other.get("step_index") == step_index
+        and step_is_tool_step(s_other)
+    )
+    if same_idx_steps != 1:
+      return None
+    matches: list[tuple[int, Mapping[str, Any], str]] = []
+    for c_idx, cand in candidates:
+      z_ok, z_slot = step_matches_tool_meta(
+          cand_step,
+          cand,
+          trace_id=t_id_val,
+          planner_tool_calls=eff_planner_calls,
+          emitted_tool_steps=eff_emitted_tools,
+          used_planner_slots=eff_used_slots,
+          explicit_used_planner_slots=eff_explicit_used_slots,
+          allow_zero_exit_override=True,
+      )
+      if z_ok:
+        matches.append((c_idx, cand, z_slot))
+    if len(matches) != 1:
+      return None
+    only_idx, only_cand, z_slot = matches[0]
+    if only_cand.get("failed") is not True:
+      return None
+    if not zero_exit_override_allowed(
+        cand_step,
+        only_cand,
+        trace_id=t_id_val,
+        planner_tool_calls=eff_planner_calls,
+        emitted_tool_steps=eff_emitted_tools,
+        used_planner_slots=eff_used_slots,
+        explicit_used_planner_slots=eff_explicit_used_slots,
+    ):
+      return None
+    return only_idx, only_cand, z_slot
+
+  def _convert_step(
+      step: Mapping[str, Any], cur_step_pos: int = 0
+  ) -> dict[str, Any] | None:
     step_idx = step.get("step_index")
     has_int_idx = isinstance(step_idx, int) and not isinstance(step_idx, bool)
     allow_tool_reuse = False
@@ -1669,7 +1842,8 @@ def steps_to_rows(
               if trace_id is not None and invocation_id is not None
               else cur_trace_id
           )
-          for _, cand in _unconsumed_meta_candidates(str(step_idx)):
+          unconsumed_peek = _unconsumed_meta_candidates(str(step_idx))
+          for _, cand in unconsumed_peek:
             c_ok, _ = step_matches_tool_meta(
                 step,
                 cand,
@@ -1682,6 +1856,14 @@ def steps_to_rows(
             if c_ok:
               allow_tool_reuse = True
               break
+          if not allow_tool_reuse and _match_zero_exit_override_meta(
+              step,
+              unconsumed_peek,
+              step_index=step_idx,
+              cur_step_pos=cur_step_pos,
+              t_id_val=t_id_peek,
+          ) is not None:
+            allow_tool_reuse = True
       if not allow_tool_reuse:
         return None
     elif (
@@ -1701,7 +1883,8 @@ def steps_to_rows(
             if trace_id is not None and invocation_id is not None
             else cur_trace_id
         )
-        for _, cand in _unconsumed_meta_candidates(str(step_idx)):
+        unconsumed_peek2 = _unconsumed_meta_candidates(str(step_idx))
+        for _, cand in unconsumed_peek2:
           c_ok, _ = step_matches_tool_meta(
               step,
               cand,
@@ -1714,6 +1897,14 @@ def steps_to_rows(
           if c_ok:
             allow_tool_reuse = True
             break
+        if not allow_tool_reuse and _match_zero_exit_override_meta(
+            step,
+            unconsumed_peek2,
+            step_index=step_idx,
+            cur_step_pos=cur_step_pos,
+            t_id_val=t_id_peek,
+        ) is not None:
+          allow_tool_reuse = True
 
     stype = str(step.get("type") or "").upper()
     sstatus = str(step.get("status") or "").upper()
@@ -2123,31 +2314,16 @@ def steps_to_rows(
           _, matched_cand_idx, meta, matched_slot_name = max(
               scored_meta_cands, key=lambda x: x[0]
           )
-        elif len(unconsumed_candidates) == 1 and has_int_idx:
-          only_idx, only_cand = unconsumed_candidates[0]
-          if only_cand.get("opened") is True and only_cand.get("failed") is True:
-            same_idx_steps = sum(
-                1
-                for s_other in steps
-                if isinstance(s_other, Mapping)
-                and s_other.get("step_index") == step_idx
-                and step_is_tool_step(s_other)
-            )
-            if same_idx_steps == 1:
-              z_ok, z_slot = step_matches_tool_meta(
-                  step,
-                  only_cand,
-                  trace_id=t_id,
-                  planner_tool_calls=eff_planner_calls,
-                  emitted_tool_steps=eff_emitted_tools,
-                  used_planner_slots=eff_used_slots,
-                  explicit_used_planner_slots=eff_explicit_used_slots,
-                  allow_zero_exit_override=True,
-              )
-              if z_ok:
-                matched_cand_idx = only_idx
-                meta = only_cand
-                matched_slot_name = z_slot
+        elif unconsumed_candidates and has_int_idx:
+          z_matched = _match_zero_exit_override_meta(
+              step,
+              unconsumed_candidates,
+              step_index=step_idx,
+              cur_step_pos=cur_step_pos,
+              t_id_val=t_id,
+          )
+          if z_matched is not None:
+            matched_cand_idx, meta, matched_slot_name = z_matched
       meta_raw = (
           unconsumed_candidates[-1][1] if unconsumed_candidates else None
       )
@@ -2462,7 +2638,7 @@ def steps_to_rows(
       stop_pos = step_pos
       break
     try:
-      row = _convert_step(step)
+      row = _convert_step(step, step_pos)
     except Exception:
       # Never let one malformed step poison-pill subsequent steps or cursor. Its
       # changes made before the error stand, as they do without a budget.

@@ -73849,6 +73849,378 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
     self.assertEqual(len({r_turn1[0]["event_id"], r_turn2[0]["event_id"], r_turn3[0]["event_id"]}), 3)
     self.assertEqual(len({r_turn1[0]["span_id"], r_turn2[0]["span_id"], r_turn3[0]["span_id"]}), 3)
 
+  def test_scrubbed_empty_hook_error_reconciles_non_command_error_in_same_turn(
+      self,
+  ) -> None:
+    """Empty hook error on a same-turn non-command call reconciles an ERROR transcript step."""
+    env, tfile, _ = self._make_env("scrubbed_non_cmd_err")
+    common = {
+        "conversationId": "conv-scrubbed-non-cmd",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+    captured: list[dict[str, object]] = []
+    clock = [100_000]
+    with mock.patch.object(
+        hook_entrypoint, "_now_ms", side_effect=lambda: clock[0]
+    ):
+      hook_entrypoint.handle_hook(
+          "BeforeAgent",
+          {**common, "prompt": "read missing file"},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      clock[0] += 50
+      hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {
+              **common,
+              "stepIdx": 2,
+              "toolCall": {"name": "read_file", "id": "call-rf-err"},
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      self._append(
+          tfile,
+          {
+              "step_index": 2,
+              "type": "VIEW_FILE",
+              "tool_name": "read_file",
+              "status": "ERROR",
+              "error": "ENOENT: file not found",
+              "content": "",
+          },
+      )
+      clock[0] += 120
+      hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              **common,
+              "stepIdx": 2,
+              "toolCall": {"name": "read_file", "id": "call-rf-err"},
+              "error": "",
+              "result": "",
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+    tcs = [r for r in captured if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs), 1)
+    attrs = json.loads(str(tcs[0]["attributes"]))
+    self.assertEqual(tcs[0]["status"], "ERROR")
+    self.assertEqual(attrs.get("tool_call_id"), "call-rf-err")
+    self.assertNotIn("transcript_pending", attrs)
+    self.assertIsNotNone(tcs[0].get("latency_ms"))
+
+    # Negative controls: wrong turn or unnumbered_bleed still rejects ERROR step.
+    err_step = {
+        "step_index": 2,
+        "type": "VIEW_FILE",
+        "tool_name": "read_file",
+        "status": "ERROR",
+        "error": "ENOENT",
+        "created_at": "1970-01-01T00:01:40Z",
+    }
+    wrong_turn, _ = transcript.step_matches_tool_meta(
+        err_step,
+        {
+            "tool_name": "read_file",
+            "tool_call_id": "call-rf-err",
+            "trace_id": "trace-old",
+            "ended_ms": 100_500,
+            "failed": False,
+        },
+        trace_id="trace-new",
+    )
+    self.assertFalse(wrong_turn)
+    bleed_ok, _ = transcript.step_matches_tool_meta(
+        err_step,
+        {
+            "tool_name": "read_file",
+            "tool_call_id": "call-rf-err",
+            "trace_id": "trace-same",
+            "failed": False,
+            "unnumbered_bleed": True,
+        },
+        trace_id="trace-same",
+    )
+    self.assertFalse(bleed_ok)
+
+  def test_unrelated_stopped_turn_provisional_does_not_block_later_timeout_override(
+      self,
+  ) -> None:
+    """An older stopped-turn provisional read_file never vetoes a later run_command timeout."""
+    env, tfile, _ = self._make_env("old_provisional_timeout")
+    common = {
+        "conversationId": "conv-old-prov-timeout",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {**common, **kw},
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    clock = [100_000]
+    with mock.patch.object(
+        hook_entrypoint, "_now_ms", side_effect=lambda: clock[0]
+    ):
+      fire("BeforeAgent", prompt="turn 1 read")
+      clock[0] += 100
+      fire("PreToolUse", stepIdx=5, toolCall={"name": "read_file", "id": "rf-1"})
+      clock[0] += 100
+      fire(
+          "PostToolUse",
+          stepIdx=5,
+          toolCall={"name": "read_file", "id": "rf-1"},
+          result="ok",
+      )
+      clock[0] += 100
+      fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+      clock[0] += 5_000
+      fire("BeforeAgent", prompt="turn 2 cmd")
+      clock[0] += 100
+      fire("PreToolUse", stepIdx=5, toolCall={"name": "run_command", "id": "cmd-2"})
+      self._append(
+          tfile,
+          {
+              "step_index": 5,
+              "type": "GENERIC",
+              "status": "DONE",
+              "created_at": "1970-01-01T00:01:45Z",
+              "exit_code": 0,
+              "content": "partial before timeout",
+          },
+      )
+      clock[0] += 200
+      rows_t2 = fire(
+          "PostToolUse",
+          stepIdx=5,
+          toolCall={"name": "run_command", "id": "cmd-2"},
+          error="Command timed out",
+          result="",
+      )
+    tc_t2 = [r for r in rows_t2 if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tc_t2), 1)
+    attrs_t2 = json.loads(str(tc_t2[0]["attributes"]))
+    self.assertEqual(tc_t2[0]["status"], "ERROR")
+    self.assertNotIn("transcript_pending", attrs_t2)
+    self.assertNotIn("exit_code", attrs_t2)
+
+    # Deferred reconciliation ignores unrelated stopped-turn queue entries.
+    cfg = config.ResolvedConfig(
+        enabled=True,
+        agy_project="deferred-old-prov",
+        gcp_project="gcp-demo",
+        dataset="agent_analytics",
+        user_id="devuser",
+    )
+    rec_rows = transcript.steps_to_rows(
+        [
+            {
+                "step_index": 5,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "1970-01-01T00:01:45Z",
+                "exit_code": 0,
+                "content": "partial",
+            }
+        ],
+        cfg,
+        "conv-deferred-old-prov",
+        invocation_id="conv-deferred-old-prov:inv-2",
+        trace_id="trace-2",
+        parent_span_id="1234567812345678",
+        step_tool_meta={
+            "5": {
+                "tool_name": "run_command",
+                "tool_call_id": "cmd-2",
+                "span_id": "sp-cmd2",
+                "trace_id": "trace-2",
+                "opened": True,
+                "failed": True,
+                "turn_ms": 105_000,
+            }
+        },
+        step_tool_meta_queue={
+            "5": [
+                {
+                    "tool_name": "read_file",
+                    "tool_call_id": "rf-1",
+                    "span_id": "sp-rf1",
+                    "trace_id": "trace-1",
+                    "opened": True,
+                    "ended_ms": 100_200,
+                    "turn_ms": 100_000,
+                }
+            ]
+        },
+    )
+    self.assertEqual(len(rec_rows), 1)
+    self.assertEqual(rec_rows[0]["status"], "ERROR")
+    self.assertEqual(rec_rows[0]["span_id"], "sp-cmd2")
+    self.assertNotIn("exit_code", json.loads(str(rec_rows[0]["attributes"])))
+
+    # Negative control: same-turn competing run_command still blocks override.
+    rec_comp = transcript.steps_to_rows(
+        [
+            {
+                "step_index": 5,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "1970-01-01T00:01:45Z",
+                "exit_code": 0,
+                "content": "partial",
+            }
+        ],
+        cfg,
+        "conv-deferred-same-turn-comp",
+        invocation_id="conv-deferred-same-turn-comp:inv-2",
+        trace_id="trace-2",
+        parent_span_id="1234567812345678",
+        step_tool_meta={
+            "5": {
+                "tool_name": "run_command",
+                "tool_call_id": "cmd-2",
+                "span_id": "sp-cmd2",
+                "trace_id": "trace-2",
+                "opened": True,
+                "failed": True,
+                "turn_ms": 105_000,
+            }
+        },
+        step_tool_meta_queue={
+            "5": [
+                {
+                    "tool_name": "run_command",
+                    "tool_call_id": "cmd-1",
+                    "span_id": "sp-cmd1",
+                    "trace_id": "trace-2",
+                    "opened": True,
+                    "failed": True,
+                    "turn_ms": 105_000,
+                }
+            ]
+        },
+    )
+    self.assertEqual(len(rec_comp), 1)
+    self.assertEqual(rec_comp[0]["status"], "OK")
+    self.assertNotEqual(rec_comp[0]["span_id"], "sp-cmd2")
+
+  def test_completion_only_timeout_overrides_zero_exit_only_when_unambiguous(
+      self,
+  ) -> None:
+    """Completion-only timeout overrides exit_code=0 only with one compatible planned call."""
+    env, tfile, _ = self._make_env("completion_only_timeout")
+    common = {
+        "conversationId": "conv-comp-only-timeout",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {**common, **kw},
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    clock = [100_000]
+    with mock.patch.object(
+        hook_entrypoint, "_now_ms", side_effect=lambda: clock[0]
+    ):
+      fire("BeforeAgent", prompt="single cmd no pretool")
+      self._append(
+          tfile,
+          {
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "created_at": "1970-01-01T00:01:40Z",
+              "tool_calls": [{"name": "run_command"}],
+          },
+      )
+      self._append(
+          tfile,
+          {
+              "step_index": 2,
+              "type": "GENERIC",
+              "status": "DONE",
+              "created_at": "1970-01-01T00:01:41Z",
+              "exit_code": 0,
+              "content": "partial before timeout",
+          },
+      )
+      clock[0] += 1_500
+      rows = fire(
+          "PostToolUse",
+          stepIdx=2,
+          toolCall={"name": "run_command", "id": "call-only"},
+          error="Command timed out",
+          result="",
+      )
+    tcs = [r for r in rows if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs), 1)
+    attrs = json.loads(str(tcs[0]["attributes"]))
+    self.assertEqual(tcs[0]["status"], "ERROR")
+    self.assertNotIn("transcript_pending", attrs)
+    self.assertNotIn("exit_code", attrs)
+
+    # Negative controls: two sibling planned commands, conflicting ID, or missing planner call.
+    step_z = {
+        "step_index": 2,
+        "type": "GENERIC",
+        "status": "DONE",
+        "created_at": "1970-01-01T00:01:41Z",
+        "exit_code": 0,
+    }
+    comp_meta = {
+        "tool_name": "run_command",
+        "tool_call_id": "call-a",
+        "trace_id": "t1",
+        "failed": True,
+    }
+    self.assertFalse(
+        transcript.zero_exit_override_allowed(
+            step_z,
+            comp_meta,
+            trace_id="t1",
+            planner_tool_calls={
+                "1": [
+                    {"name": "run_command", "id": "call-a"},
+                    {"name": "run_command", "id": "call-b"},
+                ]
+            },
+        )
+    )
+    self.assertFalse(
+        transcript.zero_exit_override_allowed(
+            step_z,
+            comp_meta,
+            trace_id="t1",
+            planner_tool_calls={"1": [{"name": "run_command", "id": "call-other"}]},
+        )
+    )
+    self.assertFalse(
+        transcript.zero_exit_override_allowed(
+            step_z,
+            comp_meta,
+            trace_id="t1",
+            planner_tool_calls={},
+        )
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

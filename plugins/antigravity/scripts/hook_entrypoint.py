@@ -2574,24 +2574,6 @@ def _pop_tool_span_entry(
   return None
 
 
-def _has_open_span_for_step(
-    spans: Mapping[str, Any],
-    step_idx: int,
-    *,
-    trace_id: str = "",
-) -> bool:
-  for entry in spans.values():
-    if not isinstance(entry, Mapping):
-      continue
-    if entry.get("step_idx") != step_idx:
-      continue
-    entry_trace = str(entry.get("trace_id") or "")
-    if trace_id and entry_trace and entry_trace != trace_id:
-      continue
-    return True
-  return False
-
-
 def _mark_unnumbered_bleed(
     step_tool_meta: dict[str, Any],
     tool_call_id: str,
@@ -12574,41 +12556,96 @@ def handle_hook(
 
         if (
             not matching_cands
-            and isinstance(span_entry, Mapping)
             and hook_failed_pt
             and cand_positions
         ):
-          competing_unrec_pt = [
-              c
-              for c in transcript_mod._step_meta_candidates(
-                  step_tool_meta, step_tool_meta_queue, s_key_pt
-              )
-              if _meta_entry_is_unreconciled(c, reconciled_tool_spans)
-              and c is not meta_entry
-              and not (tool_span and str(c.get("span_id") or "") == tool_span)
-          ]
-          has_other_open_pt = _has_open_span_for_step(
-              open_spans, step_idx, trace_id=trace_id
-          )
-          if not competing_unrec_pt and not has_other_open_pt:
-            zero_exit_cands: list[tuple[int, int, str]] = []
-            for pos_idx, cand_pos in enumerate(cand_positions):
-              c_planner, c_emitted, c_used, c_explicit_used = cand_batch_states[
-                  cand_pos
-              ]
-              z_match, z_slot = transcript_mod.step_matches_tool_meta(
-                  new_steps[cand_pos],
-                  meta_entry,
+          zero_exit_cands: list[tuple[int, int, str]] = []
+          for pos_idx, cand_pos in enumerate(cand_positions):
+            c_planner, c_emitted, c_used, c_explicit_used = cand_batch_states[
+                cand_pos
+            ]
+            if not (
+                isinstance(span_entry, Mapping)
+                or transcript_mod.zero_exit_override_allowed(
+                    new_steps[cand_pos],
+                    meta_entry,
+                    trace_id=trace_id,
+                    planner_tool_calls=c_planner,
+                    emitted_tool_steps=c_emitted,
+                    used_planner_slots=c_used,
+                    explicit_used_planner_slots=c_explicit_used,
+                )
+            ):
+              continue
+            z_match, z_slot = transcript_mod.step_matches_tool_meta(
+                new_steps[cand_pos],
+                meta_entry,
+                trace_id=trace_id,
+                planner_tool_calls=c_planner,
+                emitted_tool_steps=c_emitted,
+                used_planner_slots=c_used,
+                explicit_used_planner_slots=c_explicit_used,
+                allow_zero_exit_override=True,
+            )
+            if z_match:
+              zero_exit_cands.append((pos_idx, cand_pos, z_slot))
+          if len(zero_exit_cands) == 1:
+            _, z_pos, _ = zero_exit_cands[0]
+            z_step = new_steps[z_pos]
+            z_planner, z_emitted, z_used, z_exp_used = cand_batch_states[z_pos]
+            has_competing_pt = False
+            for c_other in transcript_mod._step_meta_candidates(
+                step_tool_meta, step_tool_meta_queue, s_key_pt
+            ):
+              if (
+                  not _meta_entry_is_unreconciled(c_other, reconciled_tool_spans)
+                  or c_other is meta_entry
+                  or (tool_span and str(c_other.get("span_id") or "") == tool_span)
+              ):
+                continue
+              other_ok, _ = transcript_mod.step_matches_tool_meta(
+                  z_step,
+                  c_other,
                   trace_id=trace_id,
-                  planner_tool_calls=c_planner,
-                  emitted_tool_steps=c_emitted,
-                  used_planner_slots=c_used,
-                  explicit_used_planner_slots=c_explicit_used,
+                  planner_tool_calls=z_planner,
+                  emitted_tool_steps=z_emitted,
+                  used_planner_slots=z_used,
+                  explicit_used_planner_slots=z_exp_used,
                   allow_zero_exit_override=True,
               )
-              if z_match:
-                zero_exit_cands.append((pos_idx, cand_pos, z_slot))
-            if len(zero_exit_cands) == 1:
+              if other_ok:
+                has_competing_pt = True
+                break
+            if not has_competing_pt:
+              for oe in open_spans.values():
+                if not isinstance(oe, Mapping) or oe.get("step_idx") != step_idx:
+                  continue
+                oe_span = str(oe.get("span_id") or "")
+                if tool_span and oe_span == tool_span:
+                  continue
+                oe_meta: dict[str, Any] = {
+                    "tool_name": str(oe.get("name") or ""),
+                    "tool_call_id": str(oe.get("tool_call_id") or ""),
+                    "trace_id": str(oe.get("trace_id") or ""),
+                    "opened": True,
+                }
+                oe_turn_ms = oe.get("turn_ms")
+                if isinstance(oe_turn_ms, int) and not isinstance(oe_turn_ms, bool):
+                  oe_meta["turn_ms"] = oe_turn_ms
+                oe_ok, _ = transcript_mod.step_matches_tool_meta(
+                    z_step,
+                    oe_meta,
+                    trace_id=trace_id,
+                    planner_tool_calls=z_planner,
+                    emitted_tool_steps=z_emitted,
+                    used_planner_slots=z_used,
+                    explicit_used_planner_slots=z_exp_used,
+                    allow_zero_exit_override=True,
+                )
+                if oe_ok:
+                  has_competing_pt = True
+                  break
+            if not has_competing_pt:
               matching_cands = zero_exit_cands
 
         chosen_cand: tuple[int, int, str] | None = None
@@ -12688,6 +12725,31 @@ def handle_hook(
                     soft_reserved_for_unended.add(cand_pos)
                   else:
                     reserved_for_older.add(cand_pos)
+                  break
+
+          older_competing_for_cand: set[int] = set()
+          if older_unrec_pt:
+            for cand_pos in {item[1] for item in matching_cands}:
+              cand_step_o = new_steps[cand_pos]
+              _, cand_cid_o = transcript_mod._step_tool_identity(cand_step_o)
+              if cand_cid_o and tool_call_id and cand_cid_o == tool_call_id:
+                continue
+              c_planner_o, c_emitted_o, c_used_o, c_exp_o = cand_batch_states[
+                  cand_pos
+              ]
+              for old_c in older_unrec_pt:
+                old_comp_ok, _ = transcript_mod.step_matches_tool_meta(
+                    cand_step_o,
+                    old_c,
+                    trace_id=trace_id,
+                    planner_tool_calls=c_planner_o,
+                    emitted_tool_steps=c_emitted_o,
+                    used_planner_slots=c_used_o,
+                    explicit_used_planner_slots=c_exp_o,
+                    allow_zero_exit_override=True,
+                )
+                if old_comp_ok:
+                  older_competing_for_cand.add(cand_pos)
                   break
 
           has_hook_signal = (
@@ -12775,7 +12837,7 @@ def handle_hook(
                       and cand_s[0][3] == 0
                   )
                   or (
-                      bool(older_unrec_pt)
+                      cand_s[1][1] in older_competing_for_cand
                       and cand_s[0][0] == 0
                       and (
                           cand_s[0][1] < 0
