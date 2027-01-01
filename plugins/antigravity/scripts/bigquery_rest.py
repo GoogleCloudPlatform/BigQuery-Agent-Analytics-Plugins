@@ -870,6 +870,11 @@ def _diag_quotes_pair_up(
         ):
             last = _diag_last_empty_string(text, pos, opened)
             if last > pos:
+                step_pos = pos
+                while step_pos < last:
+                    step_pos += 2 if text[step_pos] == "'" else 2 * unit
+                    if step_pos < last:
+                        path.append((step_pos, unit, opened, raw))
                 pos = last
                 continue
         start = _diag_next_string(text, pos, unit, opened)
@@ -1311,6 +1316,17 @@ def _diag_end_after_openers(
     return _diag_end_with_open_string(text, lo, end, opened, memo, is_flag=is_flag)
 
 
+_DIAG_B64_TAIL_RE = re.compile(
+    r"[^\s|&;()<>,'\"}\\\[\]]*(?:\Z|[|&;()<>,}\]]"
+    r"|[ \t]+(?:[|&;()<>]|--|[\w.-]{1,64}[=:]))"
+)
+_DIAG_B64_JSON_TAIL_RE = re.compile(
+    r"[^\s|&;()<>,'\"}\\\[\]]*(?:\Z|[|&;()<>,}\]]|\"(?=[,}\]]|\Z)"
+    r"|[ \t]+(?:[|&;()<>]|--|[\w.-]{1,64}[=:]))"
+)
+_DIAG_B64_PREFIX_STOP_CHARS = frozenset("'\"\\;|&,()[]{}<>`")
+
+
 def _diag_next_entry(
     text: str,
     lo: int,
@@ -1454,34 +1470,27 @@ def _diag_next_entry(
         not (secret and outer)
         and text[key_end:key_pos] == "="
         and end > lo
-        and all(ch in "+/" for ch in text[end:i])
-        and all(ch.isalnum() or ch in "+/" for ch in text[lo:end])
+        and text[i - 1] in "+/"
+        and all(
+            not ch.isspace() and ch not in _DIAG_B64_PREFIX_STOP_CHARS
+            for ch in text[lo:i]
+        )
         and (
-            not closed
-            or tells is False
-            or _DIAG_AFTER_STRING_RE.match(text, string_end) is None
+            not secret
             or (
-                string_end > stop + 2
-                and (
-                    text[string_end : string_end + 1] == text[stop]
-                    or text[string_end - 2].isspace()
-                )
+                _DIAG_B64_JSON_TAIL_RE
+                if (text[stop] != '"' or run > 0)
+                else _DIAG_B64_TAIL_RE
+            ).match(
+                text,
+                stop + 1,
+                len(text) if (closed or string_end == -1) else string_end,
             )
-            or (
-                (not run or text[stop] == '"')
-                and _diag_quotes_pair_up(
-                    text,
-                    stop + 1,
-                    1 << opened.bit_length(),
-                    opened,
-                    False,
-                    memo,
-                )
-            )
+            is not None
         )
     ):
-        # Padded Base64 inside quotes (`'ab+cde0='xy`, `'ab+token='xy`) is not a
-        # new key=value entry.
+        # Padded Base64/token values inside quotes (`'ab+cde0='xy`,
+        # `'ab+token='xy`) are not a new key=value entry.
         return None
     if secret and not outer:
         # No string ends right before a word.
@@ -1686,15 +1695,16 @@ def _diag_open_levels(text: str, levels: list[int], target: int) -> int:
 
 # The space between two parts of JSON, also when the JSON is a string itself.
 _DIAG_JSON_SPACE = r"(?:\s|\\+[nrt])*"
+_DIAG_JSON_NUM = r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
 # The quote that ends a string of JSON, and what comes after it.
 _DIAG_JSON_STRING_END_RE = re.compile(
     rf'"{_DIAG_JSON_SPACE}(?:[}}\]](?={_DIAG_JSON_SPACE}(?:[,}}\]]|\\*"|\Z)'
     r"|[ \t]*[\r\n])"
     rf'|,{_DIAG_JSON_SPACE}(?:\\*"|[{{\[]'
-    rf"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+    rf"|(?:{_DIAG_JSON_NUM}|true|false|null)"
     rf'(?={_DIAG_JSON_SPACE}(?:[}}\]](?:{_DIAG_JSON_SPACE}(?:[,}}\]]|\Z)|[ \t]*[\r\n]|{_DIAG_JSON_SPACE}(\\*)(?="))'
-    rf'|,(?={_DIAG_JSON_SPACE}(?:\\*"|[{{\[]|-?[0-9]|true\b|false\b|null\b))|\Z))'
-    rf'|true\b|false\b|null\b)|\Z)'
+    rf'|,(?={_DIAG_JSON_SPACE}(?:\\*"|[{{\[]|(?:{_DIAG_JSON_NUM}|true|false|null)'
+    rf"(?={_DIAG_JSON_SPACE}(?:[,}}\]]|\Z)|[ \t]*[\r\n])))|\Z)))|\Z)"
 )
 _DIAG_CUT_JSON_NUM_END_RE = re.compile(
     rf'"{_DIAG_JSON_SPACE},{_DIAG_JSON_SPACE}'
@@ -3540,31 +3550,49 @@ def _diag_is_sensitive_list_flag(name: str) -> bool:
     return res
 
 
-def _diag_list_dq_chunk_state(
+_DIAG_AFTER_PUNCT_STRAY_RE = re.compile(
+    r"[,)\]}](?:[\s)\]}]|\\+[rnt]|\Z)|;(?:[\s]|\\+[rnt]|\Z)"
+    r"|[ \t]+(?:[\w.-]{1,64}[=:]|--)"
+)
+
+
+def _diag_list_chunk_state(
     text: str,
     quote_at: int,
-    opened: int,
-    dq_close_cache: dict[tuple[int, int], tuple[int, int, bool, bool]],
+    quote: str,
+    run: int,
+    unit: int,
+    inner_opened: int,
+    chunk_close_cache: dict[tuple[str, int, int, int], tuple[int, int, bool, bool]],
 ) -> tuple[bool, bool]:
-    """Returns `(closed, clean)` for a double-quoted continuation chunk at `quote_at`:
+    """Returns `(closed, clean)` for a quoted continuation chunk at `quote_at`:
     whether a matching quote closes it before a valid post-string delimiter, and whether
     that close avoids trailing a delimited secret key. This is
-    sanitize._list_dq_chunk_state."""
-    run = _diag_leading_backslashes(text, quote_at)
-    unit = run + 1
-    inner_opened = opened & run
-    cache_key = (unit, inner_opened)
-    cached = dq_close_cache.get(cache_key)
+    sanitize._list_chunk_state."""
+    cache_key = (quote, run, unit, inner_opened)
+    cached = chunk_close_cache.get(cache_key)
     if cached is not None and cached[0] <= quote_at < cached[1]:
         return cached[2], cached[3]
     end = quote_at + 1
     closed = True
     has_delimited_key = False
     while closed:
-        end, closed = _diag_string_end(text, end, unit, inner_opened, False)
-        if not closed:
-            break
-        key_info = _diag_key_before_value(text, quote_at + 1, end - unit)
+        if quote == "'" and run:
+            end, closed = _diag_escaped_quote_end(
+                text, end, run, unit, inner_opened
+            )
+            if not closed:
+                break
+        else:
+            end, closed = _diag_string_end(text, end, unit, inner_opened, False)
+            if not closed:
+                break
+            if _diag_leading_backslashes(text, end - 1) > (
+                unit - 1 if quote == '"' else run
+            ):
+                continue
+        content_end = end - unit if quote == '"' else end - 1 - run
+        key_info = _diag_key_before_value(text, quote_at + 1, content_end)
         if (
             key_info is not None
             and key_info[0] > quote_at + 1
@@ -3575,14 +3603,28 @@ def _diag_list_dq_chunk_state(
             break
         if _DIAG_AFTER_STRING_RE.match(text, end) is not None:
             break
-        if end - unit <= quote_at + 1 or not _diag_is_word_char(
-            text, end - unit - 1
+        if content_end <= quote_at + 1 or not _diag_is_word_char(
+            text, content_end - 1
         ):
             has_delimited_key = True
-            break
-    clean = closed and not has_delimited_key
+        break
     limit = end - 1 if closed else end
-    dq_close_cache[cache_key] = (quote_at, limit, closed, clean)
+    if not closed:
+        red_at = text.find("[REDACTED]", quote_at + 1)
+        while red_at != -1:
+            key_info = _diag_key_before_value(text, quote_at + 1, red_at)
+            if (
+                key_info is not None
+                and key_info[0] > quote_at + 1
+                and text[key_info[0] - 1] in " \t,;(&|"
+                and _diag_is_sensitive_list_flag(text[key_info[0] : key_info[1]])
+            ):
+                has_delimited_key = True
+                limit = key_info[0]
+                break
+            red_at = text.find("[REDACTED]", red_at + 10)
+    clean = not has_delimited_key
+    chunk_close_cache[cache_key] = (quote_at, limit, closed, clean)
     return closed, clean
 
 
@@ -3599,7 +3641,7 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
     memo: dict[Any, Any] = {}
     pair_memo: dict[tuple[int, int, int, bool], bool] = {}
     end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]] = {}
-    dq_close_cache: dict[tuple[int, int], tuple[int, int, bool, bool]] = {}
+    chunk_close_cache: dict[tuple[str, int, int, int], tuple[int, int, bool, bool]] = {}
     cont_cache: dict[int, tuple[int, int, bool]] = {}
     pos = 0
     while (m := _DIAG_LIST_FLAG_RE.search(text, pos)) is not None:
@@ -3635,22 +3677,24 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                 if cached_cont is None:
                     next_start = _DIAG_LINE_GAP_RE.match(text, end).end()
                     next_quote_at = _diag_backslashes_end(text, next_start)
-                    ends_json = (
+                    raw_ends_json = (
                         text[next_quote_at : next_quote_at + 1] == '"'
                         and _diag_match_json_string_end(text, next_quote_at)
                         is not None
                     )
-                    cached_cont = (next_start, next_quote_at, ends_json)
+                    cached_cont = (next_start, next_quote_at, raw_ends_json)
                     cont_cache[end] = cached_cont
-                next_start, next_quote_at, ends_json = cached_cont
+                next_start, next_quote_at, raw_ends_json = cached_cont
                 next_run = next_quote_at - next_start
-                is_stray_dq = False
-                if text[next_quote_at : next_quote_at + 1] == '"' and not ends_json:
-                    same_dq = first == '"' and next_run == first_run
-                    if opened & (next_run + 1):
+                next_q = text[next_quote_at : next_quote_at + 1]
+                same_dq = first == '"' and next_q == '"' and next_run == first_run
+                ends_json = raw_ends_json and not (same_dq and next_start > end)
+                is_stray_quote = False
+                if not ends_json:
+                    if next_q == '"' and (opened & (next_run + 1)):
                         if not _diag_is_word_char(text, next_quote_at + 1):
                             if not same_dq:
-                                is_stray_dq = True
+                                is_stray_quote = True
                             elif _diag_quotes_pair_up(
                                 text,
                                 next_quote_at + 1,
@@ -3659,46 +3703,98 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                                 False,
                                 pair_memo,
                             ):
-                                is_stray_dq = True
-                            else:
-                                _, chunk_clean = _diag_list_dq_chunk_state(
-                                    text, next_quote_at, around, dq_close_cache
+                                is_stray_quote = True
+                            elif (
+                                _DIAG_AFTER_STRING_RE.match(text, next_quote_at + 1)
+                                is not None
+                            ):
+                                chunk_closed, chunk_clean = _diag_list_chunk_state(
+                                    text,
+                                    next_quote_at,
+                                    '"',
+                                    next_run,
+                                    next_run + 1,
+                                    around & next_run,
+                                    chunk_close_cache,
                                 )
-                                is_stray_dq = not chunk_clean
-                    elif same_dq and not _diag_is_word_char(text, next_quote_at + 1):
-                        chunk_closed, chunk_clean = _diag_list_dq_chunk_state(
-                            text, next_quote_at, around, dq_close_cache
+                                is_stray_quote = not chunk_clean or (
+                                    not chunk_closed
+                                    and _DIAG_AFTER_PUNCT_STRAY_RE.match(
+                                        text, next_quote_at + 1
+                                    )
+                                    is not None
+                                )
+                    elif (
+                        next_q in ("'", '"')
+                        and next_start == end
+                        and _DIAG_AFTER_STRING_RE.match(text, next_quote_at + 1)
+                        is not None
+                    ):
+                        q_opened = (around & next_run) if next_q == '"' else around
+                        q_unit = (
+                            next_run + 1
+                            if next_q == '"'
+                            else 1 << around.bit_length()
+                        )
+                        chunk_closed, chunk_clean = _diag_list_chunk_state(
+                            text,
+                            next_quote_at,
+                            next_q,
+                            next_run,
+                            q_unit,
+                            q_opened,
+                            chunk_close_cache,
                         )
                         if chunk_closed and (
                             not chunk_clean
                             or (
-                                _DIAG_AFTER_STRING_RE.match(text, next_quote_at + 1)
-                                is not None
+                                (next_q == '"' or next_run == 0)
                                 and _diag_quotes_pair_up(
                                     text,
                                     next_quote_at + 1,
-                                    next_run + 1,
-                                    around & next_run,
+                                    q_unit,
+                                    q_opened,
                                     False,
                                     pair_memo,
                                 )
                             )
                         ):
-                            is_stray_dq = True
-                        elif (
-                            not chunk_closed
-                            and next_start == end
-                            and _DIAG_AFTER_STRING_RE.match(text, next_quote_at + 1)
+                            is_stray_quote = True
+                        elif not chunk_closed and (
+                            not chunk_clean
+                            or _DIAG_AFTER_PUNCT_STRAY_RE.match(
+                                text, next_quote_at + 1
+                            )
                             is not None
                         ):
-                            is_stray_dq = True
+                            is_stray_quote = True
+                    elif (
+                        next_q in ("'", '"')
+                        and next_start > end
+                        and text[next_quote_at + 1 : next_quote_at + 2] in " \t"
+                    ):
+                        q_opened = (around & next_run) if next_q == '"' else around
+                        q_unit = (
+                            next_run + 1
+                            if next_q == '"'
+                            else 1 << around.bit_length()
+                        )
+                        _, chunk_clean = _diag_list_chunk_state(
+                            text,
+                            next_quote_at,
+                            next_q,
+                            next_run,
+                            q_unit,
+                            q_opened,
+                            chunk_close_cache,
+                        )
+                        if not chunk_clean:
+                            is_stray_quote = True
                 has_continuation = (
-                    text[next_quote_at : next_quote_at + 1] in ("'", '"')
-                    and _diag_fits_list_quote(
-                        text[next_quote_at], next_run, first, first_run
-                    )
+                    next_q in ("'", '"')
+                    and _diag_fits_list_quote(next_q, next_run, first, first_run)
                     # Quotes before the list may hide that a string of JSON is open here.
-                    and not (text[next_quote_at] == '"' and (ends_json or is_stray_dq))
+                    and not (ends_json or is_stray_quote)
                 )
             if (
                 first_chunk

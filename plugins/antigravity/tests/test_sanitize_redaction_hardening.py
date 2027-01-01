@@ -233,6 +233,63 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                             f"{case_name}/{label} {json_end_attr} calls not memoized: {per_calls[json_end_attr]}",
                         )
 
+        # Adjacent empty double-quoted strings after a list flag must also scale
+        # linearly across raw and JSON-escaped shapes without rescanning the run.
+        empty_builders: tuple[tuple[str, Callable[[int], str]], ...] = (
+            ("adjacent_empty_dq", lambda n: '["--password", ' + '""' * n + "]"),
+            (
+                "adjacent_empty_dq_json",
+                lambda n: json.dumps('["--password", ' + '""' * n + "]"),
+            ),
+        )
+        for case_name, build in empty_builders:
+            for label, fn, mod, attrs in (
+                (
+                    "RT",
+                    sanitize.redact_text,
+                    sanitize,
+                    ("_EMPTY_STRINGS_RE", "_QUOTE_EVENT_RE"),
+                ),
+                (
+                    "RD",
+                    lambda t: sanitize.redact_diagnostic(t, 0),
+                    sanitize,
+                    ("_EMPTY_STRINGS_RE", "_QUOTE_EVENT_RE"),
+                ),
+                (
+                    "ST",
+                    self._standalone,
+                    self._bq_only,
+                    ("_DIAG_EMPTY_STRINGS_RE", "_DIAG_QUOTE_EVENT_RE"),
+                ),
+            ):
+                with self.subTest(case=case_name, surface=label):
+                    large = build(1600)
+                    t0 = time.perf_counter()
+                    out = fn(large)
+                    elapsed = time.perf_counter() - t0
+                    self.assertLess(
+                        elapsed,
+                        2.0,
+                        f"{case_name}/{label} N=1600 took {elapsed:.3f}s",
+                    )
+                    self.assertEqual(fn(out), out)
+                    totals = []
+                    per_attr = {a: [] for a in attrs}
+                    for n in (200, 1600):
+                        payload = build(n)
+                        counters = {a: _CountingRegex(getattr(mod, a)) for a in attrs}
+                        with mock.patch.multiple(mod, **counters):
+                            fn(payload)
+                        totals.append(sum(c.scanned_chars for c in counters.values()))
+                        for a in attrs:
+                            per_attr[a].append(counters[a].scanned_chars)
+                    self.assertLess(
+                        totals[1],
+                        16 * max(totals[0], 1),
+                        f"{case_name}/{label} scanned_chars grew superlinearly: {totals} ({per_attr})",
+                    )
+
     def test_embedded_assign_quote_cursor_scales_linearly(self) -> None:
         # Repeated embedded quoted assignments must advance quote_cursor
         # monotonically rather than rescanning from val_start on every match.
@@ -404,18 +461,20 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 "['--password', '[REDACTED]' \"[REDACTED]\", 'keep']",
             ),
             (
-                '{"a": "[\'--password\', \'-p\'", 123}',
-                '{"a": "[\'--password\', \'-p\'", 123}',
+                '{"a": ["[\'--password\', \'-p\'", 123]}',
+                '{"a": ["[\'--password\', \'-p\'", 123]}',
             ),
             (
-                '{"a": "[\'--password\', \'-p\'", -1.5e+2}',
-                '{"a": "[\'--password\', \'-p\'", -1.5e+2}',
+                '{"a": ["[\'--password\', \'-p\'", -1.5e+2]}',
+                '{"a": ["[\'--password\', \'-p\'", -1.5e+2]}',
             ),
             (
-                '{"a": "[\'--password\', \'-p\'", 123, "b": 1}',
-                '{"a": "[\'--password\', \'-p\'", 123, "b": 1}',
+                '{"a": ["[\'--password\', \'-p\'", 123], "b": 1}',
+                '{"a": ["[\'--password\', \'-p\'", 123], "b": 1}',
             ),
         ):
+            if text.startswith('{"a": ['):
+                json.loads(text)
             self._assert_all_surfaces_exact(text, want)
 
     def test_list_flag_end_cache_clears_across_nul_segments(self) -> None:
@@ -545,10 +604,13 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
         ):
             cache.pop(long_flag, None)
             cache.pop(exact_128_flag, None)
-            self.assertTrue(fn(long_flag))
-            self.assertNotIn(long_flag, cache)
-            self.assertTrue(fn(exact_128_flag))
-            self.assertIn(exact_128_flag, cache)
+            try:
+                self.assertTrue(fn(long_flag))
+                self.assertNotIn(long_flag, cache)
+                self.assertTrue(fn(exact_128_flag))
+                self.assertIn(exact_128_flag, cache)
+            finally:
+                cache.pop(exact_128_flag, None)
 
         # Mixed-case safe telemetry flags where camelCase splits away from the
         # canonical safe name must stay unredacted via plain_norm lookup.
@@ -927,8 +989,9 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 self.assertEqual(got, want)
                 self.assertEqual(fn(got), got)
 
-        # NUL-delimited flag boundary path in sanitize.py also forwards
-        # _FLAG_STOP_CHARS so trailing delimiters stay intact after embedded quotes.
+        # NUL-delimited flag boundary path in sanitize.py preserves trailing
+        # delimiters in redact_text; control-stripped redact_diagnostic joins
+        # --passwordabc_token='def'xy,KEEP as a directly quoted CLI flag value.
         nul_flag = "tool --password\x00abc_token='def'xy,KEEP"
         self.assertEqual(
             sanitize.redact_text(nul_flag),
@@ -936,7 +999,7 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
         )
         self.assertEqual(
             sanitize.redact_diagnostic(nul_flag, 0),
-            "tool --password[REDACTED],KEEP",
+            "tool --password [REDACTED]",
         )
 
         # Direct pin on _sensitive_env_val_end_at_eq: --flag= forwards
@@ -1429,10 +1492,17 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
         ):
             self._assert_all_surfaces_exact(text, want)
 
-        # NUL-delimited flag boundary path with escaped apostrophe preserves `,KEEP`.
-        for nul_flag in (
-            "tool --password\x00abc_token='it\\'s',KEEP",
-            "tool --password\x00abc_token='it\\'s'xy,KEEP",
+        # NUL-delimited flag boundary path with escaped apostrophe preserves `,KEEP`
+        # in redact_text, and in redact_diagnostic when no text is glued after `'`.
+        for nul_flag, want_rd in (
+            (
+                "tool --password\x00abc_token='it\\'s',KEEP",
+                "tool --password[REDACTED],KEEP",
+            ),
+            (
+                "tool --password\x00abc_token='it\\'s'xy,KEEP",
+                "tool --password [REDACTED]",
+            ),
         ):
             self.assertEqual(
                 sanitize.redact_text(nul_flag),
@@ -1440,7 +1510,7 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             )
             self.assertEqual(
                 sanitize.redact_diagnostic(nul_flag, 0),
-                "tool --password[REDACTED],KEEP",
+                want_rd,
             )
         # Trailing NUL stops embedded escaped-apostrophe flag values in redact_text.
         nul_tail = "tool --password abc_token='it\\'s'\x00KEEP"
@@ -1470,14 +1540,16 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             ),
             # Valid JSON numeric siblings and cut-JSON controls must stay intact.
             (
-                '{"a": "[\'--password\', \'-p\'", 123, "b": 1}',
-                '{"a": "[\'--password\', \'-p\'", 123, "b": 1}',
+                '{"a": ["[\'--password\', \'-p\'", 123], "b": 1}',
+                '{"a": ["[\'--password\', \'-p\'", 123], "b": 1}',
             ),
             (
                 'password=x_token=",5 x',
                 'password=[REDACTED]",5 x',
             ),
         ):
+            if text.startswith('{"a": ['):
+                json.loads(text)
             self._assert_all_surfaces_exact(text, want)
 
     def test_escaped_backslash_before_closing_sq_preserves_flag_pipe(self) -> None:
@@ -1599,6 +1671,345 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
         for label, raw, want in cases:
             with self.subTest(case=label):
                 self._assert_all_surfaces_exact(raw, want)
+
+    def test_single_quoted_key_joined_value_and_cli_direct_quoted_stop_chars(self) -> None:
+        # Single-quoted key inside a double-quoted string with joined value must
+        # continue redacting the secret while keeping unjoined `grep 'token=' f` intact.
+        for text, want in (
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            "kubectl create secret generic db "
+                            "--from-literal='password='\"exampleSecret\""
+                        )
+                    }
+                ),
+                json.dumps(
+                    {
+                        "cmd": (
+                            "kubectl create secret generic db "
+                            "--from-literal='password=[REDACTED]"
+                        )
+                    }
+                ),
+            ),
+            (
+                json.dumps(
+                    {
+                        "outer": json.dumps(
+                            {
+                                "cmd": (
+                                    "kubectl create secret generic db "
+                                    "--from-literal='password='\"exampleSecret\""
+                                )
+                            }
+                        )
+                    }
+                ),
+                json.dumps(
+                    {
+                        "outer": json.dumps(
+                            {
+                                "cmd": (
+                                    "kubectl create secret generic db "
+                                    "--from-literal='password=[REDACTED]"
+                                )
+                            }
+                        )
+                    }
+                ),
+            ),
+            (
+                "kubectl --from-literal='password='\"exampleSecret\"",
+                "kubectl --from-literal='password=[REDACTED]",
+            ),
+            (
+                "kubectl --from-literal='password='''exampleSecret'' --name KeepSafeVal88",
+                "kubectl --from-literal='password=[REDACTED]' --name KeepSafeVal88",
+            ),
+            (
+                "kubectl --from-literal='password=''exampleSecret' --name KeepSafeVal88",
+                "kubectl --from-literal='password=[REDACTED] --name KeepSafeVal88",
+            ),
+            (
+                "grep 'token=' f",
+                "grep 'token=' f",
+            ),
+            (
+                "grep 'token='\nnext",
+                "grep 'token='\nnext",
+            ),
+            # Directly quoted CLI flag values keep CLI stop chars (equals and space
+            # forms), masking joined comma/bracket/brace tails while stopping at -h.
+            (
+                "mysql --password='Pa$$'word,June42 -h db1",
+                "mysql --password=[REDACTED] -h db1",
+            ),
+            (
+                "mysql --password 'Pa$$'word,June42 -h db1",
+                "mysql --password [REDACTED] -h db1",
+            ),
+            (
+                "mysql --password='Pa$$'word]June42 -h db1",
+                "mysql --password=[REDACTED] -h db1",
+            ),
+            (
+                "mysql --password 'Pa$$'word}June42 -h db1",
+                "mysql --password [REDACTED] -h db1",
+            ),
+            # Embedded assignment inside a CLI flag keeps record-delimiter stops.
+            (
+                "tool --password abc_token='def'xy,KEEP",
+                "tool --password [REDACTED],KEEP",
+            ),
+        ):
+            for label, fn in (
+                ("RT", sanitize.redact_text),
+                ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+            ):
+                with self.subTest(surface=label, text=text):
+                    expected = want if label == "RT" else re.sub(r"[\r\n]+", " ", want)
+                    got = fn(text)
+                    self.assertEqual(got, expected)
+                    self.assertEqual(fn(got), got)
+
+    def test_padded_base64_path_prefixed_secret_key_and_base64url_prefix(self) -> None:
+        # Path-prefixed secret keys must not suppress multi-word secrets.
+        for text, want in (
+            (
+                "tool --password 'a/token='my Zz9SecretToken42",
+                "tool --password [REDACTED]/token=[REDACTED]",
+            ),
+            (
+                'tool --password "a/token="my Zz9SecretToken42',
+                "tool --password [REDACTED]/token=[REDACTED]",
+            ),
+            (
+                json.dumps({"cmd": 'tool --password "a/token="my Zz9SecretToken42'}),
+                json.dumps({"cmd": "tool --password [REDACTED]/token=[REDACTED]"}),
+            ),
+            (
+                "tool --password 'a/token='my Zz9SecretToken42'xy",
+                "tool --password [REDACTED]/token=[REDACTED]",
+            ),
+            (
+                "tool --password 'a/token='my Zz9SecretToken42 ' host=KeepSafeVal88",
+                "tool --password [REDACTED]/token=[REDACTED] host=KeepSafeVal88",
+            ),
+        ):
+            for label, fn in (
+                ("RT", sanitize.redact_text),
+                ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+            ):
+                with self.subTest(surface=label, text=text):
+                    got = fn(text)
+                    self.assertEqual(got, want)
+                    self.assertEqual(fn(got), got)
+
+        # Standalone parity for JSON/closed path-prefixed forms and pipe tail.
+        for text, want_st in (
+            (
+                "tool --password 'a/token='my Zz9SecretToken42 ' host=KeepSafeVal88",
+                "tool --password 'a/token='[REDACTED]' host=KeepSafeVal88",
+            ),
+            (
+                "tool --password abc_token='a/token='Zz9SecretToken42'xy|grep KeepSafeVal88",
+                "tool --password [REDACTED]/token=[REDACTED] KeepSafeVal88",
+            ),
+        ):
+            got_st = self._standalone(text)
+            self.assertEqual(got_st, want_st)
+            self.assertEqual(self._standalone(got_st), got_st)
+
+        # Base64url (-, _) and punctuation (., !, #, $, @) before + or / keep
+        # padded values masked across all surfaces without splitting.
+        for text, want in (
+            (
+                "tool --password abc_token='a/b+c='xy && echo 'KeepSafeVal88'",
+                "tool --password [REDACTED] && echo 'KeepSafeVal88'",
+            ),
+            (
+                "tool --password abc_token='ab-c+Q7mSecret991ZxK='xy --flag KeepSafeVal88",
+                "tool --password [REDACTED] --flag KeepSafeVal88",
+            ),
+            (
+                "tool --password abc_token='ab_c/Q7mSecret991ZxK='xy --flag KeepSafeVal88",
+                "tool --password [REDACTED] --flag KeepSafeVal88",
+            ),
+            (
+                "tool --password abc_token='v1.2/Q7mSecret991ZxK='xy --flag KeepSafeVal88",
+                "tool --password [REDACTED] --flag KeepSafeVal88",
+            ),
+            (
+                "tool --password abc_token='a!#$@+Q7mSecret991ZxK='xy --flag KeepSafeVal88",
+                "tool --password [REDACTED] --flag KeepSafeVal88",
+            ),
+            (
+                'tool --password abc_token="ab-c+Q7mSecret991ZxK="xy --flag KeepSafeVal88',
+                "tool --password [REDACTED] --flag KeepSafeVal88",
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            'tool --password abc_token="ab-c+Q7mSecret991ZxK="xy '
+                            "--flag KeepSafeVal88"
+                        )
+                    }
+                ),
+                json.dumps({"cmd": "tool --password [REDACTED] --flag KeepSafeVal88"}),
+            ),
+            (
+                json.dumps(
+                    {"cmd": 'tool --password abc_token="ab-c+Q7mSecret991ZxK="xy'}
+                ),
+                json.dumps({"cmd": "tool --password [REDACTED]"}),
+            ),
+        ):
+            self._assert_all_surfaces_exact(text, want)
+
+    def test_list_flag_chunk_state_json_end_and_cross_quote_stray_guards(self) -> None:
+        # Continuation chunks must not leak secrets on trailing odd quotes,
+        # delimited keys, glued suffix chars, unclosed leading space, or repr escapes.
+        for text, want in (
+            (
+                '["--password", "part1" "&Zz9SecretToken42!"] height=10"',
+                '["--password", "[REDACTED]" "[REDACTED]"] height=10"',
+            ),
+            (
+                json.dumps(
+                    {"cmd": '["--password", "part1" "&Zz9SecretToken42!"] height=10"'}
+                ),
+                json.dumps(
+                    {"cmd": '["--password", "[REDACTED]" "[REDACTED]"] height=10"'}
+                ),
+            ),
+            (
+                '["--password", "part1" "!Zz9SecretToken42 token=", "KeepSafeVal88"]',
+                '["--password", "[REDACTED]" "[REDACTED]", "KeepSafeVal88"]',
+            ),
+            (
+                '["--password", "part1" "!Zz9SecretToken42"x, "KeepSafeVal88"]',
+                '["--password", "[REDACTED]" "[REDACTED]"]',
+            ),
+            (
+                '["--password", "part1"" Zz9SecretToken42',
+                '["--password", "[REDACTED]""[REDACTED]',
+            ),
+            (
+                repr(
+                    {
+                        "cmd": '["tool", "--token", "part1" "\\"S3cr3tVal99x", "keep1"]',
+                        "rc": 1,
+                    }
+                ),
+                repr(
+                    {
+                        "cmd": '["tool", "--token", "[REDACTED]" "[REDACTED]", "keep1"]',
+                        "rc": 1,
+                    }
+                ),
+            ),
+            (
+                'run("["--password", "-p"", arg)',
+                'run("["--password", "-p"", arg)',
+            ),
+            # Comma-prefixed numeric/keyword/bracket continuation chunks must redact.
+            (
+                '["--password", "-p" ",123,456Zz9SecretToken42", "keep"]',
+                '["--password", "[REDACTED]" "[REDACTED]", "keep"]',
+            ),
+            (
+                '["--password", "part1" ",123],Zz9SecretToken42", "keep"]',
+                '["--password", "[REDACTED]" "[REDACTED]", "keep"]',
+            ),
+            (
+                '["--password", "-p" ",true!Zz9SecretToken42", "keep"]',
+                '["--password", "[REDACTED]" "[REDACTED]", "keep"]',
+            ),
+            (
+                '["--password", "-p" ",false!Zz9SecretToken42", "keep"]',
+                '["--password", "[REDACTED]" "[REDACTED]", "keep"]',
+            ),
+            (
+                '["--password", "-p" ",null!Zz9SecretToken42", "keep"]',
+                '["--password", "[REDACTED]" "[REDACTED]", "keep"]',
+            ),
+            (
+                '["--password", "part1" ",[Zz9SecretToken42]", "keep"]',
+                '["--password", "[REDACTED]" "[REDACTED]", "keep"]',
+            ),
+            (
+                '["--password", "part1" "},Zz9SecretToken42", "keep"]',
+                '["--password", "[REDACTED]" "[REDACTED]", "keep"]',
+            ),
+            (
+                "['--password', '-p'\", 'KeepSafeNeighbor42', '--user', 'alice']",
+                "['--password', '-p'\", 'KeepSafeNeighbor42', '--user', 'alice']",
+            ),
+            (
+                "['--password', '-p'\"secretVal\", 'keep']",
+                "['--password', '[REDACTED]'\"[REDACTED]\", 'keep']",
+            ),
+            (
+                "['--password', '-p'\"!secretVal\", 'keep']",
+                "['--password', '[REDACTED]'\"[REDACTED]\", 'keep']",
+            ),
+            # Prior single-quoted double-quote item must not mask continuation.
+            (
+                '[\'"\', \'--password\', \'-p\' "!S3cr3tVal", \'keep\']',
+                '[\'"\', \'--password\', \'[REDACTED]\' "[REDACTED]", \'keep\']',
+            ),
+        ):
+            self._assert_all_surfaces_exact(text, want)
+
+        # Symmetric cross-quote and single-quote stray guards prevent swallowing
+        # following flags across RT/RD/ST (standalone preserves outer quotes on =value).
+        for text, want_san, want_st in (
+            (
+                '[\'--password\', \'-p\'" tool --clientSecret="&Q7mSecret991ZxK" && echo "hello "]',
+                '[\'--password\', \'-p\'" tool --clientSecret=[REDACTED] && echo "hello "]',
+                '[\'--password\', \'-p\'" tool --clientSecret="[REDACTED]" && echo "hello "]',
+            ),
+            (
+                '["--password", "-p"\' tool --clientSecret=\'&Q7mSecret991ZxK\' && echo \'hello \']',
+                '["--password", "-p"\' tool --clientSecret=[REDACTED] && echo \'hello \']',
+                '["--password", "-p"\' tool --clientSecret=\'[REDACTED]\' && echo \'hello \']',
+            ),
+            (
+                "['--password', '-p'' tool --clientSecret='&Q7mSecret991ZxK' && echo 'hello ']",
+                "['--password', '-p'' tool --clientSecret=[REDACTED] && echo 'hello ']",
+                "['--password', '-p'' tool --clientSecret='[REDACTED]' && echo 'hello ']",
+            ),
+        ):
+            for label, fn in self._surfaces():
+                with self.subTest(surface=label, text=text):
+                    want = want_st if label == "ST" else want_san
+                    got = fn(text)
+                    self.assertEqual(got, want)
+                    self.assertEqual(fn(got), got)
+
+    def test_safe_telemetry_key_mixed_case_plain_norm_parity(self) -> None:
+        self.assertTrue(sanitize._is_safe_telemetry_key("max-TOkens"))
+        self.assertTrue(sanitize._is_safe_telemetry_key("TOkens"))
+        ghp = "ghp_" + "a1b2c3d4" * 4 + "ef90"
+        for text, want in (
+            ("x\nmax-TOkens=4096", "x\nmax-TOkens=4096"),
+            (
+                f"max-TOkens=4096{ghp}",
+                "max-TOkens=4096[REDACTED:github-token]",
+            ),
+        ):
+            for label, fn in (
+                ("RT", sanitize.redact_text),
+                ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+            ):
+                with self.subTest(surface=label, text=text):
+                    expected = want if label == "RT" else re.sub(r"[\r\n]+", " ", want)
+                    got = fn(text)
+                    self.assertEqual(got, expected)
+                    self.assertEqual(fn(got), got)
 
 
 if __name__ == "__main__":
