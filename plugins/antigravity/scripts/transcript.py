@@ -1263,6 +1263,8 @@ def step_matches_tool_meta(
   if not same_turn:
     ended_raw = meta.get("ended_ms")
     if not (isinstance(ended_raw, int) and not isinstance(ended_raw, bool)):
+      ended_raw = meta.get("stopped_ms")
+    if not (isinstance(ended_raw, int) and not isinstance(ended_raw, bool)):
       return False, ""
     if floor_c is None or floor_c > ended_raw:
       return False, ""
@@ -1338,6 +1340,11 @@ def step_matches_tool_meta(
         meta_code == 0
         or meta_failed is False
         or (meta_failed is None and meta.get("ended_ms") is None)
+        or (
+            meta_code is None
+            and meta_failed is None
+            and has_newer_non_failed_step
+        )
     ):
       return False, ""
 
@@ -1698,123 +1705,6 @@ def planner_calls(
           emitted.add(idx)
     calls.append(call)
   return calls
-
-
-def _user_input_reuses_same_turn_prefix(
-    steps: Sequence[Mapping[str, Any]],
-    user_pos: int,
-    step_idx: int,
-    *,
-    emitted_steps: Collection[int] | None,
-    turn_planner_steps: Collection[int],
-    planner_tool_calls: Mapping[str, Sequence[Mapping[str, Any]]],
-    used_planner_slots: Mapping[str, Collection[int]],
-    emitted_tool_steps: Collection[int],
-    emitted_tool_sigs: Mapping[str, str],
-    privacy_mode: str,
-    unconsumed_meta_for_step: Callable[
-        [str], Sequence[tuple[int, Mapping[str, Any]]]
-    ],
-    trace_id: str,
-) -> bool:
-  """Returns True when a repeated USER_INPUT re-scans an unchanged prior prefix."""
-  prior_planners = {
-      k
-      for k in turn_planner_steps
-      if isinstance(k, int) and not isinstance(k, bool) and k > step_idx
-  }
-  prior_tools = {
-      k
-      for k in emitted_tool_steps
-      if isinstance(k, int) and not isinstance(k, bool) and k > step_idx
-  }
-  for raw_k in emitted_tool_sigs:
-    if (
-        isinstance(raw_k, str)
-        and raw_k.isascii()
-        and raw_k.isdigit()
-        and len(raw_k) <= 19
-    ):
-      k_int = int(raw_k)
-      if k_int > step_idx:
-        prior_tools.add(k_int)
-  if not prior_planners and not prior_tools:
-    return True
-
-  prefix_planners: dict[int, list[dict[str, str]]] = {}
-  prefix_tools: dict[int, list[Mapping[str, Any]]] = {}
-  prev_seen_idx = step_idx
-  for nxt in steps[user_pos + 1 :]:
-    if not isinstance(nxt, Mapping):
-      continue
-    n_type = str(nxt.get("type") or "").upper()
-    if n_type == "USER_INPUT":
-      break
-    n_idx = nxt.get("step_index")
-    if not (isinstance(n_idx, int) and not isinstance(n_idx, bool) and n_idx >= 0):
-      continue
-    if n_idx < prev_seen_idx:
-      break
-    prev_seen_idx = n_idx
-    if n_type == "PLANNER_RESPONSE" and n_idx not in prefix_planners:
-      prefix_planners[n_idx] = _extract_planner_slots(nxt)
-    elif step_is_tool_step(nxt):
-      prefix_tools.setdefault(n_idx, []).append(nxt)
-
-  for pk in prior_planners:
-    existing_slots = planner_tool_calls.get(str(pk))
-    if pk not in prefix_planners or not isinstance(existing_slots, list):
-      return False
-    if prefix_planners[pk] != existing_slots:
-      return False
-
-  def _is_unchanged_prior_tool(t_idx: int, step_obj: Mapping[str, Any]) -> bool:
-    if emitted_steps is not None and t_idx not in emitted_steps:
-      return False
-    t_key = str(t_idx)
-    prev_sig = emitted_tool_sigs.get(t_key)
-    if prev_sig is not None and not _tool_sig_matches(
-        step_obj, prev_sig, privacy_mode=privacy_mode
-    ):
-      return False
-    for _, cand in unconsumed_meta_for_step(t_key):
-      c_trace = str(cand.get("trace_id") or "")
-      if not trace_id or not c_trace or c_trace == trace_id:
-        return False
-    return True
-
-  for tk in prior_tools:
-    t_list = prefix_tools.get(tk)
-    if not t_list or len(t_list) != 1:
-      return False
-    if not _is_unchanged_prior_tool(tk, t_list[0]):
-      return False
-
-  sorted_planners = sorted(prior_planners)
-  for p_pos, pk in enumerate(sorted_planners):
-    raw_used = used_planner_slots.get(str(pk))
-    used_count = (
-        len(raw_used)
-        if isinstance(raw_used, Collection)
-        and not isinstance(raw_used, (str, bytes, bytearray))
-        else 0
-    )
-    if used_count <= 0:
-      continue
-    next_pk = (
-        sorted_planners[p_pos + 1] if p_pos + 1 < len(sorted_planners) else None
-    )
-    unchanged_after = 0
-    for tk, t_list in prefix_tools.items():
-      if tk <= pk or (next_pk is not None and tk >= next_pk):
-        continue
-      for s_obj in t_list:
-        if _is_unchanged_prior_tool(tk, s_obj):
-          unchanged_after += 1
-    if unchanged_after < used_count:
-      return False
-
-  return True
 
 
 def steps_to_rows(
@@ -2228,30 +2118,10 @@ def steps_to_rows(
                 )
             )
         )
-        t_id_u = (
-            trace_id
-            if trace_id is not None and invocation_id is not None
-            else cur_trace_id
-        )
         rewound = bool(
             step_idx >= 0
-            and (
-                (prev_batch_max is not None and step_idx <= prev_batch_max)
-                or not _user_input_reuses_same_turn_prefix(
-                    steps,
-                    cur_step_pos,
-                    step_idx,
-                    emitted_steps=emitted_steps,
-                    turn_planner_steps=turn_planner_steps,
-                    planner_tool_calls=eff_planner_calls,
-                    used_planner_slots=eff_used_slots,
-                    emitted_tool_steps=eff_emitted_tools,
-                    emitted_tool_sigs=eff_emitted_sigs,
-                    privacy_mode=eff_sig_pm,
-                    unconsumed_meta_for_step=_unconsumed_meta_candidates,
-                    trace_id=t_id_u,
-                )
-            )
+            and prev_batch_max is not None
+            and step_idx <= prev_batch_max
         )
         if not seen_u or rewound:
           _do(planner_tool_queue.clear)
@@ -2346,6 +2216,25 @@ def steps_to_rows(
         )
         unconsumed_peek2 = _unconsumed_meta_candidates(str(step_idx))
         for _, cand in unconsumed_peek2:
+          has_newer_ok_p2 = (
+              _has_newer_non_failed_tool_step(
+                  steps,
+                  cur_step_pos,
+                  step_idx,
+                  tool_name=str(cand.get("tool_name") or ""),
+                  tool_call_id=str(cand.get("tool_call_id") or ""),
+              )
+              if (
+                  cand.get("ended_ms") is not None
+                  and cand.get("failed") is None
+                  and cand.get("exit_code") is None
+                  and (
+                      cand.get("prior_tx_caught_up") is True
+                      or cand.get("reused_step") is True
+                  )
+              )
+              else False
+          )
           c_ok, _ = step_matches_tool_meta(
               step,
               cand,
@@ -2354,6 +2243,7 @@ def steps_to_rows(
               emitted_tool_steps=eff_emitted_tools,
               used_planner_slots=eff_used_slots,
               explicit_used_planner_slots=eff_explicit_used_slots,
+              has_newer_non_failed_step=has_newer_ok_p2,
           )
           if c_ok:
             allow_tool_reuse = True
@@ -2366,6 +2256,8 @@ def steps_to_rows(
             t_id_val=t_id_peek,
         ) is not None:
           allow_tool_reuse = True
+      if not allow_tool_reuse:
+        return None
 
     sstatus = str(step.get("status") or "").upper()
     created_at = step.get("created_at")
@@ -2686,6 +2578,23 @@ def steps_to_rows(
         for cand_idx, cand in unconsumed_candidates:
           if str(cand.get("tool_call_id") or "") != step_call_id:
             continue
+          has_newer_ok_id = (
+              _has_newer_non_failed_tool_step(
+                  steps,
+                  cur_step_pos,
+                  step_idx,
+                  tool_name=str(cand.get("tool_name") or ""),
+                  tool_call_id=step_call_id,
+              )
+              if (
+                  has_int_idx
+                  and cand.get("ended_ms") is not None
+                  and cand.get("reused_step") is True
+                  and cand.get("failed") is None
+                  and cand.get("exit_code") is None
+              )
+              else False
+          )
           c_ok, c_slot = step_matches_tool_meta(
               step,
               cand,
@@ -2694,6 +2603,7 @@ def steps_to_rows(
               emitted_tool_steps=eff_emitted_tools,
               used_planner_slots=eff_used_slots,
               explicit_used_planner_slots=eff_explicit_used_slots,
+              has_newer_non_failed_step=has_newer_ok_id,
           )
           if c_ok:
             matched_id_candidates.append((cand_idx, cand, c_slot))
@@ -2810,6 +2720,115 @@ def steps_to_rows(
           )
           if z_matched is not None:
             matched_cand_idx, meta, matched_slot_name = z_matched
+      if (
+          meta is not None
+          and matched_cand_idx is not None
+          and meta.get("failed") is not True
+          and has_int_idx
+          and step_idx >= 0
+      ):
+        meta_cid_cur = str(meta.get("tool_call_id") or "")
+        early_timeout_match: tuple[int, Mapping[str, Any], str] | None = None
+        for e_idx, e_cand in unconsumed_candidates:
+          if e_idx >= matched_cand_idx:
+            break
+          e_ended = e_cand.get("ended_ms")
+          e_ec = e_cand.get("exit_code")
+          if not (
+              isinstance(e_ended, int)
+              and not isinstance(e_ended, bool)
+              and e_cand.get("failed") is True
+              and not (isinstance(e_ec, int) and not isinstance(e_ec, bool))
+          ):
+            continue
+          if (
+              step_call_id
+              and meta_cid_cur == step_call_id
+              and str(e_cand.get("tool_call_id") or "") != step_call_id
+          ):
+            continue
+          e_ok, e_slot = step_matches_tool_meta(
+              step,
+              e_cand,
+              trace_id=t_id,
+              planner_tool_calls=eff_planner_calls,
+              emitted_tool_steps=eff_emitted_tools,
+              used_planner_slots=eff_used_slots,
+              explicit_used_planner_slots=eff_explicit_used_slots,
+              allow_zero_exit_override=True,
+          )
+          if e_ok:
+            early_timeout_match = (e_idx, e_cand, e_slot)
+            break
+        if early_timeout_match is not None:
+          raw_m_ec = meta.get("exit_code")
+          m_ec_chk = (
+              raw_m_ec
+              if isinstance(raw_m_ec, int) and not isinstance(raw_m_ec, bool)
+              else None
+          )
+          m_failed_chk = (
+              meta.get("failed")
+              if isinstance(meta.get("failed"), bool)
+              else None
+          )
+          m_tool_chk = (
+              str(meta.get("tool_name") or "") or explicit_name or stype.lower()
+          )
+          later_fit_count = 0
+          for nxt_s in steps[cur_step_pos + 1 :]:
+            if not isinstance(nxt_s, Mapping):
+              continue
+            if str(nxt_s.get("type") or "").upper() == "USER_INPUT":
+              break
+            if nxt_s.get("step_index") != step_idx or not step_is_tool_step(
+                nxt_s
+            ):
+              continue
+            nxt_ok, _ = step_matches_tool_meta(
+                nxt_s,
+                meta,
+                trace_id=t_id,
+                planner_tool_calls=eff_planner_calls,
+                emitted_tool_steps=eff_emitted_tools,
+                used_planner_slots=eff_used_slots,
+                explicit_used_planner_slots=eff_explicit_used_slots,
+            )
+            if not nxt_ok:
+              continue
+            nxt_ec = extract_tool_exit_code(nxt_s, tool_name=m_tool_chk)
+            nxt_status = str(nxt_s.get("status") or "").upper()
+            nxt_failed = (
+                nxt_status in ("ERROR", "INVALID")
+                or bool(str(nxt_s.get("error") or ""))
+                or (nxt_ec is not None and nxt_ec != 0)
+            )
+            if (
+                m_ec_chk is not None
+                and nxt_ec is not None
+                and nxt_ec != m_ec_chk
+            ):
+              continue
+            if m_failed_chk is not None and nxt_failed != m_failed_chk:
+              continue
+            later_fit_count += 1
+          other_ok_cands = 0
+          for o_idx, o_cand in unconsumed_candidates:
+            if o_idx <= matched_cand_idx or o_cand.get("failed") is True:
+              continue
+            o_ok, _ = step_matches_tool_meta(
+                step,
+                o_cand,
+                trace_id=t_id,
+                planner_tool_calls=eff_planner_calls,
+                emitted_tool_steps=eff_emitted_tools,
+                used_planner_slots=eff_used_slots,
+                explicit_used_planner_slots=eff_explicit_used_slots,
+            )
+            if o_ok:
+              other_ok_cands += 1
+          if later_fit_count >= 1 + other_ok_cands:
+            matched_cand_idx, meta, matched_slot_name = early_timeout_match
       meta_raw = (
           unconsumed_candidates[-1][1] if unconsumed_candidates else None
       )
@@ -2884,6 +2903,12 @@ def steps_to_rows(
         stale_ended = (
             meta_raw.get("ended_ms") if isinstance(meta_raw, Mapping) else None
         )
+        if not (isinstance(stale_ended, int) and not isinstance(stale_ended, bool)):
+          stale_ended = (
+              meta_raw.get("stopped_ms")
+              if isinstance(meta_raw, Mapping)
+              else None
+          )
         stale_time_ok = (
             (not stale_trace or stale_trace == t_id)
             or (

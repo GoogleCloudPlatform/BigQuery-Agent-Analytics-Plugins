@@ -2675,11 +2675,15 @@ def _meta_entry_matches_call(
     tool_call_id: str,
     allow_span_match: bool,
     trace_id: str = "",
+    exec_fp: str = "",
 ) -> bool:
   if not isinstance(entry, dict):
     return False
   entry_trace = str(entry.get("trace_id") or "")
   if trace_id and entry_trace and entry_trace != trace_id:
+    return False
+  entry_exec_fp = str(entry.get("exec_fp") or "")
+  if exec_fp and entry_exec_fp and entry_exec_fp != exec_fp:
     return False
   entry_span = str(entry.get("span_id") or "")
   if allow_span_match and tool_span and entry_span:
@@ -2755,6 +2759,7 @@ def _find_existing_step_meta(
     tool_call_id: str,
     allow_span_match: bool,
     trace_id: str = "",
+    exec_fp: str = "",
 ) -> dict[str, Any] | None:
   primary = step_tool_meta.get(s_key)
   queued = step_tool_meta_queue.get(s_key)
@@ -2770,6 +2775,9 @@ def _find_existing_step_meta(
       entry_trace = str(entry.get("trace_id") or "")
       if trace_id and entry_trace and entry_trace != trace_id:
         continue
+      entry_exec_fp = str(entry.get("exec_fp") or "")
+      if exec_fp and entry_exec_fp and entry_exec_fp != exec_fp:
+        continue
       if entry.get("span_id") == tool_span:
         return entry
   for entry in candidates:
@@ -2779,6 +2787,7 @@ def _find_existing_step_meta(
         tool_call_id=tool_call_id,
         allow_span_match=allow_span_match,
         trace_id=trace_id,
+        exec_fp=exec_fp,
     ):
       return entry
   return None
@@ -2863,10 +2872,11 @@ def _inherited_after_ms_with_same_id(
     e_after = int(entry.get("after_ms") or 0)
     e_same_id_after = int(entry.get("same_id_after_ms") or 0)
     e_ended = int(entry.get("ended_ms") or 0)
+    e_stopped = int(entry.get("stopped_ms") or 0)
     e_trace = str(entry.get("trace_id") or "")
     e_cid = str(entry.get("tool_call_id") or "")
     if not (trace_id and e_trace == trace_id):
-      cross_floor = max(e_ended, e_after)
+      cross_floor = max(e_ended, e_stopped, e_after)
       raw_prior_x = entry.get("prior_ended_by_tool")
       if isinstance(raw_prior_x, Mapping):
         for pv in raw_prior_x.values():
@@ -2879,6 +2889,21 @@ def _inherited_after_ms_with_same_id(
       if cross_floor > carried_prior.get("t:", 0):
         carried_prior["t:"] = cross_floor
       continue
+    e_tool_raw = str(entry.get("tool_name") or "")
+    e_tk = _tool_compat_key_for_after_ms(e_tool_raw, transcript_mod)
+    e_fam = (
+        str(transcript_mod.tool_compat_family(e_tool_raw)) if e_tk else ""
+    )
+    is_parallel_sib = (
+        bool(tool_call_id and e_cid and tool_call_id != e_cid)
+        or bool(
+            cur_tk
+            and e_tk
+            and not transcript_mod._tool_names_compatible(
+                str(tool_name or ""), e_tool_raw
+            )
+        )
+    )
     raw_prior = entry.get("prior_ended_by_tool")
     if isinstance(raw_prior, Mapping):
       for pk, pv in raw_prior.items():
@@ -2891,6 +2916,17 @@ def _inherited_after_ms_with_same_id(
             and pv > carried_prior.get(pk, 0)
         ):
           carried_prior[pk] = pv
+      if e_after > 0 and not is_parallel_sib:
+        after_ms = max(after_ms, e_after)
+        if tool_call_id and e_cid == tool_call_id:
+          same_id_after_ms = max(same_id_after_ms, e_same_id_after or e_after)
+        _record_prior_ended_entry(
+            carried_prior,
+            tool_key=e_tk,
+            tool_family=e_fam,
+            tool_call_id=e_cid,
+            ended_ms=e_after,
+        )
     elif e_after > 0:
       if e_after > after_ms:
         after_ms = e_after
@@ -2898,11 +2934,6 @@ def _inherited_after_ms_with_same_id(
         carried_prior["t:"] = e_after
       if tool_call_id and e_cid == tool_call_id and e_same_id_after > same_id_after_ms:
         same_id_after_ms = e_same_id_after
-    e_tool_raw = str(entry.get("tool_name") or "")
-    e_tk = _tool_compat_key_for_after_ms(e_tool_raw, transcript_mod)
-    e_fam = (
-        str(transcript_mod.tool_compat_family(e_tool_raw)) if e_tk else ""
-    )
     if e_ended > 0:
       _record_prior_ended_entry(
           carried_prior,
@@ -2910,16 +2941,6 @@ def _inherited_after_ms_with_same_id(
           tool_family=e_fam,
           tool_call_id=e_cid,
           ended_ms=e_ended,
-      )
-      is_parallel_sib = (
-          bool(tool_call_id and e_cid and tool_call_id != e_cid)
-          or bool(
-              cur_tk
-              and e_tk
-              and not transcript_mod._tool_names_compatible(
-                  str(tool_name or ""), e_tool_raw
-              )
-          )
       )
       if not is_parallel_sib:
         after_ms = max(after_ms, e_ended)
@@ -2935,6 +2956,13 @@ def _inherited_after_ms_with_same_id(
           after_ms = max(after_ms, now_ms)
           if same_id_match:
             same_id_after_ms = max(same_id_after_ms, now_ms)
+          _record_prior_ended_entry(
+              carried_prior,
+              tool_key=e_tk,
+              tool_family=e_fam,
+              tool_call_id=e_cid,
+              ended_ms=now_ms,
+          )
 
   if carried_prior:
     if not tool_call_id and not cur_tk:
@@ -3028,6 +3056,8 @@ def _enqueue_displaced_step_meta(
     *,
     max_per_step: int,
     max_keys: int,
+    completed_tools: list[dict[str, Any]] | None = None,
+    privacy_mode: str = "full",
 ) -> None:
   existing_q = step_tool_meta_queue.get(s_key)
   q: list[dict[str, Any]] = [
@@ -3036,6 +3066,70 @@ def _enqueue_displaced_step_meta(
       if _meta_entry_is_unreconciled(e, reconciled_tool_spans)
   ]
   if not _meta_entry_is_unreconciled(prev_meta, reconciled_tool_spans):
+    if (
+        isinstance(prev_meta, Mapping)
+        and isinstance(completed_tools, list)
+        and _meta_entry_is_failed(prev_meta)
+    ):
+      p_sp = str(prev_meta.get("span_id") or "")[:64]
+      p_cid = str(prev_meta.get("tool_call_id") or "")[:128]
+      p_name = str(prev_meta.get("tool_name") or "")[:128]
+      p_st = (
+          int(s_key)
+          if isinstance(s_key, str)
+          and s_key.isascii()
+          and s_key.isdigit()
+          and len(s_key) <= 19
+          else None
+      )
+      raw_p_ec = prev_meta.get("exit_code")
+      p_ec = (
+          raw_p_ec
+          if isinstance(raw_p_ec, int)
+          and not isinstance(raw_p_ec, bool)
+          and raw_p_ec != 0
+          else None
+      )
+      target_tl: dict[str, Any] | None = None
+      if p_sp:
+        for item_tl in completed_tools:
+          if item_tl.get("sp") == p_sp:
+            target_tl = item_tl
+            break
+      if target_tl is None and (p_sp or p_cid or p_st is not None):
+        target_tl = {}
+        if p_sp:
+          target_tl["sp"] = p_sp
+        completed_tools.append(target_tl)
+        if len(completed_tools) > 64:
+          del completed_tools[:-64]
+      if target_tl is not None:
+        if p_cid and not target_tl.get("id"):
+          target_tl["id"] = p_cid
+        if p_st is not None and "st" not in target_tl:
+          target_tl["st"] = p_st
+        if p_name and p_name != "unknown" and (
+            not target_tl.get("n") or target_tl.get("n") == "unknown"
+        ):
+          target_tl["n"] = p_name
+        target_tl["f"] = True
+        if p_ec is not None:
+          target_tl["ec"] = p_ec
+        if privacy_mode != "metadata_only":
+          for eh_k in ("eh", "eh2"):
+            eh_v = prev_meta.get(eh_k)
+            if isinstance(eh_v, str) and eh_v:
+              _store_error_digest(
+                  target_tl, eh_v, is_real=True, privacy_mode=privacy_mode
+              )
+          raw_p_he = prev_meta.get("hook_error")
+          if isinstance(raw_p_he, str) and raw_p_he:
+            _store_error_digest(
+                target_tl,
+                _error_digest(raw_p_he),
+                is_real=True,
+                privacy_mode=privacy_mode,
+            )
     if q:
       step_tool_meta_queue[s_key] = q[-max_per_step:]
     else:
@@ -3167,6 +3261,7 @@ def _is_exact_failed_replay_match(
     *,
     hook_ec: int | None,
     hook_eh_set: set[str],
+    hook_has_explicit_error: bool = True,
 ) -> bool:
   if cand_ec == 0:
     cand_ec = None
@@ -3174,6 +3269,13 @@ def _is_exact_failed_replay_match(
     hook_ec = None
   if cand_ec is not None and hook_ec is not None and cand_ec != hook_ec:
     return False
+  if (
+      not hook_has_explicit_error
+      and cand_ec is not None
+      and hook_ec is not None
+      and cand_ec == hook_ec
+  ):
+    return True
   if cand_eh_set and hook_eh_set and cand_eh_set.isdisjoint(hook_eh_set):
     return False
   if cand_eh_set and hook_eh_set and not cand_eh_set.isdisjoint(hook_eh_set):
@@ -8068,6 +8170,19 @@ def handle_hook(
       for raw_ex in (extra_exec_id, str(st.get("turn_execution_id") or "")):
         if raw_ex:
           extra_fps.append(hashlib.sha256(raw_ex.encode("utf-8")).hexdigest()[:12])
+      for m_val in (
+          *step_tool_meta.values(),
+          *(
+              q_m
+              for q_list in step_tool_meta_queue.values()
+              if isinstance(q_list, list)
+              for q_m in q_list
+          ),
+      ):
+        if isinstance(m_val, Mapping):
+          m_efp = str(m_val.get("exec_fp") or "")
+          if len(m_efp) >= 12:
+            extra_fps.append(m_efp[:12])
       for fb_item in recent_fallbacks:
         if isinstance(fb_item, Mapping) and fb_item.get("x"):
           extra_fps.append(str(fb_item.get("x") or ""))
@@ -9869,8 +9984,105 @@ def handle_hook(
     if not disabled_by_owner and event_name != "PreToolUse":
       _drain_deferred_turns()
 
-    def _try_handle_stopped_post_tool_use() -> bool:
-      if st.get("turn_active", True) or st.get("turn_preseeded", False):
+    def _try_handle_earlier_exec_post_tool_use() -> bool:
+      pt_exec_early = str(extra_1p.get("execution_id") or "")
+      if not pt_exec_early:
+        return False
+      pt_efp_early = state_mod.execution_hash(pt_exec_early)
+      pt_efp12_early = hashlib.sha256(
+          pt_exec_early.encode("utf-8", errors="replace")
+      ).hexdigest()[:12]
+      tc_e = payload.get("toolCall")
+      tc_e_map = tc_e if isinstance(tc_e, Mapping) else {}
+      e_tname = str(tc_e_map.get("name") or "unknown")
+      e_cid = str(tc_e_map.get("id") or "")
+      e_sidx = payload.get("stepIdx")
+      e_has_sidx = (
+          isinstance(e_sidx, int)
+          and not isinstance(e_sidx, bool)
+          and e_sidx >= 0
+      )
+      open_sp_e = st.get("open_tool_spans")
+      open_tr_e = str(st.get("trace_id") or "")
+      pre_bl_e = int(st.get("pre_inv_step_baseline") or 0)
+      if (
+          isinstance(open_sp_e, Mapping)
+          and open_sp_e
+          and _pop_tool_span_entry(
+              dict(open_sp_e),
+              e_cid,
+              e_has_sidx,
+              e_sidx,
+              tool_name=e_tname,
+              trace_id=open_tr_e,
+              exec_fp=pt_efp_early,
+              allow_id_entry=True,
+              prior_turn_step_ceiling=pre_bl_e,
+              allow_unnumbered_prior_close=True,
+          )
+          is not None
+      ):
+        return False
+      cur_tr_active_e = bool(
+          st.get("turn_active", False) or st.get("turn_preseeded", False)
+      )
+      cur_ex_e = str(st.get("turn_execution_id") or "")
+      cur_efp_e = state_mod.execution_hash(cur_ex_e) if cur_ex_e else ""
+      all_metas_e = (
+          *step_tool_meta.values(),
+          *(
+              q_m
+              for q_list in step_tool_meta_queue.values()
+              if isinstance(q_list, list)
+              for q_m in q_list
+          ),
+      )
+      if cur_tr_active_e and (
+          (cur_efp_e and pt_efp_early == cur_efp_e)
+          or (
+              open_tr_e
+              and any(
+                  isinstance(m, Mapping)
+                  and str(m.get("trace_id") or "") == open_tr_e
+                  and str(m.get("exec_fp") or "") == pt_efp_early
+                  for m in all_metas_e
+              )
+          )
+      ):
+        return False
+      lst_e = st.get("last_stopped_turn")
+      lst_x_e = (
+          str(lst_e.get("x") or "")
+          if isinstance(lst_e, Mapping) and bool(lst_e.get("has_x"))
+          else ""
+      )
+      matches_lst_e = bool(lst_x_e and pt_efp12_early == lst_x_e)
+      in_prior_e = pt_efp12_early in prior_tx_exec_fps
+      has_prior_meta_e = any(
+          isinstance(m, Mapping)
+          and str(m.get("exec_fp") or "") == pt_efp_early
+          and (not open_tr_e or str(m.get("trace_id") or "") != open_tr_e)
+          for m in all_metas_e
+      )
+      if not (
+          (cur_tr_active_e and (matches_lst_e or in_prior_e or has_prior_meta_e))
+          or (
+              not cur_tr_active_e
+              and not matches_lst_e
+              and (in_prior_e or has_prior_meta_e)
+          )
+      ):
+        return False
+      if matches_lst_e:
+        _try_handle_stopped_post_tool_use(allow_active_turn=True)
+      return True
+
+    def _try_handle_stopped_post_tool_use(
+        *, allow_active_turn: bool = False
+    ) -> bool:
+      if not allow_active_turn and (
+          st.get("turn_active", True) or st.get("turn_preseeded", False)
+      ):
         return False
       lst = st.get("last_stopped_turn")
       if not isinstance(lst, Mapping):
@@ -9947,7 +10159,8 @@ def handle_hook(
           and entry["st"] >= 0
       }
       if (
-          transcript_path
+          not allow_active_turn
+          and transcript_path
           and not bool(lst.get("df"))
           and _peek_new_unread_tool_step(
               st,
@@ -10161,7 +10374,11 @@ def handle_hook(
               _collect_entry_error_digests(lm, privacy_mode=cfg.privacy_mode)
           )
         if _is_exact_failed_replay_match(
-            cand_ec, cand_eh_set, hook_ec=hook_ec, hook_eh_set=hook_eh_set
+            cand_ec,
+            cand_eh_set,
+            hook_ec=hook_ec,
+            hook_eh_set=hook_eh_set,
+            hook_has_explicit_error=bool(hook_error.strip()),
         ):
           is_earlier_replay = True
           break
@@ -10182,7 +10399,11 @@ def handle_hook(
               m, privacy_mode=cfg.privacy_mode
           )
           if _is_exact_failed_replay_match(
-              cand_ec, cand_eh_set, hook_ec=hook_ec, hook_eh_set=hook_eh_set
+              cand_ec,
+              cand_eh_set,
+              hook_ec=hook_ec,
+              hook_eh_set=hook_eh_set,
+              hook_has_explicit_error=bool(hook_error.strip()),
           ):
             is_earlier_replay = True
             break
@@ -11953,6 +12174,8 @@ def handle_hook(
                   reconciled_tool_spans,
                   max_per_step=state_mod._MAX_STEP_TOOL_META_QUEUE_PER_STEP,
                   max_keys=state_mod._MAX_STEP_TOOL_META,
+                  completed_tools=turn_completed_tools,
+                  privacy_mode=cfg.privacy_mode,
               )
             if int(st.get("transcript_offset") or 0) > 0:
               emitted_steps.discard(step_idx)
@@ -11973,6 +12196,11 @@ def handle_hook(
             meta_entry.setdefault("tool_call_id", tool_call_id)
           meta_entry["span_id"] = tool_span
           meta_entry["trace_id"] = trace_id
+          comp_exec_raw = str(
+              extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
+          )
+          if comp_exec_raw:
+            meta_entry["exec_fp"] = state_mod.execution_hash(comp_exec_raw)
           c_turn_ms = completed_entry.get("turn_ms")
           if isinstance(c_turn_ms, int) and not isinstance(c_turn_ms, bool) and c_turn_ms > 0:
             meta_entry.setdefault("turn_ms", c_turn_ms)
@@ -12146,6 +12374,8 @@ def handle_hook(
             existing_pre["span_id"] = tool_span
             existing_pre["trace_id"] = trace_id
             existing_pre["opened"] = True
+            if pre_exec_raw:
+              existing_pre["exec_fp"] = state_mod.execution_hash(pre_exec_raw)
             if cur_turn_ms > 0:
               existing_pre["turn_ms"] = cur_turn_ms
           else:
@@ -12167,6 +12397,8 @@ def handle_hook(
                   reconciled_tool_spans,
                   max_per_step=state_mod._MAX_STEP_TOOL_META_QUEUE_PER_STEP,
                   max_keys=state_mod._MAX_STEP_TOOL_META,
+                  completed_tools=turn_completed_tools,
+                  privacy_mode=cfg.privacy_mode,
               )
             new_meta: dict[str, Any] = {
                 "tool_name": tool_name,
@@ -12175,6 +12407,8 @@ def handle_hook(
                 "trace_id": trace_id,
                 "opened": True,
             }
+            if pre_exec_raw:
+              new_meta["exec_fp"] = state_mod.execution_hash(pre_exec_raw)
             if cur_turn_ms > 0:
               new_meta["turn_ms"] = cur_turn_ms
             if after_ms > 0:
@@ -12243,7 +12477,10 @@ def handle_hook(
           )
       )
 
-    elif event_name == "PostToolUse" and _try_handle_stopped_post_tool_use():
+    elif event_name == "PostToolUse" and (
+        _try_handle_stopped_post_tool_use()
+        or _try_handle_earlier_exec_post_tool_use()
+    ):
       pass
     elif event_name == "PostToolUse":
       _timed(lambda t: t.tool_ended(llm_timing, llm_named.get("p")))
@@ -12433,6 +12670,7 @@ def handle_hook(
               tool_call_id=tool_call_id,
               allow_span_match=isinstance(span_entry, Mapping),
               trace_id=call_trace_id,
+              exec_fp=pt_exec_fp,
           )
           if has_step_idx
           else None
@@ -12529,6 +12767,70 @@ def handle_hook(
           break
         if has_fresh_unread_step:
           existing_pt_meta = None
+      elif (
+          has_step_idx
+          and span_entry is None
+          and isinstance(existing_pt_meta, Mapping)
+          and isinstance(existing_pt_meta.get("ended_ms"), int)
+          and not isinstance(existing_pt_meta.get("ended_ms"), bool)
+      ):
+        h_ec_u = transcript_mod.extract_tool_exit_code(
+            {"content": hook_result}, tool_name=tool_name
+        )
+        if hook_error and h_ec_u == 0:
+          h_ec_u = None
+        h_failed_u = bool(hook_error) or (h_ec_u is not None and h_ec_u != 0)
+        has_h_out_u = bool(hook_error) or bool(hook_result) or h_ec_u is not None
+        raw_ex_ec_u = existing_pt_meta.get("exit_code")
+        ex_ec_u = (
+            raw_ex_ec_u
+            if isinstance(raw_ex_ec_u, int) and not isinstance(raw_ex_ec_u, bool)
+            else None
+        )
+        if has_h_out_u and (
+            (_meta_entry_is_failed(existing_pt_meta) and not h_failed_u)
+            or (
+                ex_ec_u is not None
+                and ex_ec_u != 0
+                and h_ec_u is not None
+                and h_ec_u != 0
+                and ex_ec_u != h_ec_u
+            )
+        ):
+          existing_pt_meta = None
+        elif new_steps:
+          compat_unread_cnt = 0
+          for s_cand_u in new_steps:
+            if not isinstance(s_cand_u, Mapping):
+              continue
+            s_idx_u = s_cand_u.get("step_index")
+            if (
+                not isinstance(s_idx_u, int)
+                or isinstance(s_idx_u, bool)
+                or s_idx_u != step_idx
+                or not transcript_mod.step_is_tool_step(s_cand_u)
+            ):
+              continue
+            s_name_u, s_cid_u = transcript_mod._step_tool_identity(s_cand_u)
+            if tool_call_id and s_cid_u and s_cid_u != tool_call_id:
+              continue
+            s_stype_u = str(s_cand_u.get("type") or "").upper()
+            eff_s_name_u = s_name_u or (
+                "" if s_stype_u in ("GENERIC", "TOOL") else s_stype_u.lower()
+            )
+            if (
+                tool_name
+                and tool_name != "unknown"
+                and eff_s_name_u
+                and not transcript_mod._tool_names_compatible(
+                    tool_name, eff_s_name_u
+                )
+            ):
+              continue
+            compat_unread_cnt += 1
+            if compat_unread_cnt >= 2:
+              existing_pt_meta = None
+              break
       if (
           has_step_idx
           and not tool_call_id
@@ -12696,6 +12998,7 @@ def handle_hook(
                 cand_eh_e,
                 hook_ec=chk_ec,
                 hook_eh_set=chk_eh_set,
+                hook_has_explicit_error=bool(hook_error.strip()),
             ):
               active_earlier_failed_replay = True
               break
@@ -12729,6 +13032,7 @@ def handle_hook(
                   cand_eh_q,
                   hook_ec=chk_ec,
                   hook_eh_set=chk_eh_set,
+                  hook_has_explicit_error=bool(hook_error.strip()),
               ):
                 active_earlier_failed_replay = True
                 break
@@ -12787,6 +13091,8 @@ def handle_hook(
                 reconciled_tool_spans,
                 max_per_step=state_mod._MAX_STEP_TOOL_META_QUEUE_PER_STEP,
                 max_keys=state_mod._MAX_STEP_TOOL_META,
+                completed_tools=turn_completed_tools,
+                privacy_mode=cfg.privacy_mode,
             )
           existing_spans_pt = _step_meta_spans(
               step_tool_meta, step_tool_meta_queue, s_key_pt
@@ -12894,7 +13200,19 @@ def handle_hook(
           meta_entry["span_id"] = tool_span
         if call_trace_id:
           meta_entry["trace_id"] = call_trace_id
+        eff_pt_efp = pt_exec_fp or (
+            str(span_entry.get("exec_fp") or "")
+            if isinstance(span_entry, Mapping)
+            else ""
+        )
+        if not eff_pt_efp and not late_prior_turn_close:
+          cur_ex_pt = str(st.get("turn_execution_id") or "")
+          if cur_ex_pt:
+            eff_pt_efp = state_mod.execution_hash(cur_ex_pt)
+        if eff_pt_efp:
+          meta_entry["exec_fp"] = eff_pt_efp
         meta_entry["ended_ms"] = now_ms
+        meta_entry.pop("stopped_ms", None)
         if latency_ms is not None:
           meta_entry["latency_ms"] = latency_ms
         hook_exit_code = transcript_mod.extract_tool_exit_code(
@@ -12975,8 +13293,20 @@ def handle_hook(
                 sm.get("failed") or sm.get("reconciled_failed")
             )
             sm["ended_ms"] = now_ms
+            sm.pop("stopped_ms", None)
             if call_trace_id:
               sm["trace_id"] = call_trace_id
+            eff_sm_efp = pt_exec_fp or (
+                str(span_entry.get("exec_fp") or "")
+                if isinstance(span_entry, Mapping)
+                else ""
+            )
+            if not eff_sm_efp and not late_prior_turn_close:
+              cur_ex_sm = str(st.get("turn_execution_id") or "")
+              if cur_ex_sm:
+                eff_sm_efp = state_mod.execution_hash(cur_ex_sm)
+            if eff_sm_efp:
+              sm["exec_fp"] = eff_sm_efp
             if latency_ms is not None:
               sm["latency_ms"] = latency_ms
             hook_exit_code = transcript_mod.extract_tool_exit_code(
@@ -13273,32 +13603,11 @@ def handle_hook(
             out_p.append((c_idx, cand))
           return out_p
 
-        def _preview_active_meta(
-            s_key_p: str,
-        ) -> list[tuple[int, Mapping[str, Any]]]:
-          if not s_key_p:
-            return []
-          out_a: list[tuple[int, Mapping[str, Any]]] = []
-          for c_idx, cand in enumerate(
-              transcript_mod._step_meta_candidates(
-                  step_tool_meta, step_tool_meta_queue, s_key_p
-              )
-          ):
-            c_span = str(cand.get("span_id") or "")
-            if (
-                cand.get("reconciled") is True
-                or (bool(c_span) and c_span in eff_consumed_spans_inc)
-                or (s_key_p, c_idx) in eff_consumed_meta_inc
-            ):
-              continue
-            out_a.append((c_idx, cand))
-          return out_a
-
         def _advance_batch_preview_to(upto_pos: int) -> None:
           nonlocal preview_cursor, preview_max_step_idx
           while preview_cursor < upto_pos:
-            prev_pos = preview_cursor
             prev_s = new_steps[preview_cursor]
+            prev_pos = preview_cursor
             preview_cursor += 1
             prev_idx = prev_s.get("step_index")
             if not (
@@ -13333,21 +13642,7 @@ def handle_hook(
                     transcript_mod.user_input_hash(u_text_p) if u_text_p else ""
                 )
                 rewound_p = bool(
-                    (prev_max_p is not None and prev_idx <= prev_max_p)
-                    or not transcript_mod._user_input_reuses_same_turn_prefix(
-                        new_steps,
-                        prev_pos,
-                        prev_idx,
-                        emitted_steps=eff_emitted_steps_inc,
-                        turn_planner_steps=eff_turn_planner_steps_inc,
-                        planner_tool_calls=eff_planner_inc,
-                        used_planner_slots=eff_used_inc,
-                        emitted_tool_steps=eff_emitted_inc,
-                        emitted_tool_sigs=eff_emitted_sigs_inc,
-                        privacy_mode=eff_sig_pm_inc,
-                        unconsumed_meta_for_step=_preview_active_meta,
-                        trace_id=trace_id,
-                    )
+                    prev_max_p is not None and prev_idx <= prev_max_p
                 )
                 if (
                     not rewound_p
@@ -13359,7 +13654,9 @@ def handle_hook(
                     )
                 ):
                   continue
-            elif prev_idx in eff_emitted_steps_inc:
+            elif prev_idx in eff_emitted_steps_inc or (
+                prev_is_tool and s_key_p in eff_emitted_sigs_inc
+            ):
               if not prev_is_tool:
                 continue
               allow_reuse_p = False
@@ -13370,6 +13667,25 @@ def handle_hook(
                 allow_reuse_p = True
               else:
                 for _, cand in _preview_unconsumed(s_key_p):
+                  has_newer_ok_pr = (
+                      transcript_mod._has_newer_non_failed_tool_step(
+                          new_steps,
+                          prev_pos,
+                          prev_idx,
+                          tool_name=str(cand.get("tool_name") or ""),
+                          tool_call_id=str(cand.get("tool_call_id") or ""),
+                      )
+                      if (
+                          cand.get("ended_ms") is not None
+                          and cand.get("failed") is None
+                          and cand.get("exit_code") is None
+                          and (
+                              cand.get("prior_tx_caught_up") is True
+                              or cand.get("reused_step") is True
+                          )
+                      )
+                      else False
+                  )
                   c_ok, _ = transcript_mod.step_matches_tool_meta(
                       prev_s,
                       cand,
@@ -13378,6 +13694,7 @@ def handle_hook(
                       emitted_tool_steps=eff_emitted_inc,
                       used_planner_slots=eff_used_inc,
                       explicit_used_planner_slots=eff_explicit_used_inc,
+                      has_newer_non_failed_step=has_newer_ok_pr,
                   )
                   if c_ok:
                     allow_reuse_p = True
@@ -13472,6 +13789,22 @@ def handle_hook(
                 for c_idx, cand in unconsumed_p:
                   if str(cand.get("tool_call_id") or "") != prev_cid:
                     continue
+                  has_newer_ok_pid = (
+                      transcript_mod._has_newer_non_failed_tool_step(
+                          new_steps,
+                          prev_pos,
+                          prev_idx,
+                          tool_name=str(cand.get("tool_name") or ""),
+                          tool_call_id=prev_cid,
+                      )
+                      if (
+                          cand.get("ended_ms") is not None
+                          and cand.get("reused_step") is True
+                          and cand.get("failed") is None
+                          and cand.get("exit_code") is None
+                      )
+                      else False
+                  )
                   c_ok, c_slot = transcript_mod.step_matches_tool_meta(
                       prev_s,
                       cand,
@@ -13480,6 +13813,7 @@ def handle_hook(
                       emitted_tool_steps=eff_emitted_inc,
                       used_planner_slots=eff_used_inc,
                       explicit_used_planner_slots=eff_explicit_used_inc,
+                      has_newer_non_failed_step=has_newer_ok_pid,
                   )
                   if c_ok:
                     matched_id_p.append((c_idx, cand, c_slot))
@@ -13502,6 +13836,22 @@ def handle_hook(
                   for c_idx, cand in unconsumed_p:
                     if prev_cid and str(cand.get("tool_call_id") or "") == prev_cid:
                       continue
+                    has_newer_ok_pc = (
+                        transcript_mod._has_newer_non_failed_tool_step(
+                            new_steps,
+                            prev_pos,
+                            prev_idx,
+                            tool_name=str(cand.get("tool_name") or ""),
+                            tool_call_id=str(cand.get("tool_call_id") or ""),
+                        )
+                        if (
+                            cand.get("ended_ms") is not None
+                            and cand.get("prior_tx_caught_up") is True
+                            and cand.get("failed") is None
+                            and cand.get("exit_code") is None
+                        )
+                        else False
+                    )
                     c_ok, c_slot = transcript_mod.step_matches_tool_meta(
                         prev_s,
                         cand,
@@ -13510,6 +13860,7 @@ def handle_hook(
                         emitted_tool_steps=eff_emitted_inc,
                         used_planner_slots=eff_used_inc,
                         explicit_used_planner_slots=eff_explicit_used_inc,
+                        has_newer_non_failed_step=has_newer_ok_pc,
                     )
                     if c_ok:
                       matched_p_to_score.append((c_idx, cand, c_slot))
@@ -13955,11 +14306,7 @@ def handle_hook(
                 else None
             )
             old_tool_s = str(old_c.get("tool_name") or "") or tool_name
-            if not (
-                old_c.get("failed") is True
-                and old_ec_s is None
-                and old_tool_s.lower() in transcript_mod._COMMAND_TOOL_NAMES
-            ):
+            if not (old_c.get("failed") is True and old_ec_s is None):
               continue
             old_cid_s = str(old_c.get("tool_call_id") or "")
             raw_after_s = old_c.get("after_ms")
@@ -13997,7 +14344,7 @@ def handle_hook(
                   or bool(cand_err_s)
                   or (cand_ec_s is not None and cand_ec_s != 0)
               )
-              if cand_failed_s or cand_ec_s != 0:
+              if cand_failed_s or (cand_ec_s is not None and cand_ec_s != 0):
                 continue
               c_planner_s, c_emitted_s, c_used_s, c_exp_s = cand_batch_states[
                   cand_pos
@@ -19333,6 +19680,23 @@ def handle_hook(
             **({"tl": stop_tl_snapshot} if stop_tl_snapshot else {}),
         }
         turn_completed_tools.clear()
+        for m_stop in (
+            *step_tool_meta.values(),
+            *(
+                q_m
+                for q_list in step_tool_meta_queue.values()
+                if isinstance(q_list, list)
+                for q_m in q_list
+            ),
+        ):
+          if (
+              isinstance(m_stop, dict)
+              and str(m_stop.get("trace_id") or "") == trace_id
+              and m_stop.get("ended_ms") is None
+              and m_stop.get("stopped_ms") is None
+              and _meta_entry_is_unreconciled(m_stop, reconciled_tool_spans)
+          ):
+            m_stop["stopped_ms"] = now_ms
         _snapshot_prior_turn_identity(extra_exec_id=stop_exec_id)
         st["turn_had_post_inv"] = False
         st["turn_had_tx_planner"] = False

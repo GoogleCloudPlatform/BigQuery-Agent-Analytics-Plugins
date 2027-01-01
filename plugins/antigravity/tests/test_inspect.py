@@ -7741,28 +7741,29 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
                 ],
             )
 
-        with self.subTest(case="cross_turn_exact_span_id_merges_hook_failure_override"):
-            items_ov = [
-                _mk(10.0, "begin1", "INVOCATION_STARTING", "inv-1", init_steps=0),
-                _mk(11.0, "start1", "TOOL_STARTING", "inv-1", span=shared, step=2, tool="run_command", cid="cid-late"),
-                _mk(11.5, "prov1", "TOOL_COMPLETED", "inv-1", span=shared, step=2, tool="run_command", cid="cid-late", status="OK", prov=True),
-                _mk(12.0, "done1", "INVOCATION_COMPLETED", "inv-1"),
-                _mk(12.5, "ov1", "TOOL_COMPLETED", "inv-1", span=shared, step=2, tool="run_command", cid="cid-late", status="ERROR", error_msg="boom", override=True),
-                _mk(20.0, "begin2", "INVOCATION_STARTING", "inv-2", init_steps=2),
-                _mk(11.0, "tx1-late", "TOOL_COMPLETED", "inv-2", span=shared, step=2, tool="run_command", cid="cid-late", status="OK", prov=False),
+        with self.subTest(case="cross_turn_exact_span_id_does_not_hijack_other_invocation_override"):
+            items_no_hijack = [
+                _mk(10.0, "b1", "INVOCATION_STARTING", "inv-1", init_steps=0),
+                _mk(11.0, "s1", "TOOL_STARTING", "inv-1", span=shared, step=2, tool="run_command", cid="c1"),
+                _mk(11.5, "p1", "TOOL_COMPLETED", "inv-1", span=shared, step=2, tool="run_command", cid="c1", status="OK", prov=True),
+                _mk(12.0, "d1", "INVOCATION_COMPLETED", "inv-1"),
+                _mk(12.5, "ov1", "TOOL_COMPLETED", "inv-1", span=shared, step=2, tool="run_command", cid="c1", status="ERROR", error_msg="turn1 boom", override=True),
+                _mk(20.0, "b2", "INVOCATION_STARTING", "inv-2", init_steps=0),
+                _mk(21.0, "s2", "TOOL_STARTING", "inv-2", span=shared, step=2, tool="run_command", cid="c1"),
+                _mk(21.5, "p2", "TOOL_COMPLETED", "inv-2", span=shared, step=2, tool="run_command", cid="c1", status="OK", prov=True),
+                _mk(21.0, "tx2", "TOOL_COMPLETED", "inv-2", span=shared, step=2, tool="run_command", cid="c1", status="OK", prov=False),
             ]
-            out_ov = [
-                (r["event_id"], r["status"], r.get("error_message"))
-                for r in ti._timeline(items_ov)
+            out_no_hijack = [
+                (r["event_id"], r["invocation_id"], r["status"], r.get("error_message"))
+                for r in ti._timeline(items_no_hijack)
+                if r["event_type"] == "TOOL_COMPLETED"
             ]
             self.assertEqual(
-                out_ov,
+                out_no_hijack,
                 [
-                    ("begin1", "OK", None),
-                    ("start1", "OK", None),
-                    ("tx1-late", "ERROR", "boom"),
-                    ("done1", "OK", None),
-                    ("begin2", "OK", None),
+                    ("p1", "inv-1", "OK", None),
+                    ("ov1", "inv-1", "ERROR", "turn1 boom"),
+                    ("tx2", "inv-2", "OK", None),
                 ],
             )
 

@@ -2901,8 +2901,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
             span_eq = bool(ov_span and s_span and ov_span == s_span)
             cid_eq = bool(ov_cid and s_cid and ov_cid == s_cid)
             if ov_inv and s_inv and ov_inv != s_inv:
-                if not (span_eq and cid_eq):
-                    return False
+                return False
             if ov_span and s_span and ov_span != s_span:
                 return False
             if ov_cid and s_cid and ov_cid != s_cid:
@@ -2958,57 +2957,52 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 ):
                     merged_override_idxs.add(dup_idx)
 
-        # Pass 1: exact span_id matches take priority over call_id-only fallbacks
-        # (prefer same-invocation matches across all steps before cross-invocation exact (span, id)).
-        for allow_cross_inv in (False, True):
-            for idx_tx, (s_inv, s_step, s_span, s_cid, s_tool) in tx_ov_meta.items():
-                if idx_tx in merged_tx_idxs or not s_span:
+        # Pass 1: exact span_id matches take priority over call_id-only fallbacks.
+        for idx_tx, (s_inv, s_step, s_span, s_cid, s_tool) in tx_ov_meta.items():
+            if idx_tx in merged_tx_idxs or not s_span:
+                continue
+            best_ov: tuple[tuple[int, int, int], int, dict[str, Any], str, int | None, str, str] | None = None
+            for ov_idx, (_, ov_inv, ov_step, ov_span, ov_cid, ov_tool, ov_row) in enumerate(
+                failure_overrides
+            ):
+                if ov_idx in merged_override_idxs or not ov_span or ov_span != s_span:
                     continue
-                best_ov: tuple[tuple[int, int, int], int, dict[str, Any], str, int | None, str, str] | None = None
-                for ov_idx, (_, ov_inv, ov_step, ov_span, ov_cid, ov_tool, ov_row) in enumerate(
-                    failure_overrides
+                if not _ov_compatible(
+                    ov_inv,
+                    ov_step,
+                    ov_span,
+                    ov_cid,
+                    ov_tool,
+                    s_inv=s_inv,
+                    s_step=s_step,
+                    s_span=s_span,
+                    s_cid=s_cid,
+                    s_tool=s_tool,
                 ):
-                    if ov_idx in merged_override_idxs or not ov_span or ov_span != s_span:
-                        continue
-                    is_cross_inv = bool(ov_inv and s_inv and ov_inv != s_inv)
-                    if is_cross_inv and not allow_cross_inv:
-                        continue
-                    if not _ov_compatible(
-                        ov_inv,
-                        ov_step,
-                        ov_span,
-                        ov_cid,
-                        ov_tool,
-                        s_inv=s_inv,
-                        s_step=s_step,
-                        s_span=s_span,
-                        s_cid=s_cid,
-                        s_tool=s_tool,
-                    ):
-                        continue
-                    score = (
-                        1 if (ov_inv and s_inv and ov_inv == s_inv) else 0,
-                        1 if (ov_cid and s_cid and ov_cid == s_cid) else 0,
-                        ov_idx,
-                    )
-                    if best_ov is None or score > best_ov[0]:
-                        best_ov = (score, ov_idx, ov_row, ov_inv, ov_step, ov_span, ov_cid)
-                if best_ov is not None:
-                    _, ov_idx_m, ov_row_m, c_inv, c_step, c_span, c_cid = best_ov
-                    key, step, inv, ended, denied, row, _ = tx_steps[idx_tx]
-                    tx_steps[idx_tx] = (
-                        key,
-                        step,
-                        inv,
-                        ended,
-                        denied,
-                        _merge_hook_failure_override(row, ov_row_m),
-                        None,
-                    )
-                    merged_tx_idxs.add(idx_tx)
-                    _consume_dups(
-                        ov_idx_m, c_inv=c_inv, c_step=c_step, c_span=c_span, c_cid=c_cid
-                    )
+                    continue
+                score = (
+                    1 if (ov_inv and s_inv and ov_inv == s_inv) else 0,
+                    1 if (ov_cid and s_cid and ov_cid == s_cid) else 0,
+                    ov_idx,
+                )
+                if best_ov is None or score > best_ov[0]:
+                    best_ov = (score, ov_idx, ov_row, ov_inv, ov_step, ov_span, ov_cid)
+            if best_ov is not None:
+                _, ov_idx_m, ov_row_m, c_inv, c_step, c_span, c_cid = best_ov
+                key, step, inv, ended, denied, row, _ = tx_steps[idx_tx]
+                tx_steps[idx_tx] = (
+                    key,
+                    step,
+                    inv,
+                    ended,
+                    denied,
+                    _merge_hook_failure_override(row, ov_row_m),
+                    None,
+                )
+                merged_tx_idxs.add(idx_tx)
+                _consume_dups(
+                    ov_idx_m, c_inv=c_inv, c_step=c_step, c_span=c_span, c_cid=c_cid
+                )
 
         # Pass 2: 1-to-1 call_id matches when neither span_id nor step conflicts.
         for idx_tx, (s_inv, s_step, s_span, s_cid, s_tool) in tx_ov_meta.items():

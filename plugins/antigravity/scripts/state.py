@@ -2759,6 +2759,9 @@ def _sanitize_step_tool_meta_entry(
     entry["span_id"] = v["span_id"][:64]
   if isinstance(v.get("trace_id"), str) and v["trace_id"]:
     entry["trace_id"] = v["trace_id"][:64]
+  efp = v.get("exec_fp")
+  if isinstance(efp, str) and len(efp) == 24 and _is_hex_hash(efp):
+    entry["exec_fp"] = efp
   lat = v.get("latency_ms")
   if isinstance(lat, dict):
     clean_lat = {
@@ -2806,7 +2809,14 @@ def _sanitize_step_tool_meta_entry(
   ):
     if v.get(bkey) is True:
       entry[bkey] = True
-  for tkey in ("turn_ms", "after_ms", "same_id_after_ms", "ended_ms", "stale_ms"):
+  for tkey in (
+      "turn_ms",
+      "after_ms",
+      "same_id_after_ms",
+      "ended_ms",
+      "stopped_ms",
+      "stale_ms",
+  ):
     tval = v.get(tkey)
     if (
         isinstance(tval, int)
