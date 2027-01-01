@@ -1295,6 +1295,15 @@ def _call_matches_tx_step(
             ):
                 return False
     if id_match or span_match:
+        if call.inv and s_inv and call.inv != s_inv:
+            if call.end_key is not None and step_at > float(call.end_key[0]) + 1e-9:
+                return False
+            if next_call_at is not None and next_call_at > 0.0:
+                if (
+                    math.floor(step_at) >= math.floor(next_call_at)
+                    and math.floor(next_call_at) > math.floor(call.max_at)
+                ):
+                    return False
         return True
     if call.earlier_end_at > 0.0:
         bound = call.earlier_end_at if has_subsec else math.floor(call.earlier_end_at)
@@ -1649,6 +1658,7 @@ class _StepCallIndex:
         s_code: int | None,
         s_failed: bool,
         suffix_min: list[float] | None = None,
+        require_same_inv: bool = False,
     ) -> int | None:
         if not lookup_key:
             return None
@@ -1667,6 +1677,8 @@ class _StepCallIndex:
             if step_at + 1e-9 < eff_suffix_min[idx_c]:
                 break
             cand = calls[idx_c]
+            if require_same_inv and not (cand.inv and s_inv and cand.inv == s_inv):
+                continue
             if _call_matches_tx_step(
                 cand,
                 step_at=step_at,
@@ -1693,42 +1705,45 @@ class _StepCallIndex:
         s_failed: bool,
     ) -> _HookCall | None:
         calls = self.calls
-        # Rank 0: exact span_id or tool_call_id match (pick earliest index).
-        r0_span = self._first_in_bucket(
-            self.by_span,
-            self.span_pos,
-            s_span,
-            step_at=step_at,
-            s_inv=s_inv,
-            s_span=s_span,
-            s_tool=s_tool,
-            s_id=s_id,
-            s_code=s_code,
-            s_failed=s_failed,
-            suffix_min=self.turn_suffix_min_req,
-        )
-        r0_id = self._first_in_bucket(
-            self.by_id,
-            self.id_pos,
-            s_id,
-            step_at=step_at,
-            s_inv=s_inv,
-            s_span=s_span,
-            s_tool=s_tool,
-            s_id=s_id,
-            s_code=s_code,
-            s_failed=s_failed,
-            suffix_min=self.turn_suffix_min_req,
-        )
+        # Rank 0: exact span_id or tool_call_id match (prefer same_inv before cross-inv).
         best_r0: int | None = None
-        if r0_span is not None and r0_id is not None:
-            best_r0 = r0_span if r0_span <= r0_id else r0_id
-        elif r0_span is not None:
-            best_r0 = r0_span
-        elif r0_id is not None:
-            best_r0 = r0_id
-        if best_r0 is not None:
-            return self._mark_matched(best_r0)
+        for req_same in ((True, False) if s_inv else (False,)):
+            r0_span = self._first_in_bucket(
+                self.by_span,
+                self.span_pos,
+                s_span,
+                step_at=step_at,
+                s_inv=s_inv,
+                s_span=s_span,
+                s_tool=s_tool,
+                s_id=s_id,
+                s_code=s_code,
+                s_failed=s_failed,
+                suffix_min=self.turn_suffix_min_req,
+                require_same_inv=req_same,
+            )
+            r0_id = self._first_in_bucket(
+                self.by_id,
+                self.id_pos,
+                s_id,
+                step_at=step_at,
+                s_inv=s_inv,
+                s_span=s_span,
+                s_tool=s_tool,
+                s_id=s_id,
+                s_code=s_code,
+                s_failed=s_failed,
+                suffix_min=self.turn_suffix_min_req,
+                require_same_inv=req_same,
+            )
+            if r0_span is not None and r0_id is not None:
+                best_r0 = r0_span if r0_span <= r0_id else r0_id
+            elif r0_span is not None:
+                best_r0 = r0_span
+            elif r0_id is not None:
+                best_r0 = r0_id
+            if best_r0 is not None:
+                return self._mark_matched(best_r0)
 
         # Rank 1: same-invocation compatible call.
         if s_inv:
@@ -2883,16 +2898,17 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
             s_cid: str,
             s_tool: str,
         ) -> bool:
+            span_eq = bool(ov_span and s_span and ov_span == s_span)
+            cid_eq = bool(ov_cid and s_cid and ov_cid == s_cid)
             if ov_inv and s_inv and ov_inv != s_inv:
-                return False
+                if not (span_eq and cid_eq):
+                    return False
             if ov_span and s_span and ov_span != s_span:
                 return False
             if ov_cid and s_cid and ov_cid != s_cid:
                 return False
             if ov_step is not None and ov_step != s_step:
                 return False
-            span_eq = bool(ov_span and s_span and ov_span == s_span)
-            cid_eq = bool(ov_cid and s_cid and ov_cid == s_cid)
             if ov_inv and not s_inv and not span_eq:
                 return False
             if not (span_eq or cid_eq):
@@ -2942,52 +2958,57 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 ):
                     merged_override_idxs.add(dup_idx)
 
-        # Pass 1: exact span_id matches take priority over call_id-only fallbacks.
-        for idx_tx, (s_inv, s_step, s_span, s_cid, s_tool) in tx_ov_meta.items():
-            if not s_span:
-                continue
-            best_ov: tuple[tuple[int, int, int], int, dict[str, Any], str, int | None, str, str] | None = None
-            for ov_idx, (_, ov_inv, ov_step, ov_span, ov_cid, ov_tool, ov_row) in enumerate(
-                failure_overrides
-            ):
-                if ov_idx in merged_override_idxs or not ov_span or ov_span != s_span:
+        # Pass 1: exact span_id matches take priority over call_id-only fallbacks
+        # (prefer same-invocation matches across all steps before cross-invocation exact (span, id)).
+        for allow_cross_inv in (False, True):
+            for idx_tx, (s_inv, s_step, s_span, s_cid, s_tool) in tx_ov_meta.items():
+                if idx_tx in merged_tx_idxs or not s_span:
                     continue
-                if not _ov_compatible(
-                    ov_inv,
-                    ov_step,
-                    ov_span,
-                    ov_cid,
-                    ov_tool,
-                    s_inv=s_inv,
-                    s_step=s_step,
-                    s_span=s_span,
-                    s_cid=s_cid,
-                    s_tool=s_tool,
+                best_ov: tuple[tuple[int, int, int], int, dict[str, Any], str, int | None, str, str] | None = None
+                for ov_idx, (_, ov_inv, ov_step, ov_span, ov_cid, ov_tool, ov_row) in enumerate(
+                    failure_overrides
                 ):
-                    continue
-                score = (
-                    1 if (ov_inv and s_inv and ov_inv == s_inv) else 0,
-                    1 if (ov_cid and s_cid and ov_cid == s_cid) else 0,
-                    ov_idx,
-                )
-                if best_ov is None or score > best_ov[0]:
-                    best_ov = (score, ov_idx, ov_row, ov_inv, ov_step, ov_span, ov_cid)
-            if best_ov is not None:
-                _, ov_idx_m, ov_row_m, c_inv, c_step, c_span, c_cid = best_ov
-                key, step, inv, ended, denied, row, _ = tx_steps[idx_tx]
-                tx_steps[idx_tx] = (
-                    key,
-                    step,
-                    inv,
-                    ended,
-                    denied,
-                    _merge_hook_failure_override(row, ov_row_m),
-                    None,
-                )
-                merged_tx_idxs.add(idx_tx)
-                _consume_dups(
-                    ov_idx_m, c_inv=c_inv, c_step=c_step, c_span=c_span, c_cid=c_cid
-                )
+                    if ov_idx in merged_override_idxs or not ov_span or ov_span != s_span:
+                        continue
+                    is_cross_inv = bool(ov_inv and s_inv and ov_inv != s_inv)
+                    if is_cross_inv and not allow_cross_inv:
+                        continue
+                    if not _ov_compatible(
+                        ov_inv,
+                        ov_step,
+                        ov_span,
+                        ov_cid,
+                        ov_tool,
+                        s_inv=s_inv,
+                        s_step=s_step,
+                        s_span=s_span,
+                        s_cid=s_cid,
+                        s_tool=s_tool,
+                    ):
+                        continue
+                    score = (
+                        1 if (ov_inv and s_inv and ov_inv == s_inv) else 0,
+                        1 if (ov_cid and s_cid and ov_cid == s_cid) else 0,
+                        ov_idx,
+                    )
+                    if best_ov is None or score > best_ov[0]:
+                        best_ov = (score, ov_idx, ov_row, ov_inv, ov_step, ov_span, ov_cid)
+                if best_ov is not None:
+                    _, ov_idx_m, ov_row_m, c_inv, c_step, c_span, c_cid = best_ov
+                    key, step, inv, ended, denied, row, _ = tx_steps[idx_tx]
+                    tx_steps[idx_tx] = (
+                        key,
+                        step,
+                        inv,
+                        ended,
+                        denied,
+                        _merge_hook_failure_override(row, ov_row_m),
+                        None,
+                    )
+                    merged_tx_idxs.add(idx_tx)
+                    _consume_dups(
+                        ov_idx_m, c_inv=c_inv, c_step=c_step, c_span=c_span, c_cid=c_cid
+                    )
 
         # Pass 2: 1-to-1 call_id matches when neither span_id nor step conflicts.
         for idx_tx, (s_inv, s_step, s_span, s_cid, s_tool) in tx_ov_meta.items():

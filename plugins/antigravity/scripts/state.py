@@ -2806,7 +2806,7 @@ def _sanitize_step_tool_meta_entry(
   ):
     if v.get(bkey) is True:
       entry[bkey] = True
-  for tkey in ("turn_ms", "after_ms", "ended_ms", "stale_ms"):
+  for tkey in ("turn_ms", "after_ms", "same_id_after_ms", "ended_ms", "stale_ms"):
     tval = v.get(tkey)
     if (
         isinstance(tval, int)

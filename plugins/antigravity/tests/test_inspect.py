@@ -7654,6 +7654,134 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
         ]
         self.assertEqual(tool_comps, ["tx1-late"])
 
+    def test_cross_turn_exact_span_id_prefers_same_inv_and_merges_late_override(
+        self,
+    ) -> None:
+        """Cross-turn exact (span_id, tool_call_id) preserves Turn-1 errors and merges late overrides."""
+        import trace_inspector as ti
+
+        shared = "aaaa1111bbbb2222"
+
+        def _mk(
+            ts: float,
+            eid: str,
+            et: str,
+            inv: str,
+            *,
+            span: str | None = None,
+            step: int | None = None,
+            tool: str | None = None,
+            cid: str | None = None,
+            status: str = "OK",
+            error_msg: str | None = None,
+            prov: bool = False,
+            override: bool = False,
+            init_steps: int | None = None,
+            exit_code: int | None = None,
+        ) -> tuple[tuple[float, str, float], dict[str, object]]:
+            attrs: dict[str, object] = {}
+            if step is not None:
+                attrs["step_index"] = step
+            if tool is not None:
+                attrs["tool_name"] = tool
+            if cid is not None:
+                attrs["tool_call_id"] = cid
+            if prov:
+                attrs["transcript_pending"] = True
+            if override:
+                attrs["hook_failure_override"] = True
+            if init_steps is not None:
+                attrs["initial_num_steps"] = init_steps
+            if exit_code is not None:
+                attrs["exit_code"] = exit_code
+            row: dict[str, object] = {
+                "event_id": eid,
+                "event_type": et,
+                "invocation_id": inv,
+                "span_id": span or eid,
+                "status": status,
+                "attributes": json.dumps(attrs),
+                "content": json.dumps(
+                    {
+                        **({"tool": tool} if tool else {}),
+                        **({"tool_call_id": cid} if cid else {}),
+                        **({"exit_code": exit_code} if exit_code is not None else {}),
+                    }
+                ),
+            }
+            if error_msg is not None:
+                row["error_message"] = error_msg
+            return ((ts, "f", ts), row)
+
+        with self.subTest(case="colliding_span_id_keeps_turn1_error_and_turn2_order"):
+            items_collide = [
+                _mk(10.0, "b1", "INVOCATION_STARTING", "inv-1", init_steps=0),
+                _mk(11.0, "s1", "TOOL_STARTING", "inv-1", span=shared, step=2, tool="run_command", cid="c1"),
+                _mk(11.5, "p1", "TOOL_COMPLETED", "inv-1", span=shared, step=2, tool="run_command", cid="c1", status="ERROR", prov=True),
+                _mk(12.0, "d1", "INVOCATION_COMPLETED", "inv-1"),
+                _mk(20.0, "b2", "INVOCATION_STARTING", "inv-2", init_steps=2),
+                _mk(21.0, "s2", "TOOL_STARTING", "inv-2", span=shared, step=2, tool="run_command", cid="c1"),
+                _mk(21.5, "p2", "TOOL_COMPLETED", "inv-2", span=shared, step=2, tool="run_command", cid="c1", status="OK", prov=True),
+                _mk(21.0, "tx2", "TOOL_COMPLETED", "inv-2", span=shared, step=2, tool="run_command", cid="c1", status="OK", prov=False),
+            ]
+            out_collide = [
+                (r["event_id"], r["invocation_id"], r["status"])
+                for r in ti._timeline(items_collide)
+            ]
+            self.assertEqual(
+                out_collide,
+                [
+                    ("b1", "inv-1", "OK"),
+                    ("s1", "inv-1", "OK"),
+                    ("p1", "inv-1", "ERROR"),
+                    ("d1", "inv-1", "OK"),
+                    ("b2", "inv-2", "OK"),
+                    ("s2", "inv-2", "OK"),
+                    ("tx2", "inv-2", "OK"),
+                ],
+            )
+
+        with self.subTest(case="cross_turn_exact_span_id_merges_hook_failure_override"):
+            items_ov = [
+                _mk(10.0, "begin1", "INVOCATION_STARTING", "inv-1", init_steps=0),
+                _mk(11.0, "start1", "TOOL_STARTING", "inv-1", span=shared, step=2, tool="run_command", cid="cid-late"),
+                _mk(11.5, "prov1", "TOOL_COMPLETED", "inv-1", span=shared, step=2, tool="run_command", cid="cid-late", status="OK", prov=True),
+                _mk(12.0, "done1", "INVOCATION_COMPLETED", "inv-1"),
+                _mk(12.5, "ov1", "TOOL_COMPLETED", "inv-1", span=shared, step=2, tool="run_command", cid="cid-late", status="ERROR", error_msg="boom", override=True),
+                _mk(20.0, "begin2", "INVOCATION_STARTING", "inv-2", init_steps=2),
+                _mk(11.0, "tx1-late", "TOOL_COMPLETED", "inv-2", span=shared, step=2, tool="run_command", cid="cid-late", status="OK", prov=False),
+            ]
+            out_ov = [
+                (r["event_id"], r["status"], r.get("error_message"))
+                for r in ti._timeline(items_ov)
+            ]
+            self.assertEqual(
+                out_ov,
+                [
+                    ("begin1", "OK", None),
+                    ("start1", "OK", None),
+                    ("tx1-late", "ERROR", "boom"),
+                    ("done1", "OK", None),
+                    ("begin2", "OK", None),
+                ],
+            )
+
+        with self.subTest(case="cross_turn_exact_span_id_provisional_ok_reconciles_late_error"):
+            items_err = [
+                _mk(10.0, "b1", "INVOCATION_STARTING", "inv-1", init_steps=0),
+                _mk(11.0, "s1", "TOOL_STARTING", "inv-1", span=shared, step=2, tool="view_file", cid="cid-vf"),
+                _mk(11.5, "p1", "TOOL_COMPLETED", "inv-1", span=shared, step=2, tool="view_file", cid="cid-vf", status="OK", prov=True),
+                _mk(12.0, "d1", "INVOCATION_COMPLETED", "inv-1"),
+                _mk(20.0, "b2", "INVOCATION_STARTING", "inv-2", init_steps=2),
+                _mk(11.0, "tx1-err", "TOOL_COMPLETED", "inv-2", span=shared, step=2, tool="view_file", cid="cid-vf", status="ERROR", error_msg="not found", prov=False),
+            ]
+            out_err = [
+                (r["event_id"], r["status"])
+                for r in ti._timeline(items_err)
+                if r["event_type"] == "TOOL_COMPLETED"
+            ]
+            self.assertEqual(out_err, [("tx1-err", "ERROR")])
+
 
 if __name__ == "__main__":
     unittest.main()

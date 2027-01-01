@@ -2819,7 +2819,7 @@ def _record_prior_ended_entry(
       target[k] = ended_ms
 
 
-def _inherited_after_ms(
+def _inherited_after_ms_with_same_id(
     prev_meta: Any,
     *,
     queued_metas: Sequence[Any] = (),
@@ -2830,15 +2830,12 @@ def _inherited_after_ms(
     max_prior_keys: int = 32,
     now_ms: int = 0,
     reconciled_tool_spans: Collection[str] | None = None,
-) -> tuple[int, dict[str, int]]:
-  """Returns `(after_ms, prior_ended_by_tool)` inherited from prior step entries.
+) -> tuple[int, int, dict[str, int]]:
+  """Returns `(after_ms, same_id_after_ms, prior_ended_by_tool)` from prior entries.
 
-  Inspects both `prev_meta` and any queued displaced entries for the same step
-  index. Same-turn parallel siblings (distinguished by distinct non-empty call
-  IDs or incompatible known tool names) do not advance `after_ms` to each
-  other's `ended_ms`, while a bounded same-turn `prior_ended_by_tool` map
-  preserves earlier compatible `ended_ms` floors across sibling displacements
-  even after the earlier call reconciles and leaves the queue.
+  `same_id_after_ms` only advances from prior turns or same-turn entries with a
+  matching `tool_call_id` (`i:{id}:*` / `if:{id}:*`), so ID-less parallel calls
+  never split a proven distinct `tool_call_id` step.
   """
   entries: list[Mapping[str, Any]] = []
   if isinstance(prev_meta, Mapping):
@@ -2850,7 +2847,7 @@ def _inherited_after_ms(
       if isinstance(q_entry, Mapping):
         entries.append(q_entry)
   if not entries:
-    return 0, {}
+    return 0, 0, {}
 
   cur_tk = _tool_compat_key_for_after_ms(tool_name, transcript_mod)
   cur_fam = (
@@ -2859,12 +2856,15 @@ def _inherited_after_ms(
       else ""
   )
   after_ms = 0
+  same_id_after_ms = 0
   carried_prior: dict[str, int] = {}
 
   for entry in entries:
     e_after = int(entry.get("after_ms") or 0)
+    e_same_id_after = int(entry.get("same_id_after_ms") or 0)
     e_ended = int(entry.get("ended_ms") or 0)
     e_trace = str(entry.get("trace_id") or "")
+    e_cid = str(entry.get("tool_call_id") or "")
     if not (trace_id and e_trace == trace_id):
       cross_floor = max(e_ended, e_after)
       raw_prior_x = entry.get("prior_ended_by_tool")
@@ -2874,6 +2874,8 @@ def _inherited_after_ms(
             cross_floor = pv
       if cross_floor > after_ms:
         after_ms = cross_floor
+      if tool_call_id and cross_floor > same_id_after_ms:
+        same_id_after_ms = cross_floor
       if cross_floor > carried_prior.get("t:", 0):
         carried_prior["t:"] = cross_floor
       continue
@@ -2894,7 +2896,8 @@ def _inherited_after_ms(
         after_ms = e_after
       if e_after > carried_prior.get("t:", 0):
         carried_prior["t:"] = e_after
-    e_cid = str(entry.get("tool_call_id") or "")
+      if tool_call_id and e_cid == tool_call_id and e_same_id_after > same_id_after_ms:
+        same_id_after_ms = e_same_id_after
     e_tool_raw = str(entry.get("tool_name") or "")
     e_tk = _tool_compat_key_for_after_ms(e_tool_raw, transcript_mod)
     e_fam = (
@@ -2920,6 +2923,9 @@ def _inherited_after_ms(
       )
       if not is_parallel_sib:
         after_ms = max(after_ms, e_ended)
+        same_id_match = bool(tool_call_id and e_cid == tool_call_id)
+        if same_id_match:
+          same_id_after_ms = max(same_id_after_ms, e_ended)
         if (
             now_ms > 0
             and reconciled_tool_spans is not None
@@ -2927,6 +2933,8 @@ def _inherited_after_ms(
             and _meta_entry_is_failed(entry)
         ):
           after_ms = max(after_ms, now_ms)
+          if same_id_match:
+            same_id_after_ms = max(same_id_after_ms, now_ms)
 
   if carried_prior:
     if not tool_call_id and not cur_tk:
@@ -2955,6 +2963,23 @@ def _inherited_after_ms(
       lv = carried_prior.get(lk, 0)
       if lv > after_ms:
         after_ms = lv
+    if tool_call_id:
+      if not cur_tk:
+        same_id_keys: list[str] = ["t:", f"i:{tool_call_id}:*"]
+      else:
+        same_id_keys = [
+            "t:",
+            f"i:{tool_call_id}:{cur_tk}",
+            f"i:{tool_call_id}:",
+        ]
+        if cur_tk in ("code_action", "mcp_tool"):
+          same_id_keys.append(f"if:{tool_call_id}:{cur_tk}")
+        elif cur_fam and cur_fam != cur_tk:
+          same_id_keys.append(f"i:{tool_call_id}:{cur_fam}")
+      for lk in same_id_keys:
+        lv = carried_prior.get(lk, 0)
+        if lv > same_id_after_ms:
+          same_id_after_ms = lv
     if len(carried_prior) > max_prior_keys:
       turn_floor = carried_prior.pop("t:", 0)
       keep_n = max(0, max_prior_keys - (1 if turn_floor > 0 else 0))
@@ -2965,6 +2990,33 @@ def _inherited_after_ms(
       if turn_floor > 0:
         carried_prior["t:"] = turn_floor
 
+  return after_ms, same_id_after_ms, carried_prior
+
+
+def _inherited_after_ms(
+    prev_meta: Any,
+    *,
+    queued_metas: Sequence[Any] = (),
+    trace_id: str,
+    tool_name: str,
+    tool_call_id: str,
+    transcript_mod: Any,
+    max_prior_keys: int = 32,
+    now_ms: int = 0,
+    reconciled_tool_spans: Collection[str] | None = None,
+) -> tuple[int, dict[str, int]]:
+  """Returns `(after_ms, prior_ended_by_tool)` inherited from prior step entries."""
+  after_ms, _, carried_prior = _inherited_after_ms_with_same_id(
+      prev_meta,
+      queued_metas=queued_metas,
+      trace_id=trace_id,
+      tool_name=tool_name,
+      tool_call_id=tool_call_id,
+      transcript_mod=transcript_mod,
+      max_prior_keys=max_prior_keys,
+      now_ms=now_ms,
+      reconciled_tool_spans=reconciled_tool_spans,
+  )
   return after_ms, carried_prior
 
 
@@ -3116,6 +3168,10 @@ def _is_exact_failed_replay_match(
     hook_ec: int | None,
     hook_eh_set: set[str],
 ) -> bool:
+  if cand_ec == 0:
+    cand_ec = None
+  if hook_ec == 0:
+    hook_ec = None
   if cand_ec is not None and hook_ec is not None and cand_ec != hook_ec:
     return False
   if cand_eh_set and hook_eh_set and cand_eh_set.isdisjoint(hook_eh_set):
@@ -3215,17 +3271,20 @@ def _record_completed_tool_rows(
             and bool(_REDACTED_ERROR_PLACEHOLDER_RE.fullmatch(raw_err_msg))
         )
     )
+    from_hook = not bool(attrs.get("step_type"))
     err_hash_is_real = False
+    fallback_err_hash = ""
     if row_is_meta:
       err_hash = ""
     elif raw_err_msg:
       err_hash = _error_digest(raw_err_msg)
       err_hash_is_real = bool(err_hash)
+      if not from_hook and is_failed and ec_val is not None and ec_val != 0:
+        fallback_err_hash = _error_digest(f"Command exited with code {ec_val}")
     elif is_failed and ec_val is not None and ec_val != 0:
       err_hash = _error_digest(f"Command exited with code {ec_val}")
     else:
       err_hash = ""
-    from_hook = not bool(attrs.get("step_type"))
     if not sp and not cid and st_idx is None:
       continue
     matched_entry: dict[str, Any] | None = None
@@ -3248,17 +3307,30 @@ def _record_completed_tool_rows(
       if from_hook:
         matched_entry["h"] = True
       if ec_val is not None and (is_failed or "ec" not in matched_entry):
-        matched_entry["ec"] = ec_val
+        if is_failed and ec_val == 0:
+          matched_entry.pop("ec", None)
+        else:
+          matched_entry["ec"] = ec_val
+      elif is_failed and matched_entry.get("ec") == 0:
+        matched_entry.pop("ec", None)
       if row_is_meta:
         matched_entry.pop("eh", None)
         matched_entry.pop("eh2", None)
-      elif err_hash:
-        _store_error_digest(
-            matched_entry,
-            err_hash,
-            is_real=err_hash_is_real,
-            privacy_mode="metadata_only" if row_is_meta else pm_norm,
-        )
+      else:
+        if err_hash:
+          _store_error_digest(
+              matched_entry,
+              err_hash,
+              is_real=err_hash_is_real,
+              privacy_mode=pm_norm,
+          )
+        if (
+            fallback_err_hash
+            and not matched_entry.get("h")
+            and "eh2" not in matched_entry
+            and matched_entry.get("eh") != fallback_err_hash
+        ):
+          matched_entry["eh2"] = fallback_err_hash
     else:
       entry: dict[str, Any] = {}
       if st_idx is not None:
@@ -3273,10 +3345,12 @@ def _record_completed_tool_rows(
         entry["f"] = True
       if from_hook:
         entry["h"] = True
-      if ec_val is not None:
+      if ec_val is not None and not (is_failed and ec_val == 0):
         entry["ec"] = ec_val
       if err_hash:
         entry["eh"] = err_hash
+      if fallback_err_hash and fallback_err_hash != err_hash:
+        entry["eh2"] = fallback_err_hash
       target.append(entry)
   if len(target) > 32:
     del target[:-32]
@@ -10066,7 +10140,9 @@ def handle_hook(
         raw_e_ec = entry.get("ec")
         cand_ec: int | None = (
             raw_e_ec
-            if isinstance(raw_e_ec, int) and not isinstance(raw_e_ec, bool)
+            if isinstance(raw_e_ec, int)
+            and not isinstance(raw_e_ec, bool)
+            and raw_e_ec != 0
             else None
         )
         cand_eh_set = _collect_entry_error_digests(
@@ -10075,7 +10151,11 @@ def handle_hook(
         for lm in linked_metas:
           if cand_ec is None:
             raw_m_ec = lm.get("exit_code")
-            if isinstance(raw_m_ec, int) and not isinstance(raw_m_ec, bool):
+            if (
+                isinstance(raw_m_ec, int)
+                and not isinstance(raw_m_ec, bool)
+                and raw_m_ec != 0
+            ):
               cand_ec = raw_m_ec
           cand_eh_set.update(
               _collect_entry_error_digests(lm, privacy_mode=cfg.privacy_mode)
@@ -11854,14 +11934,16 @@ def handle_hook(
                 or s_key_pre in emitted_tool_sigs
                 or step_idx < int(st.get("pre_inv_step_baseline") or 0)
             )
-            after_ms, prior_ended_by_tool = _inherited_after_ms(
-                prev_meta,
-                queued_metas=step_tool_meta_queue.get(s_key_pre, ()),
-                trace_id=trace_id,
-                tool_name=tool_name,
-                tool_call_id=tool_call_id,
-                transcript_mod=transcript_mod,
-                max_prior_keys=state_mod._MAX_PRIOR_ENDED_BY_TOOL,
+            after_ms, same_id_after_ms, prior_ended_by_tool = (
+                _inherited_after_ms_with_same_id(
+                    prev_meta,
+                    queued_metas=step_tool_meta_queue.get(s_key_pre, ()),
+                    trace_id=trace_id,
+                    tool_name=tool_name,
+                    tool_call_id=tool_call_id,
+                    transcript_mod=transcript_mod,
+                    max_prior_keys=state_mod._MAX_PRIOR_ENDED_BY_TOOL,
+                )
             )
             if isinstance(prev_meta, Mapping):
               _enqueue_displaced_step_meta(
@@ -11878,6 +11960,8 @@ def handle_hook(
             meta_entry = {}
             if after_ms > 0:
               meta_entry["after_ms"] = after_ms
+            if same_id_after_ms > 0:
+              meta_entry["same_id_after_ms"] = same_id_after_ms
             if prior_ended_by_tool:
               meta_entry["prior_ended_by_tool"] = prior_ended_by_tool
             if comp_reused:
@@ -12004,8 +12088,8 @@ def handle_hook(
                   and tool_span in emitted_tool_spans
               )
           )
-          after_ms, prior_ended_by_tool = (
-              _inherited_after_ms(
+          after_ms, same_id_after_ms, prior_ended_by_tool = (
+              _inherited_after_ms_with_same_id(
                   prev_meta,
                   queued_metas=step_tool_meta_queue.get(s_key_pre, ()),
                   trace_id=trace_id,
@@ -12017,7 +12101,7 @@ def handle_hook(
                   reconciled_tool_spans=reconciled_tool_spans,
               )
               if existing_pre is None
-              else (0, {})
+              else (0, 0, {})
           )
           if int(st.get("transcript_offset") or 0) > 0:
             emitted_steps.discard(step_idx)
@@ -12095,6 +12179,8 @@ def handle_hook(
               new_meta["turn_ms"] = cur_turn_ms
             if after_ms > 0:
               new_meta["after_ms"] = after_ms
+            if same_id_after_ms > 0:
+              new_meta["same_id_after_ms"] = same_id_after_ms
             if prior_ended_by_tool:
               new_meta["prior_ended_by_tool"] = prior_ended_by_tool
             if step_reused:
@@ -12583,7 +12669,9 @@ def handle_hook(
             raw_ec_e = tl_e.get("ec")
             cand_ec_e: int | None = (
                 raw_ec_e
-                if isinstance(raw_ec_e, int) and not isinstance(raw_ec_e, bool)
+                if isinstance(raw_ec_e, int)
+                and not isinstance(raw_ec_e, bool)
+                and raw_ec_e != 0
                 else None
             )
             cand_eh_e = _collect_entry_error_digests(
@@ -12592,7 +12680,11 @@ def handle_hook(
             for lq in linked_q:
               if cand_ec_e is None:
                 raw_q_ec = lq.get("exit_code")
-                if isinstance(raw_q_ec, int) and not isinstance(raw_q_ec, bool):
+                if (
+                    isinstance(raw_q_ec, int)
+                    and not isinstance(raw_q_ec, bool)
+                    and raw_q_ec != 0
+                ):
                   cand_ec_e = raw_q_ec
               cand_eh_e.update(
                   _collect_entry_error_digests(
@@ -12676,14 +12768,16 @@ def handle_hook(
           ):
             pre_existing_emitted = False
         else:
-          after_ms, prior_ended_by_tool = _inherited_after_ms(
-              prev_meta,
-              queued_metas=step_tool_meta_queue.get(s_key_pt, ()),
-              trace_id=call_trace_id,
-              tool_name=tool_name,
-              tool_call_id=tool_call_id,
-              transcript_mod=transcript_mod,
-              max_prior_keys=state_mod._MAX_PRIOR_ENDED_BY_TOOL,
+          after_ms, same_id_after_ms, prior_ended_by_tool = (
+              _inherited_after_ms_with_same_id(
+                  prev_meta,
+                  queued_metas=step_tool_meta_queue.get(s_key_pt, ()),
+                  trace_id=call_trace_id,
+                  tool_name=tool_name,
+                  tool_call_id=tool_call_id,
+                  transcript_mod=transcript_mod,
+                  max_prior_keys=state_mod._MAX_PRIOR_ENDED_BY_TOOL,
+              )
           )
           if isinstance(prev_meta, Mapping):
             _enqueue_displaced_step_meta(
@@ -12786,6 +12880,8 @@ def handle_hook(
             meta_entry["turn_ms"] = eff_turn_ms
           if after_ms > 0:
             meta_entry["after_ms"] = after_ms
+          if same_id_after_ms > 0:
+            meta_entry["same_id_after_ms"] = same_id_after_ms
           if prior_ended_by_tool:
             meta_entry["prior_ended_by_tool"] = prior_ended_by_tool
           if step_reused_pt:
@@ -13756,6 +13852,7 @@ def handle_hook(
 
           reserved_for_older: set[int] = set()
           soft_reserved_for_unended: set[int] = set()
+          claimed_older_ids: set[int] = set()
           for old_ended, group_older in (
               (True, ended_older_pt),
               (False, unended_older_pt),
@@ -13841,10 +13938,111 @@ def handle_hook(
                     soft_reserved_for_unended.add(cand_pos)
                   else:
                     reserved_for_older.add(cand_pos)
+                  claimed_older_ids.add(id(old_c))
                   break
 
+          # Pass 1.5: allow unclaimed command timeouts (failed=True, exit_code=None)
+          # to soft-reserve their earliest matching zero-exit step across all
+          # cand_positions before Pass 2 scores matching_cands.
+          for old_c in (*ended_older_pt, *unended_older_pt):
+            if id(old_c) in claimed_older_ids:
+              continue
+            raw_old_ec_s = old_c.get("exit_code")
+            old_ec_s = (
+                raw_old_ec_s
+                if isinstance(raw_old_ec_s, int)
+                and not isinstance(raw_old_ec_s, bool)
+                else None
+            )
+            old_tool_s = str(old_c.get("tool_name") or "") or tool_name
+            if not (
+                old_c.get("failed") is True
+                and old_ec_s is None
+                and old_tool_s.lower() in transcript_mod._COMMAND_TOOL_NAMES
+            ):
+              continue
+            old_cid_s = str(old_c.get("tool_call_id") or "")
+            raw_after_s = old_c.get("after_ms")
+            raw_same_s = old_c.get("same_id_after_ms")
+            old_after_s = max(
+                raw_after_s
+                if isinstance(raw_after_s, int) and not isinstance(raw_after_s, bool)
+                else 0,
+                raw_same_s
+                if isinstance(raw_same_s, int) and not isinstance(raw_same_s, bool)
+                else 0,
+            )
+            for cand_pos in cand_positions:
+              if (
+                  cand_pos in reserved_for_older
+                  or cand_pos in soft_reserved_for_unended
+              ):
+                continue
+              cand_step_s = new_steps[cand_pos]
+              _, cand_cid_s = transcript_mod._step_tool_identity(cand_step_s)
+              if (
+                  cand_cid_s
+                  and tool_call_id
+                  and cand_cid_s == tool_call_id
+                  and old_cid_s != tool_call_id
+              ):
+                continue
+              cand_ec_s = transcript_mod.extract_tool_exit_code(
+                  cand_step_s, tool_name=old_tool_s
+              )
+              cand_err_s = str(cand_step_s.get("error") or "")
+              cand_status_s = str(cand_step_s.get("status") or "").upper()
+              cand_failed_s = (
+                  cand_status_s in ("ERROR", "INVALID")
+                  or bool(cand_err_s)
+                  or (cand_ec_s is not None and cand_ec_s != 0)
+              )
+              if cand_failed_s or cand_ec_s != 0:
+                continue
+              c_planner_s, c_emitted_s, c_used_s, c_exp_s = cand_batch_states[
+                  cand_pos
+              ]
+              old_soft_ok, _ = transcript_mod.step_matches_tool_meta(
+                  cand_step_s,
+                  old_c,
+                  trace_id=call_trace_id,
+                  planner_tool_calls=c_planner_s,
+                  emitted_tool_steps=c_emitted_s,
+                  used_planner_slots=c_used_s,
+                  explicit_used_planner_slots=c_exp_s,
+                  allow_zero_exit_override=True,
+              )
+              if not old_soft_ok and old_after_s > 0:
+                f_s, c_s = transcript_mod._created_bounds_ms(
+                    cand_step_s.get("created_at")
+                )
+                if (
+                    f_s is not None
+                    and c_s is not None
+                    and c_s > f_s
+                    and f_s < old_after_s <= c_s
+                ):
+                  old_no_after = {
+                      k: v
+                      for k, v in old_c.items()
+                      if k not in ("after_ms", "same_id_after_ms")
+                  }
+                  old_soft_ok, _ = transcript_mod.step_matches_tool_meta(
+                      cand_step_s,
+                      old_no_after,
+                      trace_id=call_trace_id,
+                      planner_tool_calls=c_planner_s,
+                      emitted_tool_steps=c_emitted_s,
+                      used_planner_slots=c_used_s,
+                      explicit_used_planner_slots=c_exp_s,
+                      allow_zero_exit_override=True,
+                  )
+              if old_soft_ok:
+                soft_reserved_for_unended.add(cand_pos)
+                claimed_older_ids.add(id(old_c))
+                break
+
           older_competing_for_cand: set[int] = set()
-          soft_claimed_older_ids: set[int] = set()
           if older_unrec_pt:
             for cand_pos in sorted({item[1] for item in matching_cands}):
               cand_step_o = new_steps[cand_pos]
@@ -13871,48 +14069,6 @@ def handle_hook(
                     explicit_used_planner_slots=c_exp_o,
                     allow_zero_exit_override=True,
                 )
-                if not old_comp_ok and (
-                    old_c.get("failed") is True
-                    and old_c.get("exit_code") is None
-                    and id(old_c) not in soft_claimed_older_ids
-                    and cand_pos not in reserved_for_older
-                    and cand_pos not in soft_reserved_for_unended
-                ):
-                  old_after_o = old_c.get("after_ms")
-                  old_tool_chk = str(old_c.get("tool_name") or "") or tool_name
-                  if (
-                      isinstance(old_after_o, int)
-                      and not isinstance(old_after_o, bool)
-                      and old_after_o > 0
-                      and old_tool_chk.lower()
-                      in transcript_mod._COMMAND_TOOL_NAMES
-                      and transcript_mod.extract_tool_exit_code(
-                          cand_step_o, tool_name=old_tool_chk
-                      )
-                      == 0
-                  ):
-                    f_o, c_o = transcript_mod._created_bounds_ms(
-                        cand_step_o.get("created_at")
-                    )
-                    if (
-                        f_o is not None
-                        and c_o is not None
-                        and c_o > f_o
-                        and f_o < old_after_o <= c_o
-                    ):
-                      old_no_after = {
-                          k: v for k, v in old_c.items() if k != "after_ms"
-                      }
-                      old_comp_ok, _ = transcript_mod.step_matches_tool_meta(
-                          cand_step_o,
-                          old_no_after,
-                          trace_id=call_trace_id,
-                          planner_tool_calls=c_planner_o,
-                          emitted_tool_steps=c_emitted_o,
-                          used_planner_slots=c_used_o,
-                          explicit_used_planner_slots=c_exp_o,
-                          allow_zero_exit_override=True,
-                      )
                 if old_comp_ok:
                   raw_old_ec_o = old_c.get("exit_code")
                   old_ec_o = (
@@ -13952,12 +14108,12 @@ def handle_hook(
                           and cand_ec_o == 0
                           and old_tool_o.lower()
                           in transcript_mod._COMMAND_TOOL_NAMES
-                          and id(old_c) not in soft_claimed_older_ids
+                          and id(old_c) not in claimed_older_ids
                           and cand_pos not in reserved_for_older
                           and cand_pos not in soft_reserved_for_unended
                       ):
                         soft_reserved_for_unended.add(cand_pos)
-                        soft_claimed_older_ids.add(id(old_c))
+                        claimed_older_ids.add(id(old_c))
                         break
                     elif (
                         old_failed_o is False

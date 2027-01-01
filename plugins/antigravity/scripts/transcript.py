@@ -1241,6 +1241,8 @@ def step_matches_tool_meta(
 
   turn_ms = _nonneg_int(meta.get("turn_ms"))
   after_ms = _nonneg_int(meta.get("after_ms"))
+  same_id_after_ms = _nonneg_int(meta.get("same_id_after_ms"))
+  eff_after_ms = same_id_after_ms if id_proven else after_ms
   floor_ms = turn_ms if id_proven else max(turn_ms, after_ms)
 
   if floor_ms > 0 and floor_c is not None and ceil_c is not None:
@@ -1248,12 +1250,12 @@ def step_matches_tool_meta(
     if ceil_c + skew_tol < floor_ms:
       return False, ""
   if (
-      after_ms > 0
+      eff_after_ms > 0
       and ceil_c is not None
-      and ceil_c < after_ms
+      and ceil_c < eff_after_ms
       and (
           meta.get("reused_step") is True
-          or (ceil_c // 1000) < (after_ms // 1000)
+          or (ceil_c // 1000) < (eff_after_ms // 1000)
       )
   ):
     return False, ""
@@ -1323,12 +1325,12 @@ def step_matches_tool_meta(
   if (
       id_proven
       and meta.get("reused_step") is True
-      and after_ms > 0
+      and same_id_after_ms > 0
       and floor_c is not None
-      and floor_c < after_ms
+      and floor_c < same_id_after_ms
   ):
     coarse_overlap = bool(
-        ceil_c is not None and ceil_c > floor_c and ceil_c >= after_ms
+        ceil_c is not None and ceil_c > floor_c and ceil_c >= same_id_after_ms
     )
     if not coarse_overlap:
       return False, ""
