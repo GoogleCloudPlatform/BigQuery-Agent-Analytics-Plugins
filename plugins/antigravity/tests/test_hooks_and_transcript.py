@@ -71645,6 +71645,7 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
         "step_index": 2,
         "type": "RUN_COMMAND",
         "status": "DONE",
+        "tool_call_id": "c-uniq",
         "created_at": "1970-01-01T00:00:09Z",
         "exit_code": 0,
         "content": "partial output",
@@ -71703,6 +71704,34 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
     self.assertEqual(rows_flag[0]["status"], "ERROR")
     self.assertIsNone(json.loads(str(rows_flag[0]["attributes"])).get("exit_code"))
     self.assertTrue(meta_flag_only.get("reconciled_failed"))
+
+    # ID-less step rejects Pass-1 skew/contradiction bypass, while Pass 2 still
+    # reconciles an in-turn zero-exit timeout step.
+    idless_skew_step = {k: v for k, v in step.items() if k != "tool_call_id"}
+    ok_idless_skew, _ = transcript.step_matches_tool_meta(
+        idless_skew_step,
+        meta,
+        trace_id="trace-1",
+        planner_tool_calls=planner_calls,
+        emitted_tool_steps=set(),
+    )
+    self.assertFalse(ok_idless_skew)
+    idless_in_turn = {**idless_skew_step, "created_at": "1970-01-01T00:00:11Z"}
+    meta_idless = dict(meta)
+    rows_idless = transcript.steps_to_rows(
+        [idless_in_turn],
+        cfg=None,
+        conversation_id="conv-uniq-timeout-idless",
+        invocation_id="conv-uniq-timeout-idless:inv-1",
+        trace_id="trace-1",
+        parent_span_id="invspan1",
+        step_tool_meta={"2": meta_idless},
+        planner_tool_calls=planner_calls,
+    )
+    self.assertEqual(len(rows_idless), 1)
+    self.assertEqual(rows_idless[0]["status"], "ERROR")
+    self.assertIsNone(json.loads(str(rows_idless[0]["attributes"])).get("exit_code"))
+    self.assertTrue(meta_idless.get("reconciled_failed"))
 
   def test_reused_tool_call_id_across_turns_mints_distinct_invocation_spans(
       self,
@@ -73072,8 +73101,8 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
         hook_entrypoint, "_now_ms", side_effect=lambda: clock[0]
     ):
       hook_entrypoint.handle_hook(
-          "BeforeAgent",
-          {**common, "prompt": "run two commands"},
+          "PreInvocation",
+          {**common, "lastUserInput": "run two commands"},
           env=env,
           enqueue_fn=lambda _c, r: captured.extend(r),
       )
@@ -73226,8 +73255,8 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
         hook_entrypoint, "_now_ms", side_effect=lambda: clock[0]
     ):
       hook_entrypoint.handle_hook(
-          "BeforeAgent",
-          {**common, "prompt": "run two"},
+          "PreInvocation",
+          {**common, "lastUserInput": "run two"},
           env=env,
           enqueue_fn=lambda _c, r: captured.extend(r),
       )
@@ -73344,8 +73373,8 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
         hook_entrypoint, "_now_ms", side_effect=lambda: clock[0]
     ):
       hook_entrypoint.handle_hook(
-          "BeforeAgent",
-          {**common, "prompt": "run slow cmd"},
+          "PreInvocation",
+          {**common, "lastUserInput": "run slow cmd"},
           env=env,
           enqueue_fn=lambda _c, r: captured.extend(r),
       )
@@ -73450,8 +73479,8 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
         hook_entrypoint, "_now_ms", side_effect=lambda: clock2[0]
     ):
       hook_entrypoint.handle_hook(
-          "BeforeAgent",
-          {**c2, "prompt": "two commands"},
+          "PreInvocation",
+          {**c2, "lastUserInput": "two commands"},
           env=env2,
           enqueue_fn=lambda _c, r: cap2.extend(r),
       )
@@ -73520,7 +73549,7 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
       )
       return out
 
-    fire("BeforeAgent", prompt="run tool")
+    fire("PreInvocation", lastUserInput="run tool")
     fire(
         "PreToolUse",
         stepIdx=5,
@@ -73619,7 +73648,7 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
       )
       return out
 
-    fire_u("BeforeAgent", prompt="unhooked tool")
+    fire_u("PreInvocation", lastUserInput="unhooked tool")
     self._append(
         tfile_u,
         {
@@ -73716,7 +73745,7 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
       )
       return out
 
-    fire("BeforeAgent", prompt="retry same call id")
+    fire("PreInvocation", lastUserInput="retry same call id")
     r_pre1 = fire(
         "PreToolUse",
         stepIdx=5,
@@ -73808,34 +73837,70 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
         explicit_used_planner_slots={},
     )
     self.assertFalse(ok_ambig_no_after)
-    ok_unambig_after_explicit, _ = transcript.step_matches_tool_meta(
-        {
-            "step_index": 5,
-            "type": "RUN_COMMAND",
-            "status": "DONE",
-            "exit_code": 0,
-            "created_at": "1970-01-01T00:00:05Z",
-        },
-        {
-            "tool_name": "run_command",
-            "tool_call_id": "c2",
-            "trace_id": "t1",
-            "exit_code": 2,
-            "failed": True,
-            "turn_ms": 1_000,
-        },
+    step_d = {
+        "step_index": 5,
+        "type": "RUN_COMMAND",
+        "status": "DONE",
+        "exit_code": 0,
+        "created_at": "1970-01-01T00:00:05Z",
+    }
+    meta_d = {
+        "tool_name": "run_command",
+        "tool_call_id": "c2",
+        "trace_id": "t1",
+        "exit_code": 2,
+        "failed": True,
+        "turn_ms": 1_000,
+    }
+    planner_d = {
+        "1": [
+            {"name": "run_command", "id": "c1"},
+            {"name": "run_command", "id": "c2"},
+        ]
+    }
+    ok_pass1_after_explicit, _ = transcript.step_matches_tool_meta(
+        step_d,
+        meta_d,
         trace_id="t1",
-        planner_tool_calls={
-            "1": [
-                {"name": "run_command", "id": "c1"},
-                {"name": "run_command", "id": "c2"},
-            ]
-        },
+        planner_tool_calls=planner_d,
         emitted_tool_steps=set(),
         used_planner_slots={"1": [0]},
         explicit_used_planner_slots={"1": [0]},
     )
-    self.assertTrue(ok_unambig_after_explicit)
+    self.assertFalse(ok_pass1_after_explicit)
+    self.assertFalse(
+        transcript.zero_exit_override_allowed(
+            step_d,
+            meta_d,
+            trace_id="t1",
+            planner_tool_calls=planner_d,
+            emitted_tool_steps=set(),
+            used_planner_slots={"1": [0]},
+            explicit_used_planner_slots={},
+        )
+    )
+    self.assertTrue(
+        transcript.zero_exit_override_allowed(
+            step_d,
+            meta_d,
+            trace_id="t1",
+            planner_tool_calls=planner_d,
+            emitted_tool_steps=set(),
+            used_planner_slots={"1": [0]},
+            explicit_used_planner_slots={"1": [0]},
+        )
+    )
+    ok_pass2_after_explicit, _ = transcript.step_matches_tool_meta(
+        step_d,
+        meta_d,
+        trace_id="t1",
+        planner_tool_calls=planner_d,
+        emitted_tool_steps=set(),
+        used_planner_slots={"1": [0]},
+        explicit_used_planner_slots={"1": [0]},
+        allow_zero_exit_override=True,
+    )
+    self.assertTrue(ok_pass2_after_explicit)
 
     # (e) Unhooked reused-step transcripts with repeated tool_call_id produce
     #     distinct event_id and span_id across turns and distinct outputs.
@@ -73921,8 +73986,8 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
         hook_entrypoint, "_now_ms", side_effect=lambda: clock[0]
     ):
       hook_entrypoint.handle_hook(
-          "BeforeAgent",
-          {**common, "prompt": "read missing file"},
+          "PreInvocation",
+          {**common, "lastUserInput": "read missing file"},
           env=env,
           enqueue_fn=lambda _c, r: captured.extend(r),
       )
@@ -74028,7 +74093,7 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
     with mock.patch.object(
         hook_entrypoint, "_now_ms", side_effect=lambda: clock[0]
     ):
-      fire("BeforeAgent", prompt="turn 1 read")
+      fire("PreInvocation", lastUserInput="turn 1 read")
       clock[0] += 100
       fire("PreToolUse", stepIdx=5, toolCall={"name": "read_file", "id": "rf-1"})
       clock[0] += 100
@@ -74042,7 +74107,7 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
       fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
 
       clock[0] += 5_000
-      fire("BeforeAgent", prompt="turn 2 cmd")
+      fire("PreInvocation", lastUserInput="turn 2 cmd")
       clock[0] += 100
       fire("PreToolUse", stepIdx=5, toolCall={"name": "run_command", "id": "cmd-2"})
       self._append(
@@ -74196,7 +74261,7 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
     with mock.patch.object(
         hook_entrypoint, "_now_ms", side_effect=lambda: clock[0]
     ):
-      fire("BeforeAgent", prompt="single cmd no pretool")
+      fire("PreInvocation", lastUserInput="single cmd no pretool")
       self._append(
           tfile,
           {
@@ -75549,6 +75614,650 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
         planner_tool_calls={"1": [{"name": "bash"}]},
     )
     self.assertFalse(ok_no_id)
+
+  def test_pass1_idless_mixed_batch_enforces_after_ms_and_exit_code(
+      self,
+  ) -> None:
+    """ID-less steps cannot bypass after_ms or exit-code checks via a unique planner slot."""
+    cfg = config.ResolvedConfig(
+        enabled=True,
+        gcp_project="demo-gcp",
+        dataset="agent_analytics",
+        table="agent_events",
+        privacy_mode="full",
+        agy_project="demo-app",
+    )
+    planner = {
+        "step_index": 1,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "tool_calls": [
+            {"id": "rf1", "name": "read_file"},
+            {"id": "c2", "name": "run_command"},
+        ],
+    }
+    earlier_ok = {
+        "step_index": 2,
+        "type": "RUN_COMMAND",
+        "status": "DONE",
+        "exit_code": 0,
+        "created_at": "1970-01-01T00:01:40Z",
+        "content": "Command exited with code 0.\nearlier ok",
+    }
+    later_err = {
+        "step_index": 2,
+        "type": "RUN_COMMAND",
+        "status": "ERROR",
+        "exit_code": 2,
+        "created_at": "1970-01-01T00:01:42Z",
+        "content": "Command exited with code 2.\nreal c2 fail",
+    }
+    meta_c2 = {
+        "tool_name": "run_command",
+        "tool_call_id": "c2",
+        "span_id": "sp-c2",
+        "trace_id": "t1",
+        "turn_ms": 99_000,
+        "after_ms": 102_000,
+        "ended_ms": 103_000,
+        "exit_code": 2,
+        "failed": True,
+    }
+    ok_early, _ = transcript.step_matches_tool_meta(
+        earlier_ok,
+        meta_c2,
+        trace_id="t1",
+        planner_tool_calls={"1": planner["tool_calls"]},
+        emitted_tool_steps=set(),
+    )
+    self.assertFalse(ok_early)
+
+    rows = transcript.steps_to_rows(
+        [planner, earlier_ok, later_err],
+        cfg,
+        "conv-mixed-after-ms",
+        invocation_id="conv-mixed-after-ms:inv-1",
+        trace_id="t1",
+        parent_span_id="p1",
+        step_tool_meta={"2": dict(meta_c2)},
+    )
+    tcs = [r for r in rows if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs), 2)
+    self.assertEqual(tcs[0]["status"], "OK")
+    self.assertNotEqual(tcs[0]["span_id"], "sp-c2")
+    self.assertEqual(tcs[1]["status"], "ERROR")
+    self.assertEqual(tcs[1]["span_id"], "sp-c2")
+
+  def test_same_id_retry_outcome_matching_and_reservation_guards(self) -> None:
+    """Same-ID retries match by outcome and keep older-call reservation/competing guards active."""
+    cfg = config.ResolvedConfig(
+        enabled=True,
+        gcp_project="demo-gcp",
+        dataset="agent_analytics",
+        table="agent_events",
+        privacy_mode="full",
+        agy_project="demo-app",
+    )
+    # (a) steps_to_rows with queued failed sp1 and primary succeeded sp2 on same tool_call_id.
+    rows = transcript.steps_to_rows(
+        [
+            {
+                "step_index": 2,
+                "type": "RUN_COMMAND",
+                "status": "DONE",
+                "tool_call_id": "cid-retry",
+                "exit_code": 0,
+                "content": "Command exited with code 0.\nok2",
+            }
+        ],
+        cfg,
+        "conv-fifo-retry",
+        invocation_id="conv-fifo-retry:inv-1",
+        trace_id="t1",
+        parent_span_id="p1",
+        step_tool_meta={
+            "2": {
+                "tool_name": "run_command",
+                "tool_call_id": "cid-retry",
+                "span_id": "sp2",
+                "trace_id": "t1",
+                "exit_code": 0,
+                "failed": False,
+                "ended_ms": 2_000,
+            }
+        },
+        step_tool_meta_queue={
+            "2": [
+                {
+                    "tool_name": "run_command",
+                    "tool_call_id": "cid-retry",
+                    "span_id": "sp1",
+                    "trace_id": "t1",
+                    "exit_code": 2,
+                    "failed": True,
+                    "ended_ms": 1_000,
+                }
+            ]
+        },
+    )
+    tcs = [r for r in rows if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs), 1)
+    self.assertEqual(tcs[0]["span_id"], "sp2")
+    self.assertEqual(tcs[0]["status"], "OK")
+
+    # (b) ID-less step with empty PostToolUse-2 reconciles onto sp2 (OK), not sp1 (ERROR).
+    env_b, tfile_b, _ = self._make_env("same_id_idless_empty_pt2")
+    cb = {
+        "conversationId": "conv-idless-empty-pt2",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_b),
+    }
+
+    def fire_b(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**cb, **kw}, env=env_b, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    self._append(
+        tfile_b,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "retry"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"id": "cid-r", "name": "run_command"}],
+        },
+    )
+    fire_b("PreInvocation", lastUserInput="retry")
+    fire_b("PreToolUse", stepIdx=2, toolCall={"id": "cid-r", "name": "run_command"})
+    fire_b(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"id": "cid-r", "name": "run_command"},
+        error="Command exited with code 2",
+        result="Command exited with code 2.\nfail",
+    )
+    pre_b2 = fire_b(
+        "PreToolUse", stepIdx=2, toolCall={"id": "cid-r", "name": "run_command"}
+    )
+    sp_b2 = pre_b2[-1]["span_id"]
+    self._append(
+        tfile_b,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "content": "Command exited with code 0.\nok",
+        },
+    )
+    r_b2 = fire_b(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"id": "cid-r", "name": "run_command"},
+        result="",
+    )
+    auth_b = [
+        r
+        for r in r_b2
+        if r["event_type"] == "TOOL_COMPLETED"
+        and not json.loads(str(r["attributes"])).get("transcript_pending")
+    ]
+    self.assertEqual(len(auth_b), 1)
+    self.assertEqual(auth_b[0]["status"], "OK")
+    self.assertEqual(auth_b[0]["span_id"], sp_b2)
+
+    # (c) Explicit-ID same-ID retry: older failed Call 1 reserves its own matching
+    #     step so Call 2 with matching 128-char prefix + exit_code=1 does not steal it.
+    env_c, tfile_c, _ = self._make_env("same_id_reserve_guard")
+    cc = {
+        "conversationId": "conv-same-id-reserve",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_c),
+    }
+
+    def fire_c(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**cc, **kw}, env=env_c, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    prefix = "X" * 140
+    fire_c("PreInvocation", lastUserInput="prefix retry")
+    pre_c1 = fire_c(
+        "PreToolUse", stepIdx=2, toolCall={"id": "cid-same", "name": "run_command"}
+    )
+    sp_c1 = pre_c1[-1]["span_id"]
+    fire_c(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"id": "cid-same", "name": "run_command"},
+        error="Command exited with code 1",
+        result=f"Command exited with code 1.\n{prefix}FIRST",
+    )
+    pre_c2 = fire_c(
+        "PreToolUse", stepIdx=2, toolCall={"id": "cid-same", "name": "run_command"}
+    )
+    sp_c2 = pre_c2[-1]["span_id"]
+    self.assertNotEqual(sp_c1, sp_c2)
+    self._append(
+        tfile_c,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "ERROR",
+            "tool_call_id": "cid-same",
+            "exit_code": 1,
+            "content": f"Command exited with code 1.\n{prefix}FIRST",
+        },
+    )
+    r_c2 = fire_c(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"id": "cid-same", "name": "run_command"},
+        error="Command exited with code 1",
+        result=f"Command exited with code 1.\n{prefix}SECOND",
+    )
+    auth_c = [
+        r
+        for r in r_c2
+        if r["event_type"] == "TOOL_COMPLETED"
+        and not json.loads(str(r["attributes"])).get("transcript_pending")
+    ]
+    prov_c = [
+        r
+        for r in r_c2
+        if r["event_type"] == "TOOL_COMPLETED"
+        and json.loads(str(r["attributes"])).get("transcript_pending")
+    ]
+    self.assertEqual(len(auth_c), 1)
+    self.assertEqual(auth_c[0]["span_id"], sp_c1)
+    self.assertEqual(len(prov_c), 1)
+    self.assertEqual(prov_c[0]["span_id"], sp_c2)
+
+    # (d) Explicit-ID same-ID retry: older timed-out Call 1 still competes against
+    #     Call 2 whose output mismatches Call 1's flushed exit_code=0 step.
+    env_d, tfile_d, _ = self._make_env("same_id_competing_guard")
+    cd = {
+        "conversationId": "conv-same-id-competing",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_d),
+    }
+
+    def fire_d(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**cd, **kw}, env=env_d, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    fire_d("PreInvocation", lastUserInput="timeout retry")
+    pre_d1 = fire_d(
+        "PreToolUse", stepIdx=2, toolCall={"id": "cid-same", "name": "run_command"}
+    )
+    sp_d1 = pre_d1[-1]["span_id"]
+    fire_d(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"id": "cid-same", "name": "run_command"},
+        error="Command timed out",
+        result="",
+    )
+    pre_d2 = fire_d(
+        "PreToolUse", stepIdx=2, toolCall={"id": "cid-same", "name": "run_command"}
+    )
+    sp_d2 = pre_d2[-1]["span_id"]
+    self._append(
+        tfile_d,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "tool_call_id": "cid-same",
+            "exit_code": 0,
+            "content": "Command exited with code 0.\nfirst call output",
+        },
+    )
+    r_d2 = fire_d(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"id": "cid-same", "name": "run_command"},
+        result="Command exited with code 0.\nsecond call distinct output",
+    )
+    prov_d = [
+        r
+        for r in r_d2
+        if r["event_type"] == "TOOL_COMPLETED"
+        and json.loads(str(r["attributes"])).get("transcript_pending")
+    ]
+    self.assertEqual(len(prov_d), 1)
+    self.assertEqual(prov_d[0]["span_id"], sp_d2)
+    auth_d_sp2 = [
+        r
+        for r in r_d2
+        if r["event_type"] == "TOOL_COMPLETED"
+        and not json.loads(str(r["attributes"])).get("transcript_pending")
+        and r["span_id"] == sp_d2
+    ]
+    self.assertEqual(auth_d_sp2, [])
+    self.assertNotEqual(sp_d1, sp_d2)
+
+  def test_late_prior_turn_close_handles_mid_tool_cancel_without_stealing_turn2(
+      self,
+  ) -> None:
+    """Mid-tool cancellations close on inv-1 (numbered/unnumbered) without stealing Turn 2 steps."""
+    # (a) Numbered mid-tool cancel when Turn 2 PreInvocation passes initialNumSteps=2 or omits it.
+    for init_kw, tag in (({"initialNumSteps": 2}, "eq2"), ({}, "omitted")):
+      env, tfile, _ = self._make_env(f"late_cancel_{tag}")
+      common = {
+          "conversationId": f"conv-late-cancel-{tag}",
+          "workspacePaths": [str(self.ws)],
+          "transcriptPath": str(tfile),
+      }
+
+      def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev, {**common, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+        return out
+
+      self._append(
+          tfile,
+          {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "t1"},
+          {
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "tool_calls": [{"id": "cid-t1", "name": "run_command"}],
+          },
+      )
+      fire("PreInvocation", lastUserInput="t1")
+      r_pre = fire(
+          "PreToolUse", stepIdx=2, toolCall={"id": "cid-t1", "name": "run_command"}
+      )
+      inv1 = r_pre[0]["invocation_id"]
+      fire("Stop", executionNum=1, terminationReason="CANCELLED", fullyIdle=True)
+      fire("PreInvocation", lastUserInput="t2", **init_kw)
+      r_late = fire(
+          "PostToolUse",
+          stepIdx=2,
+          toolCall={"id": "cid-t1", "name": "run_command"},
+          error="Cancelled",
+      )
+      tcs = [r for r in r_late if r["event_type"] == "TOOL_COMPLETED"]
+      self.assertEqual(len(tcs), 1)
+      self.assertEqual(tcs[0]["invocation_id"], inv1)
+      with state.locked_conversation_state(
+          Path(env["BQAA_STATE_DIR"]), common["conversationId"]
+      ) as st:
+        self.assertNotIn("cid-t1", st.get("open_tool_spans") or {})
+
+    # (b) Unnumbered mid-tool cancel closes on inv-1 and clears open_tool_spans.
+    env_u, tfile_u, _ = self._make_env("late_cancel_unnum")
+    cu = {
+        "conversationId": "conv-late-cancel-unnum",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_u),
+    }
+
+    def fire_u(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**cu, **kw}, env=env_u, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    fire_u("PreInvocation", lastUserInput="t1")
+    r_pre_u = fire_u("PreToolUse", toolCall={"id": "cid-u1", "name": "run_command"})
+    inv1_u = r_pre_u[0]["invocation_id"]
+    fire_u("Stop", executionNum=1, terminationReason="CANCELLED", fullyIdle=True)
+    fire_u("PreInvocation", lastUserInput="t2")
+    r_late_u = fire_u(
+        "PostToolUse",
+        toolCall={"id": "cid-u1", "name": "run_command"},
+        error="Cancelled",
+    )
+    tcs_u = [r for r in r_late_u if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs_u), 1)
+    self.assertEqual(tcs_u[0]["invocation_id"], inv1_u)
+    with state.locked_conversation_state(
+        Path(env_u["BQAA_STATE_DIR"]), cu["conversationId"]
+    ) as st_u:
+      self.assertNotIn("cid-u1", st_u.get("open_tool_spans") or {})
+
+    # (c) Late prior-turn close stops at Turn 2 USER_INPUT and never steals Turn 2 step 2.
+    env_s, tfile_s, _ = self._make_env("late_cancel_no_steal")
+    cs = {
+        "conversationId": "conv-late-cancel-no-steal",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_s),
+    }
+
+    def fire_s(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**cs, **kw}, env=env_s, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    self._append(
+        tfile_s,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "t1"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"id": "cid-t1", "name": "run_command"}],
+        },
+    )
+    fire_s("PreInvocation", lastUserInput="t1")
+    r_pre_s = fire_s(
+        "PreToolUse", stepIdx=2, toolCall={"id": "cid-t1", "name": "run_command"}
+    )
+    inv1_s = r_pre_s[0]["invocation_id"]
+    fire_s("Stop", executionNum=1, terminationReason="CANCELLED", fullyIdle=True)
+    r_pre2_s = fire_s("PreInvocation", lastUserInput="t2", initialNumSteps=4)
+    inv2_s = r_pre2_s[0]["invocation_id"]
+    self.assertNotEqual(inv1_s, inv2_s)
+    self._append(
+        tfile_s,
+        {"step_index": 4, "type": "USER_INPUT", "status": "DONE", "content": "t2"},
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "content": "Command exited with code 0.\nturn 2 output",
+        },
+    )
+    r_late_s = fire_s(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"id": "cid-t1", "name": "run_command"},
+        error="Cancelled",
+    )
+    tcs_s = [r for r in r_late_s if r["event_type"] == "TOOL_COMPLETED"]
+    inv2_tcs = [
+        r
+        for r in tcs_s
+        if r["invocation_id"] == inv2_s
+        and "turn 2 output" in str(r.get("content") or "")
+    ]
+    inv1_tcs = [r for r in tcs_s if r["invocation_id"] == inv1_s]
+    self.assertEqual(len(inv2_tcs), 1)
+    self.assertEqual(inv2_tcs[0]["status"], "OK")
+    self.assertEqual(len(inv1_tcs), 1)
+    self.assertEqual(inv1_tcs[0]["status"], "ERROR")
+    self.assertNotIn("turn 2 output", str(inv1_tcs[0].get("content") or ""))
+
+  def test_stopped_post_tool_use_yields_to_repeated_prompt_new_step_and_provisional_reuse(
+      self,
+  ) -> None:
+    """Stopped-turn PostToolUse yields to repeated prompts, new unnumbered steps, and provisional-only reuse."""
+    # (a) Repeated prompt when Turn 1 USER_INPUT never flushed opens Turn 2.
+    env_a, tfile_a, _ = self._make_env("stopped_repeat_prompt")
+    ca = {
+        "conversationId": "conv-stopped-repeat-prompt",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_a),
+    }
+
+    def fire_a(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**ca, **kw}, env=env_a, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    inv1_a = fire_a("PreInvocation", lastUserInput="same prompt")[0]["invocation_id"]
+    self._append(
+        tfile_a,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "content": "ok1",
+        },
+    )
+    fire_a(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"name": "run_command"},
+        result="ok1",
+    )
+    fire_a("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    self._append(
+        tfile_a,
+        {"step_index": 3, "type": "USER_INPUT", "status": "DONE", "content": "same prompt"},
+        {
+            "step_index": 4,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "run_command"}],
+        },
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "content": "ok1",
+        },
+    )
+    r_a2 = fire_a(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"name": "run_command"},
+        result="ok1",
+    )
+    tcs_a2 = [r for r in r_a2 if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertTrue(tcs_a2)
+    self.assertNotEqual(tcs_a2[0]["invocation_id"], inv1_a)
+
+    # (b) Brand-new step_index=5 with unnumbered PostToolUse opens Turn 2.
+    env_b, tfile_b, _ = self._make_env("stopped_new_step_unnum")
+    cb = {
+        "conversationId": "conv-stopped-new-step-unnum",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_b),
+    }
+
+    def fire_b(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**cb, **kw}, env=env_b, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    inv1_b = fire_b("PreInvocation", lastUserInput="t1")[0]["invocation_id"]
+    self._append(
+        tfile_b,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "t1"},
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "tool_call_id": "call_0",
+            "exit_code": 0,
+            "content": "Command exited with code 0.\nt1 ok",
+        },
+    )
+    fire_b(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"id": "call_0", "name": "run_command"},
+        result="Command exited with code 0.\nt1 ok",
+    )
+    fire_b("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    self._append(
+        tfile_b,
+        {
+            "step_index": 5,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "tool_call_id": "call_0",
+            "exit_code": 2,
+            "content": "Command exited with code 2.\nt2 fail",
+        },
+    )
+    r_b2 = fire_b(
+        "PostToolUse",
+        toolCall={"id": "call_0", "name": "run_command"},
+        error="Command exited with code 2",
+    )
+    tcs_b2 = [r for r in r_b2 if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertTrue(tcs_b2)
+    self.assertNotEqual(tcs_b2[0]["invocation_id"], inv1_b)
+    self.assertNotIn(
+        "hook_failure_override", json.loads(str(tcs_b2[0]["attributes"]))
+    )
+
+    # (c) Provisional-only Turn-1 stepIdx=2 allows Turn-2 stepIdx=2 PostToolUse to open Turn 2.
+    env_c, tfile_c, _ = self._make_env("stopped_provisional_reuse")
+    cc = {
+        "conversationId": "conv-stopped-prov-reuse",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_c),
+    }
+
+    def fire_c(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**cc, **kw}, env=env_c, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    inv1_c = fire_c("PreInvocation", lastUserInput="t1")[0]["invocation_id"]
+    fire_c(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"name": "run_command"},
+        result="t1 prov",
+    )
+    fire_c("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    self._append(
+        tfile_c,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "content": "Command exited with code 0.\nt2 ok",
+        },
+    )
+    r_c2 = fire_c(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"name": "run_command"},
+        result="Command exited with code 0.\nt2 ok",
+    )
+    tcs_c2 = [r for r in r_c2 if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertTrue(tcs_c2)
+    self.assertNotEqual(tcs_c2[0]["invocation_id"], inv1_c)
 
 
 if __name__ == "__main__":

@@ -1158,29 +1158,8 @@ def step_matches_tool_meta(
   unnumbered_bleed = meta.get("unnumbered_bleed") is True
   proven_same_turn = bool(meta_trace and trace_id and meta_trace == trace_id)
 
-  slot_id_unique = bool(
-      meta_id
-      and slot_id
-      and slot_id == meta_id
-      and (not step_call_id or step_call_id == meta_id)
-      and meta_id not in other_declared_ids
-      and (
-          bool(step_call_id)
-          or _planner_slot_id_is_unambiguous(
-              best_calls,
-              pos,
-              used_planner_slots=used_planner_slots,
-              explicit_used_planner_slots=explicit_used_planner_slots,
-              planner_key=active_p_key,
-              tool_name=explicit_name,
-              step_type=stype,
-          )
-      )
-  )
-  unique_turn_id = bool(
-      proven_same_turn
-      and not unnumbered_bleed
-      and (id_proven or slot_id_unique)
+  id_proven_same_turn = bool(
+      proven_same_turn and not unnumbered_bleed and id_proven
   )
 
   turn_ms = _nonneg_int(meta.get("turn_ms"))
@@ -1188,12 +1167,11 @@ def step_matches_tool_meta(
   floor_ms = turn_ms if id_proven else max(turn_ms, after_ms)
 
   if floor_ms > 0 and floor_c is not None and ceil_c is not None:
-    skew_tol = _UNIQUE_ID_TIMESTAMP_SKEW_MS if unique_turn_id else 0
+    skew_tol = _UNIQUE_ID_TIMESTAMP_SKEW_MS if id_proven_same_turn else 0
     if ceil_c + skew_tol < floor_ms:
       return False, ""
   if (
-      allow_zero_exit_override
-      and not id_proven
+      not id_proven
       and after_ms > 0
       and floor_c is not None
       and floor_c < after_ms
@@ -1234,7 +1212,7 @@ def step_matches_tool_meta(
   raw_meta_failed = meta.get("failed")
   meta_failed = raw_meta_failed if isinstance(raw_meta_failed, bool) else None
 
-  if not unique_turn_id:
+  if not id_proven_same_turn:
     if meta_code is not None:
       if step_code is not None and step_code != meta_code:
         if not (
@@ -2399,24 +2377,30 @@ def steps_to_rows(
       meta: Mapping[str, Any] | None = None
       matched_slot_name = ""
       matched_cand_idx: int | None = None
-      if step_call_id and unconsumed_candidates:
-        for cand_idx, cand in unconsumed_candidates:
-          if str(cand.get("tool_call_id") or "") != step_call_id:
-            continue
-          c_ok, c_slot = step_matches_tool_meta(
-              step,
-              cand,
-              trace_id=t_id,
-              planner_tool_calls=eff_planner_calls,
-              emitted_tool_steps=eff_emitted_tools,
-              used_planner_slots=eff_used_slots,
-              explicit_used_planner_slots=eff_explicit_used_slots,
-          )
-          if c_ok:
-            meta = cand
-            matched_slot_name = c_slot
-            matched_cand_idx = cand_idx
-            break
+      id_matching_candidates = (
+          [
+              (cand_idx, cand)
+              for cand_idx, cand in unconsumed_candidates
+              if str(cand.get("tool_call_id") or "") == step_call_id
+          ]
+          if step_call_id and unconsumed_candidates
+          else []
+      )
+      if len(id_matching_candidates) == 1:
+        cand_idx, cand = id_matching_candidates[0]
+        c_ok, c_slot = step_matches_tool_meta(
+            step,
+            cand,
+            trace_id=t_id,
+            planner_tool_calls=eff_planner_calls,
+            emitted_tool_steps=eff_emitted_tools,
+            used_planner_slots=eff_used_slots,
+            explicit_used_planner_slots=eff_explicit_used_slots,
+        )
+        if c_ok:
+          meta = cand
+          matched_slot_name = c_slot
+          matched_cand_idx = cand_idx
       if meta is None and unconsumed_candidates:
         step_err_s = str(step.get("error") or "")
         step_status_s = str(step.get("status") or "").upper()
@@ -2426,7 +2410,8 @@ def steps_to_rows(
         scored_meta_cands: list[
             tuple[tuple[int, int, int, int, int], int, Mapping[str, Any], str]
         ] = []
-        for cand_idx, cand in unconsumed_candidates:
+        candidates_to_score = id_matching_candidates or unconsumed_candidates
+        for cand_idx, cand in candidates_to_score:
           c_ok, c_slot = step_matches_tool_meta(
               step,
               cand,
