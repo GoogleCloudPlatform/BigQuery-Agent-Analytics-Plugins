@@ -29206,6 +29206,233 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         )
     ))
 
+  def _assert_short_flag_surfaces_idempotent(
+      self,
+      cases: tuple[tuple[str, str], ...],
+      *,
+      check_json: bool = True,
+  ) -> None:
+    """Checks exact redaction and 2-pass idempotence on stored rows, diagnostic, and JSON."""
+    for raw, expected in cases:
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, expected)
+          self.assertEqual(sanitize.redact_text(once), once)
+      for diag_name, diag_fn in (
+          ("diagnostic", sanitize.redact_diagnostic),
+          ("bq_rest_diagnostic", bigquery_rest.redact_diagnostic),
+      ):
+        with self.subTest(case=raw, surface=diag_name):
+          d1 = diag_fn(raw, max_chars=0)
+          self.assertEqual(d1, expected)
+          self.assertEqual(diag_fn(d1, max_chars=0), d1)
+      if check_json:
+        with self.subTest(case=raw, surface="json"):
+          j_in = json.dumps({"cmd": raw}, ensure_ascii=False)
+          j_exp = json.dumps({"cmd": expected}, ensure_ascii=False)
+          j1 = sanitize.redact_text(j_in)
+          self.assertEqual(j1, j_exp)
+          self.assertEqual(sanitize.redact_text(j1), j1)
+        with self.subTest(case=raw, surface="json_depth2"):
+          j2_in = json.dumps(
+              {"outer": json.dumps({"cmd": raw}, ensure_ascii=False)},
+              ensure_ascii=False,
+          )
+          j2_exp = json.dumps(
+              {"outer": json.dumps({"cmd": expected}, ensure_ascii=False)},
+              ensure_ascii=False,
+          )
+          j2 = sanitize.redact_text(j2_in)
+          self.assertEqual(j2, j2_exp)
+          self.assertEqual(sanitize.redact_text(j2), j2)
+
+  def test_short_flag_quoted_dash_and_redacted_idempotence(self) -> None:
+    """Quoted dash passwords, quoted flag exclusions, and already-redacted idempotence."""
+    red = "[REDACTED]"
+    self._assert_short_flag_surfaces_idempotent((
+        (
+            "docker login -p '--S3cr3t1' r.example",
+            f"docker login -p {red} r.example",
+        ),
+        ("mysql -p '-S3cr3t1' db", f"mysql -p {red} db"),
+        (
+            'curl -u "--bob:S3cr3t1" https://x',
+            f'curl -u "--bob:{red}" https://x',
+        ),
+        (
+            'mysql "-p" "-u" "root"',
+            'mysql "-p" "-u" "root"',
+        ),
+        (
+            'curl -u "-u" "bob:SECRET_123" https://x',
+            f'curl -u "-u" "bob:{red}" https://x',
+        ),
+        (
+            f"mysql -p'{red}' db",
+            f"mysql -p{red} db",
+        ),
+    ))
+    self._assert_short_flag_surfaces_idempotent(
+        (
+            (
+                f'mysql -p{red}" trailing',
+                f'mysql -p{red}" trailing',
+            ),
+            (
+                f"mysql -p{red}' trailing",
+                f"mysql -p{red}' trailing",
+            ),
+        ),
+        check_json=False,
+    )
+    for raw, expected, json_expected in (
+        (
+            'docker login -p "--S3cr3t1" r.example',
+            f"docker login -p {red} r.example",
+            f'docker login -p "{red}" r.example',
+        ),
+        (
+            'mysql -p "-S3cr3t1" db',
+            f"mysql -p {red} db",
+            f'mysql -p "{red}" db',
+        ),
+        (
+            'mysql -p "-pS3cr3t1" db',
+            f"mysql -p {red} db",
+            f'mysql -p "{red}" db',
+        ),
+        (
+            'mysql -p "-p" "PW_SECRET"',
+            f'mysql -p "-p" {red}',
+            f'mysql -p "-p" "{red}"',
+        ),
+        (
+            'redis-cli -a "--S3cr3t1" ping',
+            f"redis-cli -a {red} ping",
+            f'redis-cli -a "{red}" ping',
+        ),
+    ):
+      with self.subTest(quoted_dash=raw):
+        t1 = sanitize.redact_text(raw)
+        self.assertEqual(t1, expected)
+        self.assertEqual(sanitize.redact_text(t1), t1)
+        d1 = sanitize.redact_diagnostic(raw, max_chars=0)
+        self.assertEqual(d1, expected)
+        self.assertEqual(sanitize.redact_diagnostic(d1, max_chars=0), d1)
+        j1 = sanitize.redact_text(json.dumps({"cmd": raw}))
+        self.assertEqual(j1, json.dumps({"cmd": json_expected}))
+        self.assertEqual(sanitize.redact_text(j1), j1)
+    for raw in (
+        """mysql -p"Sec901 && grep 'token=' f" && echo 'x' """,
+        """mysql -p"Sec901 && grep 'token=' f" && echo 'x' && ls""",
+        """mysql -p'Sec901 && grep "token=" f' && echo "x" """,
+        """docker login -p "Sec901 && grep 'token=' f" && echo 'x' """,
+    ):
+      with self.subTest(overlap=raw):
+        t1 = sanitize.redact_text(raw)
+        self.assertNotIn("Sec901", t1)
+        self.assertEqual(sanitize.redact_text(t1), t1)
+        d1 = sanitize.redact_diagnostic(raw, max_chars=0)
+        self.assertNotIn("Sec901", d1)
+        self.assertEqual(sanitize.redact_diagnostic(d1, max_chars=0), d1)
+
+  def test_short_flag_bounded_tcp_ports_and_p_flag_gating(self) -> None:
+    """Bounded ASCII TCP port checks and -p password flag gating."""
+    red = "[REDACTED]"
+    self.assertFalse(sanitize._is_tcp_port(""))
+    self.assertFalse(sanitize._is_tcp_port("0"))
+    self.assertTrue(sanitize._is_tcp_port("1"))
+    self.assertTrue(sanitize._is_tcp_port("65535"))
+    self.assertFalse(sanitize._is_tcp_port("65536"))
+    self.assertFalse(sanitize._is_tcp_port("-1"))
+    self.assertFalse(sanitize._is_tcp_port("\u00b2\u00b2\u00b2"))
+    self.assertFalse(sanitize._is_tcp_port("\u0662\u0662"))
+    self.assertTrue(sanitize._is_tcp_port("0" * 5000 + "22"))
+    self.assertFalse(sanitize._is_tcp_port("1" * 5000))
+
+    self._assert_short_flag_surfaces_idempotent((
+        (
+            "I need docker login to pull the redis-cli image. "
+            "Run sudo -n docker login -u ci -p 12345 registry.example",
+            "I need docker login to pull the redis-cli image. "
+            f"Run sudo -n docker login -u ci -p {red} registry.example",
+        ),
+        (
+            "docker run --rm --entrypoint=sshpass redis-cli -p 12345 "
+            "ssh ops@db redis-cli -a Sample7 PING",
+            f"docker run --rm --entrypoint=sshpass redis-cli -p {red} "
+            f"ssh ops@db redis-cli -a {red} PING",
+        ),
+        (
+            "redis-cli -n 0 get k, docker login -u bob -p 12345 r.example",
+            f"redis-cli -n 0 get k, docker login -u bob -p {red} r.example",
+        ),
+        (
+            "redis-cli -n 0 get k. mysql -u root -p 12345",
+            f"redis-cli -n 0 get k. mysql -u root -p {red}",
+        ),
+        (
+            "redis-cli -p 6379 -a MySecret9 PING",
+            f"redis-cli -p 6379 -a {red} PING",
+        ),
+        (
+            "valkey-cli -p 6380 -a MySecret9 PING",
+            f"valkey-cli -p 6380 -a {red} PING",
+        ),
+        (
+            "redis-cli -h db.internal -p 6379",
+            "redis-cli -h db.internal -p 6379",
+        ),
+        (
+            "redis-cli -a 6379 ping",
+            f"redis-cli -a {red} ping",
+        ),
+        (
+            "valkey-cli -a 6379 ping",
+            f"valkey-cli -a {red} ping",
+        ),
+        (
+            "mysql -u root. sshpass -p S1 ssh -p 1 host",
+            f"mysql -u root. sshpass -p {red} ssh -p 1 host",
+        ),
+        (
+            "mysql -u root. sshpass -p S1 ssh -p 2222 host",
+            f"mysql -u root. sshpass -p {red} ssh -p 2222 host",
+        ),
+        (
+            "mysql -u root. sshpass -p S1 ssh -p 65535 host",
+            f"mysql -u root. sshpass -p {red} ssh -p 65535 host",
+        ),
+        (
+            "mysql -u root. sshpass -p S1 ssh -p 0 host",
+            f"mysql -u root. sshpass -p {red} ssh -p {red} host",
+        ),
+        (
+            "mysql -u root. sshpass -p S1 ssh -p 65536 host",
+            f"mysql -u root. sshpass -p {red} ssh -p {red} host",
+        ),
+        (
+            "mysql -u root. sshpass -p S1 ssh -p \u00b2\u00b2\u00b2 host",
+            f"mysql -u root. sshpass -p {red} ssh -p {red} host",
+        ),
+        (
+            "mysql -u root. sshpass -p S1 ssh -p " + "1" * 5000 + " host",
+            f"mysql -u root. sshpass -p {red} ssh -p {red} host",
+        ),
+        (
+            "mysql -u root. sshpass -p S1 ssh -a 2222 host",
+            f"mysql -u root. sshpass -p {red} ssh -a 2222 host",
+        ),
+        (
+            "redis-cli -n 0 get k. sshpass -p S1 ssh -a 2222 host",
+            f"redis-cli -n 0 get k. sshpass -p {red} ssh -a {red} host",
+        ),
+        (
+            "redis-cli -n 0 get k. docker run -a 80:80 alpine",
+            f"redis-cli -n 0 get k. docker run -a {red} alpine",
+        ),
+    ))
+
 
 if __name__ == "__main__":
   unittest.main()
