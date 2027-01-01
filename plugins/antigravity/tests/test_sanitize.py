@@ -29988,6 +29988,110 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "ssh ops@db sudo -u mysql mkdir -p /a",
         ),
         (
+            "redis-cli -n 0 get k. sudo -u mysql mkdir -p /a",
+            "redis-cli -n 0 get k. sudo -u mysql mkdir -p /a",
+        ),
+        (
+            'curl -H "Expect:" -d :1 -u bob:S3cr3tPW9 https://x',
+            f'curl -H "Expect:" -d :1 -u bob:{red} https://x',
+        ),
+        (
+            'curl -H "Host:" -d , -u bob:S3cr3tPW9 https://x',
+            f'curl -H "Host:" -d , -u bob:{red} https://x',
+        ),
+        (
+            "mysql -h db.prod.internal. --where :1 -pS3cr3tPW9",
+            f"mysql -h db.prod.internal. --where :1 -p{red}",
+        ),
+        (
+            "mysql -u root db. --where :1 -pS3cr3tPW9",
+            f"mysql -u root db. --where :1 -p{red}",
+        ),
+        (
+            "redis-cli -h redis.local. --eval , -a S3cr3tPW9",
+            f"redis-cli -h redis.local. --eval , -a {red}",
+        ),
+        (
+            'docker run --rm curlimages/curl:8 -H "Expect:" -d :1 -u bob:S3cr3tPW9 https://x',
+            f'docker run --rm curlimages/curl:8 -H "Expect:" -d :1 -u bob:{red} https://x',
+        ),
+        (
+            "mysql -p S3cr3tOne9. --where :1 -pS3cr3tTwo7",
+            f"mysql -p {red} --where :1 -p{red}",
+        ),
+        (
+            'mysql -p"S3cr3tOne9". --where :1 -pS3cr3tTwo7',
+            f"mysql -p{red} --where :1 -p{red}",
+        ),
+        (
+            "mysql -p S3cr3tOne9, --where :1 -pS3cr3tTwo7",
+            f"mysql -p {red} --where :1 -p{red}",
+        ),
+        (
+            "mysql -p S3cr3tOne9: --where :1 -pS3cr3tTwo7",
+            f"mysql -p {red} --where :1 -p{red}",
+        ),
+        (
+            "mysql -p S3cr3tOne9! --where :1 -pS3cr3tTwo7",
+            f"mysql -p {red} --where :1 -p{red}",
+        ),
+        (
+            "mysql -p S3cr3tOne9? --where :1 -pS3cr3tTwo7",
+            f"mysql -p {red} --where :1 -p{red}",
+        ),
+        (
+            "curl -u bob:S3cr3tOne9. -d :1 -u alice:S3cr3tTwo7 https://x",
+            f"curl -u bob:{red} -d :1 -u alice:{red} https://x",
+        ),
+        (
+            "redis-cli -a S3cr3tOne9. --eval , -a S3cr3tTwo7",
+            f"redis-cli -a {red} --eval , -a {red}",
+        ),
+        (
+            "docker run --entrypoint=env mysql db1 -pS3cr3tPW9",
+            f"docker run --entrypoint=env mysql db1 -p{red}",
+        ),
+        (
+            "docker run --entrypoint /bin/sh mysql db1 -pS3cr3tPW9",
+            f"docker run --entrypoint /bin/sh mysql db1 -p{red}",
+        ),
+        (
+            "docker run --entrypoint=env curl -s https://example.com -u bob:S3cr3tPW9",
+            f"docker run --entrypoint=env curl -s https://example.com -u bob:{red}",
+        ),
+        (
+            "docker run --entrypoint=env curl https://example.com -u bob:S3cr3tPW9",
+            f"docker run --entrypoint=env curl https://example.com -u bob:{red}",
+        ),
+        (
+            "docker run --entrypoint=env redis-cli -n 0 -a S3cr3tPW9",
+            f"docker run --entrypoint=env redis-cli -n 0 -a {red}",
+        ),
+        (
+            "docker run --entrypoint=env docker login -u bob -p S3cr3tPW9 r.example",
+            f"docker run --entrypoint=env docker login -u bob -p {red} r.example",
+        ),
+        (
+            "docker run --entrypoint=env mysql:8 -P 3306 -pS3cr3tPW9",
+            f"docker run --entrypoint=env mysql:8 -P 3306 -p{red}",
+        ),
+        (
+            "docker run --entrypoint=env mysql:8 --ssl-mode REQUIRED -pS3cr3tPW9",
+            f"docker run --entrypoint=env mysql:8 --ssl-mode REQUIRED -p{red}",
+        ),
+        (
+            "docker run --entrypoint=env curlimages/curl:8 -s https://x -u bob:S3cr3tPW9",
+            f"docker run --entrypoint=env curlimages/curl:8 -s https://x -u bob:{red}",
+        ),
+        (
+            "docker run --entrypoint=env mysql:8 --where :1 -pS3cr3tPW9",
+            f"docker run --entrypoint=env mysql:8 --where :1 -p{red}",
+        ),
+        (
+            "docker run --rm --entrypoint=mysqladmin mysql:8 --where :1 -pS3cr3tPW9",
+            f"docker run --rm --entrypoint=mysqladmin mysql:8 --where :1 -p{red}",
+        ),
+        (
             "docker run --entrypoint=mysql --entrypoint curl alpine -u bob:SECRET_1 https://x",
             f"docker run --entrypoint=mysql --entrypoint curl alpine -u bob:{red} https://x",
         ),
@@ -30072,6 +30176,19 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"redis-cli -n 0 get k. docker --tls login -u bob -p {red} r.example",
         ),
     ))
+    quoted_dot_pw = 'mysql -p"S3cr3tOne9." --where :1 -pS3cr3tTwo7'
+    self._assert_short_flag_surfaces_idempotent(
+        ((quoted_dot_pw, f"mysql -p{red} --where :1 -p{red}"),),
+        check_json=False,
+    )
+    j_quoted_dot = sanitize.redact_text(
+        json.dumps({"cmd": quoted_dot_pw}, ensure_ascii=False)
+    )
+    self.assertEqual(sanitize.redact_text(j_quoted_dot), j_quoted_dot)
+    self.assertEqual(
+        json.loads(j_quoted_dot),
+        {"cmd": f'mysql -p"{red}" --where :1 -p{red}'},
+    )
 
   def test_short_flag_tcp_ports_value_flags_exec_prefixes_and_unicode_ws(
       self,

@@ -21852,7 +21852,9 @@ class _CliString:
     self.pending: re.Pattern[str] | None = None
     self.value_flag_re = _NAME_VALUE_FLAG_RE
     self.is_value = False  # The next word belongs to the word before it.
+    self.blocks_cmd = False  # That value cannot be a command after a phrase.
     self.in_args = False  # A command whose arguments are no commands.
+    self.in_wrapper = False  # Wrapper image kept a client's flags across args.
     self.args_only = False  # No later word is a command, not even in prose.
     self.saw_flag = False  # If so, the end of a phrase leaves that as it is.
     self.after_phrase = False  # A phrase or ssh target ended; next CLI may use `./`.
@@ -21949,8 +21951,6 @@ def _collect_short_flag_spans(
   def _note_phrase_end(line: _CliString) -> None:
     if line.flags:
       line.after_phrase = True
-      if not line.want or line.value_flag_re is _ANY_FLAG_RE:
-        line.value_flag_re = _NAME_VALUE_FLAG_RE
 
   def _end_word(end: int) -> None:
     line = strings[-1]
@@ -22026,7 +22026,7 @@ def _collect_short_flag_spans(
           )
         if not is_port:
           _mask(pending, start, end, parts)
-        line.is_value = False
+        line.is_value = line.blocks_cmd = False
         if ends_phrase:
           _note_phrase_end(line)
         return
@@ -22052,7 +22052,7 @@ def _collect_short_flag_spans(
       is_flag = True
     if is_flag:
       line.args_only = line.saw_flag = True
-      line.is_value = False
+      line.is_value = line.blocks_cmd = False
       if ends_phrase:
         _note_phrase_end(line)
       return
@@ -22069,7 +22069,7 @@ def _collect_short_flag_spans(
     if ends_phrase:
       _note_phrase_end(line)
     if word == "--":
-      line.args_only = line.is_value = False  # `kubectl exec x -- mysql`
+      line.args_only = line.is_value = line.blocks_cmd = False  # `kubectl exec x -- mysql`
       return
     if (
         not line.is_value
@@ -22092,9 +22092,14 @@ def _collect_short_flag_spans(
       line.is_value = (
           not ends_phrase and line.value_flag_re.fullmatch(word) is not None
       )
+      line.blocks_cmd = line.is_value and (
+          not line.after_phrase
+          or _NAME_VALUE_FLAG_RE.fullmatch(word) is not None
+      )
       return
-    is_value, line.is_value = line.is_value, False
-    if is_value:
+    line.is_value = False
+    blocks_cmd, line.blocks_cmd = line.blocks_cmd, False
+    if blocks_cmd:
       return
     # The name may follow a comment sign or the like (`#mysql -pPW`).
     word = word.lstrip("#@*!%+{[,:}]\"'")
@@ -22144,16 +22149,21 @@ def _collect_short_flag_spans(
         line.take_args()
       elif want == "image" and flag_re is not None:
         line.take_args()
+      elif flag_re is not None:
+        line.value_flag_re = _ANY_FLAG_RE
+        line.after_phrase = True
+        if want == "overridden_image":
+          line.in_args = True
+        else:
+          line.in_wrapper = True
       else:
         line.value_flag_re = _NAME_VALUE_FLAG_RE
       if flag_re is not None:
-        if want == "overridden_image":
-          line.in_args = True
         line.add_flag(flag_re)
       if ends_phrase:
         _note_phrase_end(line)
       return
-    if not line.in_args:
+    if not line.in_args and not line.in_wrapper:
       line.flags = ()  # The command that sshpass runs starts here.
     if name_m is None:
       return
@@ -22187,7 +22197,7 @@ def _collect_short_flag_spans(
     elif flag_re is _LOGIN_PASSWORD_FLAG_RE:
       line.want = "subcommand"
     elif flag_re is None:
-      line.in_args = line.is_value = True
+      line.in_args = line.is_value = line.blocks_cmd = True
     else:
       # This may still be an argument (`mysql db. curl -pPW`).
       for known_flag_re in (*flags, flag_re):
@@ -22324,7 +22334,7 @@ def _collect_short_flag_spans(
         _end_word(pos)
         if kind == "redirect":
           line.pending = None
-          line.is_value = bool(line.flags)  # The file, not a tag (`<b>`).
+          line.is_value = line.blocks_cmd = bool(line.flags)  # The file, not a tag (`<b>`).
         elif kind != "gap":
           line.new_command()
       elif line.word == -1:
