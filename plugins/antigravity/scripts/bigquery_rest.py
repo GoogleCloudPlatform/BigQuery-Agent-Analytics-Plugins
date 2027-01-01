@@ -2657,28 +2657,17 @@ def _diag_end_after_key_text(
     )
 
 
-_DIAG_QUOTE_OR_REDACTED_RE = re.compile(
-    r"(?<!\\)\\*(?:['\"\r\n]|(?<=\\)[rn])|\[REDACTED\]"
-)
-
-
 def _diag_holds_secret_key(text: str, quote_at: int) -> bool:
-    """True when a secret key comes right before a quote, a line break, or
-    `[REDACTED]` in the string that the quote at `quote_at` seems to open
-    (`'s; token="v`).
+    """True when a secret key comes right before a quote or a line break in the string
+    that the quote at `quote_at` seems to open (`'s; token="v`).
 
     The value of that key may go on after the string, or on the next line, so the
     quote is an apostrophe. The string ends at the next quote of its kind with as many
     backslashes, or with the line. This is sanitize._holds_secret_key."""
     run = _diag_leading_backslashes(text, quote_at)
     pos = lo = quote_at + 1
-    while (found := _DIAG_QUOTE_OR_REDACTED_RE.search(text, pos)) is not None:
+    while (found := _DIAG_QUOTE_EVENT_RE.search(text, pos)) is not None:
         start, pos = found.span()
-        if found.group(0) == "[REDACTED]":
-            if _diag_follows_secret_key(text, lo, start):
-                return True
-            pos = _DIAG_VALUE_SPACE_RE.match(text, pos).end()
-            continue
         char = text[pos - 1]
         if char == text[quote_at] and pos - 1 - start == run:
             return _DIAG_GLUED_KEY_RE.match(text, start) is not None

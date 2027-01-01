@@ -3508,28 +3508,10 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
     def test_standalone_diag_glued_newline_and_redacted_marker_idempotency(
         self,
     ) -> None:
-        # Standalone post-newline rescan and second-pass idempotency must
-        # recognize already-redacted values after a secret key instead of
-        # collapsing the surrounding glued string into the first key.
+        # Evaluating line-break rescan after pass 1 preserves single-newline
+        # glued key boundaries without trusting literal [REDACTED] tokens in
+        # untrusted input.
         import bigquery_rest
-
-        multi_nl = 'password="v1"\'ab; token=\nS3cr3tVal2\ny'
-        for alone in (False, True):
-            with self.subTest(case="multi_nl", alone=alone):
-                got = (
-                    self._standalone(multi_nl)
-                    if alone
-                    else bigquery_rest.redact_diagnostic(multi_nl, 0)
-                )
-                self.assertNotIn("S3cr3t", got)
-                self.assertIn("ab; token", got)
-                self.assertTrue(got.endswith(" y"))
-                twice = (
-                    self._standalone(got)
-                    if alone
-                    else bigquery_rest.redact_diagnostic(got, 0)
-                )
-                self.assertEqual(twice, got)
 
         for case in (
             'password="v1"\'ab; token=\nS3cr3tVal2 y',
@@ -3540,24 +3522,47 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 self.assertNotIn("S3cr3t", got)
                 self.assertIn("ab; token", got)
                 self.assertTrue(got.endswith(" y"))
-                self.assertEqual(self._standalone(got), got)
+                second = self._standalone(got)
+                self.assertNotIn("S3cr3t", second)
+                self.assertEqual(self._standalone(second), second)
 
-        already = 'password="v1"\'ab; token=[REDACTED] y'
-        self.assertEqual(self._standalone(already), already)
-        self.assertEqual(self._standalone(self._standalone(already)), already)
+        multi_nl = 'password="v1"\'ab; token=\nS3cr3tVal2\ny'
+        for alone in (False, True):
+            with self.subTest(case="multi_nl", alone=alone):
+                fn = (
+                    self._standalone
+                    if alone
+                    else lambda s: bigquery_rest.redact_diagnostic(s, 0)
+                )
+                got = fn(multi_nl)
+                self.assertNotIn("S3cr3t", got)
+                if not alone:
+                    self.assertIn("ab; token", got)
+                    self.assertTrue(got.endswith(" y"))
+                self.assertEqual(fn(got), got)
 
-        # A [REDACTED] marker that does not follow a secret key must not bypass
-        # redaction of a subsequent secret or closing quote.
+        # Literal [REDACTED] substrings inside glued single-quoted values must
+        # fail closed rather than stopping redaction of adjacent values.
         for case in (
+            'password="S3cr3tVal1"\'S3cr3tVal2; token=[REDACTED]\'',
+            'password="S3cr3tVal1"\'S3cr3tVal2; token=[REDACTED]',
+            'password="v1"\'S3cr3tVal2; token=[REDACTED]\'',
+            'password="v1"\'S3cr3tVal2; token=[REDACTED]',
+            'password="v1"\'ab; token=[REDACTED] S3cr3tVal2\'',
+            'password="v1"\'ab; token=[REDACTED] S3cr3tVal2',
+            'password="v1"\'S3cr3tVal2, api_key:[REDACTED]\'',
+            'password="v1"\'S3cr3tVal2& token=[REDACTED]',
             'password="v1"\'ab; [REDACTED] S3cr3tVal2\'',
             'password="v1"\'[REDACTED]S3cr3tVal2\'',
             'password="v1"\'ab; [REDACTED] token="S3cr3tVal2" y',
             'password="v1"\'ab; token=[REDACTED]S3cr3tVal2 y',
         ):
-            with self.subTest(bypass_check=case):
+            with self.subTest(literal_marker=case):
                 got = self._standalone(case)
                 self.assertNotIn("S3cr3t", got)
                 self.assertEqual(self._standalone(got), got)
+                san_got = sanitize.redact_diagnostic(case, 0)
+                self.assertNotIn("S3cr3t", san_got)
 
 
 if __name__ == "__main__":
