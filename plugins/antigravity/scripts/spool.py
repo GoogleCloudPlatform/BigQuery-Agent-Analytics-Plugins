@@ -792,6 +792,7 @@ def enqueue_rows(
     rows: Sequence[Mapping[str, Any]],
     *,
     batch_id: str | None = None,
+    transcript_import: bool = False,
 ) -> list[Path]:
     """Write redacted rows into owner-only 0700 spool envelopes.
 
@@ -855,6 +856,8 @@ def enqueue_rows(
             }
             if dry_run:
                 envelope["dry_run"] = True
+            if transcript_import:
+                envelope["transcript_import"] = True
             if batch_id:
                 batch_digest = hashlib.sha256(
                     f"{batch_id}:{batch_idx}".encode("utf-8")

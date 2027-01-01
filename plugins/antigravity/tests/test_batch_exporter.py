@@ -30370,6 +30370,719 @@ class ChangedContentTest(_ExporterTestBase):
                         expected,
                     )
 
+    def test_reimport_unchanged_multi_snapshot_transcript_settles_without_uploads(self) -> None:
+        """Repeatedly importing unchanged multi-snapshot transcripts settles with zero uploads."""
+        import io
+        import bqaa_agy  # pylint: disable=import-outside-toplevel
+        import config  # pylint: disable=import-outside-toplevel
+
+        def _run_cli_import_flush_three_times(extra_args: Sequence[str] = ()) -> None:
+            self._fresh()
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                ws = tmp_path / "ws"
+                ws.mkdir()
+                transcripts = tmp_path / "transcripts"
+                snap1 = (
+                    transcripts
+                    / "snap1"
+                    / "conv-reimport"
+                    / ".system_generated"
+                    / "logs"
+                    / "transcript_full.jsonl"
+                )
+                snap2 = (
+                    transcripts
+                    / "snap2"
+                    / "conv-reimport"
+                    / ".system_generated"
+                    / "logs"
+                    / "transcript_full.jsonl"
+                )
+                snap1.parent.mkdir(parents=True)
+                snap2.parent.mkdir(parents=True)
+                snap1.write_text(
+                    json.dumps(
+                        {
+                            "step_index": 0,
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": "2026-12-31T19:00:00.000000Z",
+                            "model": "gemini-2.5-pro",
+                            "content": "partial answer",
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                snap2.write_text(
+                    json.dumps(
+                        {
+                            "step_index": 0,
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": "2026-12-31T19:00:00.000000Z",
+                            "model": "gemini-2.5-pro",
+                            "content": "partial answer -- finished!",
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                spool_root = tmp_path / "spool"
+                spool_root.mkdir(mode=0o700)
+                cfg_path = tmp_path / "config.json"
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "defaults": {
+                                "enabled": True,
+                                "gcp_project": _PROJECT,
+                                "dataset": _DATASET,
+                                "table": _TABLE,
+                                "transport": "load_job",
+                                "spool_dir": str(spool_root),
+                                "dry_run": False,
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                os.chmod(cfg_path, 0o600)
+                self.server.reply_done = True
+
+                def _patched_from_config(c: Any, api_base: Any = None) -> Any:
+                    del c, api_base
+                    return bigquery_rest.BigQueryRestClient(
+                        token_provider=bigquery_rest.TokenProvider(token_fetcher=lambda: "tok"),
+                        api_base=self.server.origin + "/bigquery/v2",
+                        http_timeout_s=5.0,
+                    )
+
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(config, "_HAS_EXCLUSIVE_LOCK", True))
+                    stack.enter_context(mock.patch.object(bqaa_agy, "_HAS_EXCLUSIVE_LOCK", True))
+                    stack.enter_context(
+                        mock.patch.object(
+                            bigquery_rest.BigQueryRestClient,
+                            "from_config",
+                            staticmethod(_patched_from_config),
+                        )
+                    )
+                    uploads_per_run: list[int] = []
+                    rows_per_run: list[int] = []
+                    for run_idx in range(3):
+                        before_uploads = len(self.server.of("upload"))
+                        before_rows = len(self.server.table)
+                        buf = io.StringIO()
+                        with contextlib.redirect_stdout(buf):
+                            rc = bqaa_agy.main(
+                                [
+                                    "import",
+                                    str(transcripts),
+                                    "--workspace",
+                                    str(ws),
+                                    "--config",
+                                    str(cfg_path),
+                                    "--flush",
+                                    *extra_args,
+                                    "--json",
+                                ]
+                            )
+                        out = json.loads(buf.getvalue())
+                        self.assertEqual(rc, 0, out)
+                        self.assertTrue(out.get("ok"), out)
+                        self.assertEqual(out.get("drain", {}).get("pending_remaining"), 0, out)
+                        if run_idx == 0:
+                            self.assertEqual(out.get("drain", {}).get("files_drained"), 2, out)
+                            self.assertEqual(out.get("drain", {}).get("rows_sent"), 2, out)
+                        uploads_per_run.append(len(self.server.of("upload")) - before_uploads)
+                        rows_per_run.append(len(self.server.table) - before_rows)
+                        pending_count = sum(
+                            len(spool.list_pending_files(d))
+                            for d in spool_root.iterdir()
+                            if d.is_dir()
+                        )
+                        self.assertEqual(pending_count, 0)
+                self.assertEqual(uploads_per_run, [2, 0, 0])
+                self.assertEqual(rows_per_run, [2, 0, 0])
+
+        with self.subTest(case="cli_import_flush_default_timeout_30"):
+            _run_cli_import_flush_three_times()
+
+        with self.subTest(case="cli_import_flush_timeout_120"):
+            _run_cli_import_flush_three_times(("--timeout", "120"))
+
+        with self.subTest(case="cli_import_flush_without_posix_fcntl_seam"):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(config, "_IS_WINDOWS", True))
+                stack.enter_context(mock.patch.object(bqaa_agy, "_IS_WINDOWS", True))
+                stack.enter_context(mock.patch.object(config, "_HAS_EXCLUSIVE_LOCK", False))
+                stack.enter_context(mock.patch.object(bqaa_agy, "_HAS_EXCLUSIVE_LOCK", False))
+                stack.enter_context(mock.patch.object(batch_exporter, "_DIR_FD_READS", False))
+                stack.enter_context(mock.patch.object(batch_exporter, "fcntl", None))
+                stack.enter_context(mock.patch.object(drainer, "fcntl", None))
+                _run_cli_import_flush_three_times()
+
+        with self.subTest(case="live_outbox_aba_revert_not_suppressed"):
+            self._fresh()
+            self.server.reply_done = True
+            row_a = _row("ev-live-aba", status="OK", content=json.dumps({"text": "v1"}))
+            row_b = _row("ev-live-aba", status="ERROR", content=json.dumps({"text": "v2"}))
+            self._envelope(f"20261231T190000Z-s1-b000-{'1' * 16}.json", [row_a])
+            self._until_quiet(force=True)
+            self._envelope(f"20261231T190001Z-s2-b000-{'2' * 16}.json", [row_b])
+            self._until_quiet(force=True)
+            self._envelope(f"20261231T190002Z-s3-b000-{'3' * 16}.json", [row_a])
+            self._until_quiet(force=True)
+            with self.server.lock:
+                self.assertEqual([r["status"] for r in self.server.table], ["OK", "ERROR", "OK"])
+
+    def test_delegated_digests_prevents_non_dry_run_privacy_bypass(self) -> None:
+        """Non-dry-run outbox streaming cannot bypass metadata_only via stale delegated_digests."""
+        secret = "TOP_SECRET_STREAM_PRIVACY_GUARD"
+        prefix = "20261231T220000Z-priv"
+        row_full = _row(
+            "ev-priv-dd",
+            status="OK",
+            content=json.dumps({"text": secret}),
+            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+        )
+        row_meta = _row(
+            "ev-priv-dd",
+            status="OK",
+            content=None,
+            attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+        )
+
+        def _drain_cfg() -> Any:
+            return types.SimpleNamespace(
+                enabled=True,
+                dry_run=False,
+                transport="insert_all",
+                gcp_project=_PROJECT,
+                dataset=_DATASET,
+                table=_TABLE,
+                spool_dir=self.dest.parent,
+                batch_max_rows=50,
+                batch_max_bytes=512 * 1024,
+                max_attempts=3,
+                retry_base_s=1.0,
+                retry_max_s=5.0,
+                http_timeout_s=5.0,
+                load_job_max_files=50,
+                load_job_max_rows=1000,
+                load_job_max_bytes=1024 * 1024,
+                load_job_min_interval_s=0.0,
+                load_job_poll_interval_s=0.05,
+                load_job_max_wait_s=5.0,
+                load_job_retry_max_s=5.0,
+                auto_create_table=False,
+                table_partition_expiration_days=None,
+            )
+
+        with self.subTest(case="concurrent_f0_rewrite_full_to_metadata_only"):
+            self._fresh()
+            batch_exporter._save_completed(
+                self.dest, {"version": batch_exporter.COMPLETED_VERSION, "batches": []}
+            )
+            f0 = self._envelope(f"{prefix}-b000-{'a' * 16}.json", [row_full], attempts=1)
+            self._envelope(f"{prefix}-b001-{'b' * 16}.json", [row_full], attempts=1)
+            orig_process = batch_exporter.process_pending
+            rewrote = False
+
+            def _wrapped_process(*a: Any, **kw: Any) -> Any:
+                nonlocal rewrote
+                res = orig_process(*a, **kw)
+                if not rewrote:
+                    rewrote = True
+                    f0.write_bytes(
+                        json.dumps(
+                            {
+                                "version": spool.SPOOL_VERSION,
+                                "destination": {
+                                    "project": _PROJECT,
+                                    "dataset": _DATASET,
+                                    "table": _TABLE,
+                                },
+                                "enqueued_at": 1000.0,
+                                "attempts": 1,
+                                "rows": [row_meta],
+                            }
+                        ).encode("utf-8")
+                    )
+                return res
+
+            sent: list[dict[str, Any]] = []
+
+            class _Client:
+                def insert_rows(self, *a: Any, **kw: Any) -> Any:
+                    del kw
+                    sent.extend(a[3])
+                    return types.SimpleNamespace(kind="ok")
+
+            with mock.patch.object(batch_exporter, "process_pending", side_effect=_wrapped_process):
+                drainer.drain_destination(
+                    self.dest,
+                    _drain_cfg(),
+                    client=_Client(),
+                    once=True,
+                    deadline_s=5.0,
+                    idle_exit_s=0.05,
+                )
+            self.assertTrue(rewrote)
+            self.assertTrue(sent)
+            self.assertNotIn(secret, json.dumps(sent))
+
+        for bad_kind in ("corrupt_json", "missing_destination"):
+            with self.subTest(case=f"unscreened_f0_{bad_kind}_invalidates_same_prefix_digest"):
+                self._fresh()
+                f0 = self.dest / f"{prefix}-b000-{'c' * 16}.json"
+                if bad_kind == "corrupt_json":
+                    f0.write_bytes(b"{not-json")
+                else:
+                    f0.write_bytes(
+                        json.dumps(
+                            {"version": spool.SPOOL_VERSION, "enqueued_at": 1000.0, "rows": [row_full]}
+                        ).encode("utf-8")
+                    )
+                f1 = self._envelope(f"{prefix}-b001-{'d' * 16}.json", [row_full], attempts=1)
+                dec = self._run(force=True, enabled=False)
+                self.assertNotIn(f1.name, dec.delegated_digests)
+
+        with self.subTest(case="external_completed_metadata_only_update_forces_slow_path"):
+            for seed_kind in ("metadata_only_prefixes", "loaded_metadata_only_ids"):
+                with self.subTest(seed=seed_kind):
+                    self._fresh()
+                    f1 = self._envelope(f"{prefix}-b001-{'e' * 16}.json", [row_full], attempts=1)
+                    dec = self._run(force=True, enabled=False)
+                    self.assertIn(f1.name, dec.delegated_digests)
+                    rid = batch_exporter._row_ids(
+                        (_PROJECT, _DATASET, _TABLE, False, None),
+                        [row_full],
+                        batch_exporter._lines([row_full]),
+                    )[0]
+                    if seed_kind == "metadata_only_prefixes":
+                        completed = {
+                            "version": batch_exporter.COMPLETED_VERSION,
+                            "batches": [],
+                            "metadata_only_prefixes": {rid: {prefix: {"at": 1000.0}}},
+                        }
+                    else:
+                        meta_line = batch_exporter._lines([row_meta])[0]
+                        completed = {
+                            "version": batch_exporter.COMPLETED_VERSION,
+                            "batches": [
+                                {
+                                    "job_id": "ext-meta-1",
+                                    "outcome": "loaded",
+                                    "completed_at": 1000.0,
+                                    "files": [
+                                        {
+                                            "name": f"20261231T210000Z-other-b000-{'1' * 16}.json",
+                                            "rows_sha256": "1" * 64,
+                                            "rows": 1,
+                                            "row_ids": rid,
+                                            "row_digests": batch_exporter._row_digest(meta_line),
+                                            "metadata_only_ids": rid,
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    batch_exporter._save_completed(self.dest, completed)
+                    snap = batch_exporter.screen_envelope_for_streaming(
+                        f1,
+                        self.dest,
+                        self.cfg,
+                        extract_destination=_extract,
+                        stats=self.stats,
+                        expected_digest=dec.delegated_digests[f1.name],
+                        now=self.clock.now,
+                        monotonic=self.clock.monotonic,
+                    )
+                    self.assertEqual(snap.action, "send")
+                    self.assertNotIn(secret, json.dumps((snap.envelope or {}).get("rows", [])))
+
+        with self.subTest(case="fast_path_preserved_for_unprefixed_and_already_metadata_only"):
+            self._fresh()
+            batch_exporter._save_completed(
+                self.dest, {"version": batch_exporter.COMPLETED_VERSION, "batches": []}
+            )
+            f_unpfx = self._envelope("x.json", [row_full], attempts=1)
+            f_meta = self._envelope(f"{prefix}-b002-{'f' * 16}.json", [row_meta], attempts=1)
+            dec = self._run(force=True, enabled=False)
+            for path in (f_unpfx, f_meta):
+                snap = batch_exporter.screen_envelope_for_streaming(
+                    path,
+                    self.dest,
+                    self.cfg,
+                    extract_destination=_extract,
+                    stats=self.stats,
+                    expected_digest=dec.delegated_digests[path.name],
+                    now=self.clock.now,
+                    monotonic=self.clock.monotonic,
+                )
+                self.assertEqual(snap.action, "send")
+                self.assertFalse(snap.did_work)
+
+    def test_streamed_revision_invalidates_stale_loaded_digest_for_ok_revert(self) -> None:
+        """Accepted streamed ERROR rows invalidate older load digests without losing privacy."""
+        p0 = "20261231T221000Z-sr0"
+        p1 = "20261231T221100Z-sr1"
+
+        def _drain_cfg() -> Any:
+            return types.SimpleNamespace(
+                enabled=True,
+                dry_run=False,
+                transport="insert_all",
+                gcp_project=_PROJECT,
+                dataset=_DATASET,
+                table=_TABLE,
+                spool_dir=self.dest.parent,
+                batch_max_rows=50,
+                batch_max_bytes=512 * 1024,
+                max_attempts=3,
+                retry_base_s=1.0,
+                retry_max_s=5.0,
+                http_timeout_s=5.0,
+                load_job_max_files=50,
+                load_job_max_rows=1000,
+                load_job_max_bytes=1024 * 1024,
+                load_job_min_interval_s=0.0,
+                load_job_poll_interval_s=0.05,
+                load_job_max_wait_s=5.0,
+                load_job_retry_max_s=5.0,
+                auto_create_table=False,
+                table_partition_expiration_days=None,
+            )
+
+        for mode in ("full", "metadata_only"):
+            for outcome_kind in ("ok", "partial"):
+                with self.subTest(mode=mode, outcome=outcome_kind):
+                    self._fresh()
+                    self.server.reply_done = True
+                    ev = f"ev-sr-{mode}-{outcome_kind}"
+                    secret = f"SECRET_{mode}_{outcome_kind}"
+                    row_ok = _row(
+                        ev,
+                        status="OK",
+                        content=None if mode == "metadata_only" else json.dumps({"text": secret}),
+                        attributes=json.dumps({"model": "m1", "privacy_mode": mode}),
+                    )
+                    row_err = _row(
+                        ev,
+                        status="ERROR",
+                        content=None if mode == "metadata_only" else json.dumps({"text": "err"}),
+                        attributes=json.dumps({"model": "m1", "privacy_mode": mode}),
+                    )
+                    self._envelope(f"{p0}-b000-{'1' * 16}.json", [row_ok])
+                    self._until_quiet(force=True)
+                    err_rows = [row_err]
+                    if outcome_kind == "partial":
+                        err_rows.append(
+                            _row(
+                                f"{ev}-bad",
+                                status="OK",
+                                content=None,
+                                attributes=json.dumps({"model": "m1", "privacy_mode": mode}),
+                            )
+                        )
+                    self._envelope(f"{p1}-b000-{'2' * 16}.json", err_rows, attempts=1)
+                    streamed: list[dict[str, Any]] = []
+
+                    class _StreamClient:
+                        def insert_rows(self, *a: Any, **kw: Any) -> Any:
+                            del kw
+                            rows_arg = a[3]
+                            if outcome_kind == "ok":
+                                streamed.extend(rows_arg)
+                                return types.SimpleNamespace(kind="ok")
+                            streamed.append(rows_arg[0])
+                            return types.SimpleNamespace(
+                                kind="partial",
+                                rejected_rows={1: "bad_row"} if len(rows_arg) > 1 else {},
+                                retry_rows={},
+                            )
+
+                    drainer.drain_destination(
+                        self.dest,
+                        _drain_cfg(),
+                        client=_StreamClient(),
+                        once=True,
+                        deadline_s=5.0,
+                        idle_exit_s=0.05,
+                    )
+                    row_revert = _row(
+                        ev,
+                        status="OK",
+                        content=json.dumps({"text": secret}),
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    )
+                    self._envelope(f"{p1}-b001-{'3' * 16}.json", [row_revert])
+                    self._until_quiet(force=True)
+                    with self.server.lock:
+                        loaded = [r for r in self.server.table if r["event_id"] == ev]
+                    self.assertEqual([r["status"] for r in loaded], ["OK", "OK"])
+                    self.assertEqual(
+                        [r["status"] for r in streamed if r["event_id"] == ev], ["ERROR"]
+                    )
+                    if mode == "metadata_only":
+                        self.assertEqual(
+                            batch_exporter._row_privacy_mode(loaded[1]), "metadata_only"
+                        )
+                        self.assertNotIn(secret, json.dumps(loaded))
+
+        with self.subTest(case="no_completed_creation_and_no_dry_run_or_unaccepted_recording"):
+            self._fresh()
+            comp = self.dest / batch_exporter.COMPLETED_FILENAME
+            self.assertFalse(comp.exists())
+            row_a = _row("ev-pure-ia", status="OK")
+            self._envelope("ia-1.json", [row_a])
+
+            class _OkClient:
+                def insert_rows(self, *a: Any, **kw: Any) -> Any:
+                    del a, kw
+                    return types.SimpleNamespace(kind="ok")
+
+            drainer.drain_destination(
+                self.dest, _drain_cfg(), client=_OkClient(), once=True, deadline_s=5.0
+            )
+            self.assertFalse(comp.exists())
+
+            # With completed present, dry_run and partial-without-accepted do not add streamed_after.
+            self.server.reply_done = True
+            self._envelope("load-1.json", [row_a])
+            self._until_quiet(force=True)
+            self.assertTrue(comp.exists())
+            row_b = _row("ev-pure-ia", status="ERROR")
+            self._envelope("dry-1.json", [row_b], dry_run=True)
+
+            class _RejectAllClient:
+                def insert_rows(self, *a: Any, **kw: Any) -> Any:
+                    del a, kw
+                    return types.SimpleNamespace(
+                        kind="partial", rejected_rows={0: "bad"}, retry_rows={}
+                    )
+
+            self._envelope("rej-1.json", [row_b])
+            drainer.drain_destination(
+                self.dest, _drain_cfg(), client=_RejectAllClient(), once=True, deadline_s=5.0
+            )
+            stored = json.loads(comp.read_text(encoding="utf-8"))
+            self.assertNotIn("streamed_after", stored)
+
+        with self.subTest(case="distinct_user_id_same_struct_and_same_legacy_prefix_mutation_kill"):
+            rid = "d" * batch_exporter.ROW_ID_HEX
+            ok_alice = _row(
+                "ev-uid",
+                status="OK",
+                user_id="alice",
+                content=None,
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            ok_bob = _row(
+                "ev-uid",
+                status="OK",
+                user_id="bob",
+                content=None,
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            err_alice = _row(
+                "ev-uid",
+                status="ERROR",
+                user_id="alice",
+                content=None,
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            alice_line = batch_exporter._lines([ok_alice])[0]
+            bob_line = batch_exporter._lines([ok_bob])[0]
+            alice_digest = batch_exporter._row_digest(alice_line)
+            ok_struct = batch_exporter._row_meta_digest(ok_alice)
+            err_struct = batch_exporter._row_meta_digest(err_alice)
+            self.assertEqual(ok_struct, batch_exporter._row_meta_digest(ok_bob))
+
+            for rec_structs in (frozenset(), frozenset({err_struct})):
+                listed_uid = batch_exporter._ListedRows(
+                    loaded_any=set(),
+                    loaded_digests={rid: {alice_digest}},
+                    loaded_latest_digests={rid: {alice_digest}},
+                    loaded_prefixes={rid: {"p0"}},
+                    loaded_meta_prefixes={rid: {"p0"}},
+                    loaded_meta_struct_digests={rid: {ok_struct}},
+                    loaded_metadata_only={rid},
+                    loaded_metadata_only_at={rid: 100.0},
+                    loaded_metadata_only_seq={rid: 0},
+                    recorded_meta_prefixes={(rid, "p1"): rec_structs},
+                    aside={},
+                )
+                self.assertFalse(
+                    batch_exporter._Run._should_skip_projected_row(
+                        rid, ok_bob, bob_line, "p1", listed_uid, on_purpose=False
+                    )
+                )
+
+            listed_legacy = batch_exporter._ListedRows(
+                loaded_any=set(),
+                loaded_digests={rid: {alice_digest}},
+                loaded_latest_digests={rid: {alice_digest}},
+                loaded_prefixes={rid: {"p0", "p1"}},
+                loaded_meta_prefixes={rid: {"p0"}},
+                loaded_legacy_prefixes={rid: {"p1"}},
+                loaded_meta_struct_digests={rid: {ok_struct}},
+                loaded_metadata_only={rid},
+                loaded_metadata_only_at={rid: 100.0},
+                loaded_metadata_only_seq={rid: 0},
+                aside={},
+            )
+            self.assertTrue(
+                batch_exporter._Run._should_skip_projected_row(
+                    rid, ok_alice, alice_line, "p1", listed_legacy, on_purpose=False
+                )
+            )
+
+    def test_streaming_preserves_same_job_uncertain_replay_layer_order(self) -> None:
+        """Streaming keeps parked layer order for replays from the same uncertain load job."""
+        ts_ns = 1_000_000_000_000_000_000
+        chosen = None
+        for salt in range(200):
+            ev = f"ev-b4-layer-{salt}"
+            env0 = {
+                "version": spool.SPOOL_VERSION,
+                "destination": {"project": _PROJECT, "dataset": _DATASET, "table": _TABLE},
+                "job_id": "unc-job-order-1",
+                "quarantined_at": 1000.0,
+                "rows": [_row(ev, status="ERROR", content=json.dumps({"text": f"e-{salt}"}))],
+            }
+            env1 = {
+                "version": spool.SPOOL_VERSION,
+                "destination": {"project": _PROJECT, "dataset": _DATASET, "table": _TABLE},
+                "job_id": "unc-job-order-1",
+                "quarantined_at": 1000.0,
+                "rows": [_row(ev, status="OK", content=json.dumps({"text": f"o-{salt}"}))],
+            }
+            name0 = f"lu-{ts_ns:020d}-{hashlib.sha256(f'l0-{salt}'.encode()).hexdigest()[:32]}.json"
+            name1 = f"lu-{ts_ns:020d}-p000001-{hashlib.sha256(f'l1-{salt}'.encode()).hexdigest()[:32]}.json"
+            raw0 = json.dumps(env0, separators=(",", ":")).encode("utf-8")
+            raw1 = json.dumps(env1, separators=(",", ":")).encode("utf-8")
+            r0 = spool._deterministic_handoff_filename("replay", name0, raw0)
+            r1 = spool._deterministic_handoff_filename("replay", name1, raw1)
+            if r1 < r0:
+                chosen = (ev, name0, raw0, name1, raw1)
+                break
+        self.assertIsNotNone(chosen)
+        ev, name0, raw0, name1, raw1 = chosen
+
+        with self.subTest(case="insert_all_and_direct_finish_preserve_error_then_ok"):
+            self._fresh()
+            dl_dir = spool.dead_letter_dir(self.dest)
+            dl_dir.mkdir(mode=0o700, exist_ok=True)
+            (dl_dir / name0).write_bytes(raw0)
+            (dl_dir / name1).write_bytes(raw1)
+            spool.replay_dead_letters(self.dest)
+            pending_names = self._pending_names()
+            self.assertEqual(len(pending_names), 2)
+            self.assertEqual(
+                json.loads((self.dest / pending_names[0]).read_text(encoding="utf-8"))["rows"][0][
+                    "status"
+                ],
+                "OK",
+            )
+            dec = self._run(force=True, enabled=False)
+            self.assertEqual(
+                [
+                    json.loads(p.read_text(encoding="utf-8"))["rows"][0]["status"]
+                    for p in dec.delegate
+                ],
+                ["ERROR", "OK"],
+            )
+
+            batch_exporter._save_completed(
+                self.dest, {"version": batch_exporter.COMPLETED_VERSION, "batches": []}
+            )
+            sent_statuses: list[str] = []
+
+            class _OrderClient:
+                def insert_rows(self, *a: Any, **kw: Any) -> Any:
+                    del kw
+                    sent_statuses.extend(r["status"] for r in a[3])
+                    return types.SimpleNamespace(kind="ok")
+
+            cfg_ia = types.SimpleNamespace(
+                enabled=True,
+                dry_run=False,
+                transport="insert_all",
+                gcp_project=_PROJECT,
+                dataset=_DATASET,
+                table=_TABLE,
+                spool_dir=self.dest.parent,
+                batch_max_rows=50,
+                batch_max_bytes=512 * 1024,
+                max_attempts=3,
+                retry_base_s=1.0,
+                retry_max_s=5.0,
+                http_timeout_s=5.0,
+                load_job_max_files=50,
+                load_job_max_rows=1000,
+                load_job_max_bytes=1024 * 1024,
+                load_job_min_interval_s=0.0,
+                load_job_poll_interval_s=0.05,
+                load_job_max_wait_s=5.0,
+                load_job_retry_max_s=5.0,
+                auto_create_table=False,
+                table_partition_expiration_days=None,
+            )
+            drainer.drain_destination(
+                self.dest, cfg_ia, client=_OrderClient(), once=True, deadline_s=5.0
+            )
+            self.assertEqual(sent_statuses, ["ERROR", "OK"])
+
+        with self.subTest(case="privacy_downgrade_wins_over_same_job_order"):
+            self._fresh()
+            p_full = self._envelope(
+                "replay-a0.json",
+                [
+                    _row(
+                        "ev-dg-prio",
+                        status="OK",
+                        content=json.dumps({"text": "secret"}),
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    )
+                ],
+                replayed_from=f"lu-{ts_ns:020d}-{'1' * 32}.json",
+                replayed_job_ids=["unc-dg-1"],
+            )
+            p_meta = self._envelope(
+                "replay-b1.json",
+                [
+                    _row(
+                        "ev-dg-prio",
+                        status="OK",
+                        content=None,
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                    )
+                ],
+                replayed_from=f"lu-{ts_ns:020d}-p000001-{'2' * 32}.json",
+                replayed_job_ids=["unc-dg-1"],
+            )
+            dec = self._run(force=True, enabled=False)
+            self.assertEqual(dec.delegate, (p_meta, p_full))
+
+        with self.subTest(case="distinct_job_replays_preserve_slot_order"):
+            self._fresh()
+            p_later = self._envelope(
+                "replay-a0.json",
+                [_row("ev-diff-job", status="OK")],
+                replayed_from=f"lu-{ts_ns + 1_000_000_000:020d}-{'1' * 32}.json",
+                replayed_job_ids=["unc-job-A"],
+            )
+            p_earlier = self._envelope(
+                "replay-b1.json",
+                [_row("ev-diff-job", status="ERROR")],
+                replayed_from=f"lu-{ts_ns:020d}-{'2' * 32}.json",
+                replayed_job_ids=["unc-job-B"],
+            )
+            dec = self._run(force=True, enabled=False)
+            self.assertEqual(dec.delegate, (p_later, p_earlier))
+
 
 if __name__ == "__main__":
     unittest.main()
