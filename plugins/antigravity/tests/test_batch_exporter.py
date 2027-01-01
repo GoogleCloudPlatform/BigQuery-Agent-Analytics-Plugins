@@ -29062,10 +29062,14 @@ class ChangedContentTest(_ExporterTestBase):
         """Repeatedly importing two unchanged snapshots of one event settles with zero uploads."""
         import io
         import bqaa_agy  # pylint: disable=import-outside-toplevel
+        import config  # pylint: disable=import-outside-toplevel
 
-        with self.subTest(case="cli_import_flush_three_times"):
+        def _run_cli_import_flush_three_times() -> None:
+            self._fresh()
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
+                ws = tmp_path / "ws"
+                ws.mkdir()
                 transcripts = tmp_path / "transcripts"
                 snap1 = (
                     transcripts
@@ -29141,11 +29145,18 @@ class ChangedContentTest(_ExporterTestBase):
                         http_timeout_s=5.0,
                     )
 
-                with mock.patch.object(
-                    bigquery_rest.BigQueryRestClient,
-                    "from_config",
-                    staticmethod(_patched_from_config),
-                ):
+                with contextlib.ExitStack() as stack:
+                    # Match _ExporterTestBase.setUp: exercise load_job resolution on
+                    # platforms without POSIX fcntl (such as Windows).
+                    stack.enter_context(mock.patch.object(config, "_HAS_EXCLUSIVE_LOCK", True))
+                    stack.enter_context(mock.patch.object(bqaa_agy, "_HAS_EXCLUSIVE_LOCK", True))
+                    stack.enter_context(
+                        mock.patch.object(
+                            bigquery_rest.BigQueryRestClient,
+                            "from_config",
+                            staticmethod(_patched_from_config),
+                        )
+                    )
                     uploads_per_run: list[int] = []
                     rows_per_run: list[int] = []
                     for _ in range(3):
@@ -29157,6 +29168,8 @@ class ChangedContentTest(_ExporterTestBase):
                                 [
                                     "import",
                                     str(transcripts),
+                                    "--workspace",
+                                    str(ws),
                                     "--config",
                                     str(cfg_path),
                                     "--flush",
@@ -29164,9 +29177,9 @@ class ChangedContentTest(_ExporterTestBase):
                                 ]
                             )
                         out = json.loads(buf.getvalue())
-                        self.assertEqual(rc, 0)
-                        self.assertTrue(out.get("ok"))
-                        self.assertEqual(out.get("drain", {}).get("pending_remaining"), 0)
+                        self.assertEqual(rc, 0, out)
+                        self.assertTrue(out.get("ok"), out)
+                        self.assertEqual(out.get("drain", {}).get("pending_remaining"), 0, out)
                         uploads_per_run.append(len(self.server.of("upload")) - before_uploads)
                         rows_per_run.append(len(self.server.table) - before_rows)
                         pending_count = sum(
@@ -29177,6 +29190,20 @@ class ChangedContentTest(_ExporterTestBase):
                         self.assertEqual(pending_count, 0)
                 self.assertEqual(uploads_per_run, [2, 0, 0])
                 self.assertEqual(rows_per_run, [2, 0, 0])
+
+        with self.subTest(case="cli_import_flush_three_times"):
+            _run_cli_import_flush_three_times()
+
+        with self.subTest(case="cli_import_flush_without_posix_fcntl_seam"):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(config, "_IS_WINDOWS", True))
+                stack.enter_context(mock.patch.object(bqaa_agy, "_IS_WINDOWS", True))
+                stack.enter_context(mock.patch.object(config, "_HAS_EXCLUSIVE_LOCK", False))
+                stack.enter_context(mock.patch.object(bqaa_agy, "_HAS_EXCLUSIVE_LOCK", False))
+                stack.enter_context(mock.patch.object(batch_exporter, "_DIR_FD_READS", False))
+                stack.enter_context(mock.patch.object(batch_exporter, "fcntl", None))
+                stack.enter_context(mock.patch.object(drainer, "fcntl", None))
+                _run_cli_import_flush_three_times()
 
         with self.subTest(case="multi_file_reimport_skips_but_aba_revert_uploads"):
             self._fresh()
