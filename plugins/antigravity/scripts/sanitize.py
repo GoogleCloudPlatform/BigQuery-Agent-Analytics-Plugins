@@ -21731,35 +21731,6 @@ _P_PASSWORD_FLAG_RES = (
     _LOGIN_PASSWORD_FLAG_RE,
     _SHORT_PASSWORD_FLAGS["sshpass"],
 )
-_CLI_IMAGE_WANTS = frozenset((
-    "image",
-    "entrypoint_target",
-    "wrapper_image",
-    "overridden_image",
-))
-_CLI_WRAPPER_ENTRYPOINTS = frozenset((
-    "ash",
-    "bash",
-    "dash",
-    "doas",
-    "dumb-init",
-    "env",
-    "exec",
-    "ksh",
-    "nice",
-    "nohup",
-    "setsid",
-    "sh",
-    "stdbuf",
-    "su",
-    "sudo",
-    "tini",
-    "time",
-    "timeout",
-    "zsh",
-))
-_MYSQL_ADMIN_TOOLS = frozenset(("mysqladmin", "mariadb-admin"))
-_CLI_REDACTED_TAIL_RE = re.compile(r"\[REDACTED(?::[^\]\r\n]{0,64})?\]\Z")
 # Flags whose value is the next word, so that word is no command: a user or a
 # host after `sudo` and the like, and any value of docker, ssh, and sshpass.
 _NAME_VALUE_FLAG = (
@@ -21768,36 +21739,14 @@ _NAME_VALUE_FLAG = (
     r"|tlscert|tlskey|url|user|volume|workdir)"
 )
 _NAME_VALUE_FLAG_RE = re.compile(rf"-[A-Za-z]*[ugh]|{_NAME_VALUE_FLAG}")
-_DOCKER_EXTRA_VALUE_FLAG = (
-    r"--(?:add-host|attach|authfile|cap-add|cap-drop|cert-dir|cgroupns|cidfile"
-    r"|cpus|device|dns|dns-option|dns-search|domainname|expose|gpus|group-add"
-    r"|identity|ip|ipc|label|label-file|log-driver|log-opt|mac-address|memory"
-    r"|mount|pid|platform|pod|pull|restart|runtime|secret|security-opt"
-    r"|shm-size|stop-signal|stop-timeout|sysctl|tmpfs|tz|ulimit|userns|uts"
-    r"|volumes-from)"
-)
 _DOCKER_VALUE_FLAG_RE = re.compile(
-    rf"-[Dditq]*[acefHhlmpuvw]|{_NAME_VALUE_FLAG}|{_DOCKER_EXTRA_VALUE_FLAG}"
+    rf"-[Dditq]*[acefHhlmpuvw]|{_NAME_VALUE_FLAG}"
 )
-_SSH_VALUE_FLAG_RE = re.compile(
-    r"-[46AaCfGgKkMNnqsTtVvXxYy]*[BbcDEeFIiJLlmOoPpQRSWw]"
-)
-_SSH_PASS_VALUE_FLAG_RE = re.compile(
-    rf"{_SSH_VALUE_FLAG_RE.pattern}|--[^=\s]+"
-)
-_MYSQL_BLOCK_FLAG_RE = re.compile(
-    r"-[ABCEfNnqstvX]*[DePoSr]|--(?:database|defaults-(?:extra-)?file"
-    r"|defaults-group-suffix|execute|init-file|port|protocol|result-file"
-    r"|socket|ssl-(?:ca|capath|cert|cipher|key|mode)|tables?)|--[^=\s]+=.+"
-)
-# Distinct from _ANY_FLAG_RE so `--entrypoint=mysql` keeps value flags blocking
-# without letting unknown flags swallow a trailing command.
-_MYSQL_ENTRYPOINT_FLAG_RE = re.compile(r"-[\s\S]*")
 _VALUE_FLAG_RES: dict[str, re.Pattern[str]] = {
     "docker": _DOCKER_VALUE_FLAG_RE,
     "docker-compose": _DOCKER_VALUE_FLAG_RE,
     "podman": _DOCKER_VALUE_FLAG_RE,
-    "ssh": _SSH_VALUE_FLAG_RE,
+    "ssh": re.compile(r"-[46AaCfGgKkMNnqsTtVvXxYy]*[BbcDEeFIiJLlmOoPpQRSWw]"),
     "sshpass": re.compile(r"-[ev]*[fdP]"),
 }
 _ANY_FLAG_RE = re.compile(r"-.*", re.DOTALL)
@@ -21861,43 +21810,21 @@ class _CliString:
     self.pending: re.Pattern[str] | None = None
     self.value_flag_re = _NAME_VALUE_FLAG_RE
     self.is_value = False  # The next word belongs to the word before it.
-    self.blocks_cmd = False  # That value cannot be a command after a phrase.
     self.in_args = False  # A command whose arguments are no commands.
-    self.in_wrapper = False  # Wrapper image kept a client's flags across args.
     self.args_only = False  # No later word is a command, not even in prose.
     self.saw_flag = False  # If so, the end of a phrase leaves that as it is.
-    self.after_phrase = False  # A phrase or ssh target ended; next CLI may use `./`.
-    # Baseline `(flags, in_args)` before the first `--entrypoint` so a repeated
-    # `--entrypoint` replaces the earlier one cleanly.
-    self.ep_base: tuple[tuple[re.Pattern[str], ...], bool] | None = None
-    # What the next word is after docker or ssh: a "subcommand", an "image", an
-    # "image_cmd" (command right after a known image), an "entrypoint", an
-    # "entrypoint_target", a "wrapper_image", an "overridden_image", a "target"
-    # (a host or a container), or a "port" / "ssh_target" (ssh under sshpass).
+    # What the next word is after docker or ssh: a "subcommand", an "image", or
+    # a "target" (a host or a container). With a "port", flags before that word
+    # may take one, as ssh is then an argument, but sshpass may run it.
     self.want = ""
 
   def take_args(self) -> None:
     self.in_args = True
-    self.after_phrase = False
     self.value_flag_re = _ANY_FLAG_RE
 
   def add_flag(self, flag_re: re.Pattern[str]) -> None:
     self.args_only = True
     self.flags = (flag_re, *(f for f in self.flags if f is not flag_re))
-
-
-def _cli_bin_leaf(word: str) -> str:
-  """Returns the command leaf if ``word`` is bare or under a ``bin`` dir."""
-  sep = max(word.rfind("/"), word.rfind("\\"))
-  if sep != -1:
-    prefix = word[: sep + 1]
-    if not (
-        prefix.endswith("bin/")
-        or (prefix.endswith("\\") and prefix.rstrip("\\").endswith("bin"))
-    ):
-      return ""
-    word = word[sep + 1 :]
-  return word.removesuffix(".exe")
 
 
 def _collect_short_flag_spans(
@@ -21947,36 +21874,6 @@ def _collect_short_flag_spans(
     if val.strip(".,:;!?") and not _is_blank_or_redacted_assign_val(val):
       spans.append((at, end, repl, 1, 1))
 
-  def _apply_entrypoint(line: _CliString, raw: str) -> None:
-    if line.ep_base is None:
-      line.ep_base = (line.flags, line.in_args)
-    else:
-      line.flags, line.in_args = line.ep_base
-    line.after_phrase = False
-    raw_clean = raw.strip("\\\"'")
-    ep_m = _CLI_NAME_RE.fullmatch(raw_clean)
-    ep_name = ep_m.group("name").removesuffix(".exe") if ep_m else ""
-    ep_flag_re = _SHORT_PASSWORD_FLAGS.get(ep_name)
-    if ep_flag_re is not None:
-      line.in_args = True
-      line.add_flag(ep_flag_re)
-      line.want = "entrypoint_target"
-    else:
-      leaf = (
-          raw_clean.rsplit("/", 1)[-1]
-          .rsplit("\\", 1)[-1]
-          .removesuffix(".exe")
-      )
-      line.want = (
-          "wrapper_image"
-          if leaf in _CLI_WRAPPER_ENTRYPOINTS
-          else "overridden_image"
-      )
-
-  def _note_phrase_end(line: _CliString) -> None:
-    if line.flags:
-      line.after_phrase = True
-
   def _end_word(end: int) -> None:
     line = strings[-1]
     start, line.word = line.word, -1
@@ -21986,67 +21883,7 @@ def _collect_short_flag_spans(
     first_end, quote = 0, ""
     if parts and parts[0][0] == start:
       _, first_end, quote = parts[0]
-    raw = text[start:end]
-    word = raw.strip("\\\"'")
-    stem_end = end
-    extra_sq = raw.count("]") - raw.count("[")
-    extra_br = raw.count("}") - raw.count("{")
-    stripped_punct = False
-    while stem_end > start:
-      ch = text[stem_end - 1]
-      if ch == "]" and extra_sq > 0:
-        stem_end -= 1
-        extra_sq -= 1
-        stripped_punct = False
-        continue
-      if ch == "}" and extra_br > 0:
-        stem_end -= 1
-        extra_br -= 1
-        stripped_punct = False
-        continue
-      if not stripped_punct:
-        if text.endswith("...", start, stem_end):
-          stem_end -= 3
-          stripped_punct = True
-          continue
-        if ch in (",", ".", ":"):
-          stem_end -= 1
-          stripped_punct = True
-          continue
-        if ch in ("!", "?"):
-          while stem_end > start and text[stem_end - 1] in ("!", "?"):
-            stem_end -= 1
-          stripped_punct = True
-          continue
-      break
-    if stem_end == end and parts and parts[-1][1] == end:
-      inner_end = end - len(parts[-1][2])
-      if text.endswith("...", start, inner_end):
-        stem_end = inner_end - 3
-      elif inner_end > start and text[inner_end - 1] == ".":
-        stem_end = inner_end - 1
-      elif inner_end > start and text[inner_end - 1] in ("!", "?"):
-        stem_end = inner_end
-        while stem_end > start and text[stem_end - 1] in ("!", "?"):
-          stem_end -= 1
-    if stem_end < end:
-      stem = text[start:stem_end].rstrip("\\\"'")
-      is_url_slash = (
-          stem.endswith("/")
-          and "://" in stem
-          and stem.find("://") + 4 < len(stem)
-      )
-      ends_phrase = (
-          stem[-1:].isalnum()
-          or is_url_slash
-          or (bool(parts) and parts[-1][1] == stem_end)
-          or (
-              stem.endswith("]")
-              and _CLI_REDACTED_TAIL_RE.search(stem) is not None
-          )
-      )
-    else:
-      ends_phrase = False
+    word = text[start:end].strip("\\\"'")
     pending, line.pending = line.pending, None
     if pending is not None:
       # mysql asks for the password when a space comes after `-p`, so a flag
@@ -22061,8 +21898,7 @@ def _collect_short_flag_spans(
       ):
         is_p_flag = pending in _P_PASSWORD_FLAG_RES
         if is_p_flag and line.want == "port":
-          is_port = _is_ascii_digits(word)
-          line.want = "ssh_target"
+          is_port = _is_tcp_port(word)
         elif (
             is_p_flag
             and line.flags
@@ -22073,14 +21909,12 @@ def _collect_short_flag_spans(
         else:  # `docker run -p 80:80`
           is_port = (
               is_p_flag
-              and (dashes == "-" or line.want in _CLI_IMAGE_WANTS)
+              and (dashes == "-" or line.want == "image")
               and _CLI_PORTS_RE.fullmatch(word) is not None
           )
         if not is_port:
           _mask(pending, start, end, parts)
-        line.is_value = line.blocks_cmd = False
-        if ends_phrase:
-          _note_phrase_end(line)
+        line.is_value = False
         return
     is_flag = False
     # A word may fit the flags of two clients (`-puser` is `-p -u ser` for
@@ -22104,12 +21938,9 @@ def _collect_short_flag_spans(
       is_flag = True
     if is_flag:
       line.args_only = line.saw_flag = True
-      line.is_value = line.blocks_cmd = False
-      if line.want == "image_cmd":
-        line.want = ""
-      if ends_phrase:
-        _note_phrase_end(line)
+      line.is_value = False
       return
+    ends_phrase = word[-1:] in (",", ".", ":") and word[-2:-1].isalnum()
     if (
         word.lower() in ("and", "or", "then")
         or (not line.is_value and _CLI_JSON_SIGN_RE.match(word))
@@ -22120,66 +21951,17 @@ def _collect_short_flag_spans(
       line.new_command()
     elif ends_phrase and not line.is_value and not line.saw_flag:
       line.args_only = False
-    if ends_phrase:
-      _note_phrase_end(line)
     if word == "--":
-      line.args_only = line.is_value = line.blocks_cmd = False  # `kubectl exec x -- mysql`
+      line.args_only = line.is_value = False  # `kubectl exec x -- mysql`
       return
-    if (
-        not line.is_value
-        and line.want in _CLI_IMAGE_WANTS
-        and word == "--entrypoint"
-    ):
-      line.args_only = line.saw_flag = True
-      line.want = "entrypoint"
-      return
-    if (
-        not line.is_value
-        and line.want in _CLI_IMAGE_WANTS
-        and word.startswith("--entrypoint=")
-    ):
-      line.args_only = line.saw_flag = True
-      _apply_entrypoint(line, word[len("--entrypoint=") :])
-      if ends_phrase:
-        line.want = ""
-        _note_phrase_end(line)
-      return
+    if line.want == "image" and word.startswith("--entrypoint="):
+      word = word[len("--entrypoint=") :]  # This runs, not the image.
     if word.startswith("-"):
       line.args_only = line.saw_flag = True
-      if line.want == "image_cmd" or (
-          ends_phrase
-          and (
-              line.want == "subcommand"
-              or (line.want in _CLI_IMAGE_WANTS and "=" not in word)
-          )
-      ):
-        line.want = ""
-      line.is_value = (
-          not ends_phrase and line.value_flag_re.fullmatch(word) is not None
-      )
-      if line.value_flag_re is _SSH_PASS_VALUE_FLAG_RE:
-        line.blocks_cmd = line.is_value and (
-            _SSH_VALUE_FLAG_RE.fullmatch(word) is not None
-            or _NAME_VALUE_FLAG_RE.fullmatch(word) is not None
-        )
-      elif line.value_flag_re is _MYSQL_ENTRYPOINT_FLAG_RE:
-        line.blocks_cmd = line.is_value and (
-            (
-                not line.after_phrase
-                and _MYSQL_BLOCK_FLAG_RE.fullmatch(word) is not None
-            )
-            or _NAME_VALUE_FLAG_RE.fullmatch(word) is not None
-        )
-      else:
-        line.blocks_cmd = line.is_value and (
-            not line.after_phrase
-            or line.value_flag_re is not _ANY_FLAG_RE
-            or _NAME_VALUE_FLAG_RE.fullmatch(word) is not None
-        )
+      line.is_value = line.value_flag_re.fullmatch(word) is not None
       return
-    was_value, line.is_value = line.is_value, False
-    blocks_cmd, line.blocks_cmd = line.blocks_cmd, False
-    if blocks_cmd or (was_value and _CLI_JSON_SIGN_RE.match(word) is not None):
+    is_value, line.is_value = line.is_value, False
+    if is_value:
       return
     # The name may follow a comment sign or the like (`#mysql -pPW`).
     word = word.lstrip("#@*!%+{[,:}]\"'")
@@ -22187,131 +21969,49 @@ def _collect_short_flag_spans(
     if want == "subcommand":
       if word == "exec":
         line.want = "target"
-        return
-      if word in ("create", "run"):
+      elif word in ("create", "run"):
         line.want = "image"
-        return
-      if word in ("compose", "container"):
+      elif word in ("compose", "container"):
         line.want = want
-        return
-      if word == "login":
+      else:
         line.take_args()
-        line.add_flag(_LOGIN_PASSWORD_FLAG_RE)
-        return
-      sub_m = _CLI_NAME_RE.fullmatch(word)
-      sub_name = sub_m.group("name").removesuffix(".exe") if sub_m else ""
-      if sub_name not in _SHORT_PASSWORD_FLAGS:
-        if ends_phrase and not line.flags:
-          line.new_command()
-        else:
-          line.take_args()
-          if ends_phrase:
-            _note_phrase_end(line)
-        return
-    if want in ("port", "ssh_target"):
-      line.value_flag_re = _NAME_VALUE_FLAG_RE
-      _note_phrase_end(line)
+        if word == "login":
+          line.add_flag(_LOGIN_PASSWORD_FLAG_RE)
       return
     if want == "target":
-      line.value_flag_re = _NAME_VALUE_FLAG_RE
       return
-    if want == "entrypoint":
-      _apply_entrypoint(line, word)
-      if ends_phrase:
-        line.want = ""
-        _note_phrase_end(line)
-      return
-    if want == "image_cmd":
-      if _cli_bin_leaf(word) in _CLI_WRAPPER_ENTRYPOINTS:
-        line.in_args = False
-        line.in_wrapper = True
-        line.after_phrase = True
-        line.value_flag_re = _ANY_FLAG_RE
-        return
-    if want in _CLI_IMAGE_WANTS:
-      image_leaf = word.partition("@")[0].rsplit("/", 1)[-1].partition(":")[0]
-      name_m = _CLI_NAME_RE.fullmatch(image_leaf)
-    else:
-      name_m = _CLI_NAME_RE.fullmatch(word)
+    name_m = _CLI_NAME_RE.fullmatch(
+        word.partition(":")[0] if want == "image" else word
+    )
     name = name_m.group("name").removesuffix(".exe") if name_m else ""
     flag_re = _SHORT_PASSWORD_FLAGS.get(name)
-    if want in _CLI_IMAGE_WANTS:
-      line.ep_base = None
-      if want == "entrypoint_target":
-        line.take_args()
-        if line.flags and line.flags[0] is _MYSQL_PASSWORD_FLAG_RE:
-          line.value_flag_re = _MYSQL_ENTRYPOINT_FLAG_RE
-      elif (
-          want == "image"
-          or (
-              want == "wrapper_image"
-              and not line.flags
-              and _CLI_NAME_RE.fullmatch(word) is not None
-          )
-      ) and flag_re is not None:
-        line.take_args()
-        if not ends_phrase:
-          line.want = "image_cmd"
-      elif flag_re is not None:
-        line.value_flag_re = _ANY_FLAG_RE
-        line.after_phrase = True
-        if want == "overridden_image":
-          line.in_args = True
-        else:
-          line.in_wrapper = True
-      else:
-        line.value_flag_re = _NAME_VALUE_FLAG_RE
+    if want:
       if flag_re is not None:
+        line.take_args()
         line.add_flag(flag_re)
-      if ends_phrase:
-        _note_phrase_end(line)
       return
-    if not line.in_args and not line.in_wrapper:
+    if not line.in_args:
       line.flags = ()  # The command that sshpass runs starts here.
     if name_m is None:
-      if (
-          line.in_wrapper
-          and _MYSQL_PASSWORD_FLAG_RE in line.flags
-          and _cli_bin_leaf(word) in _MYSQL_ADMIN_TOOLS
-      ):
-        line.in_wrapper = False
-        line.in_args = True
-        line.after_phrase = False
       return
-    if line.in_args or line.in_wrapper:
+    if line.in_args:
       # Only prose has a command here (`Use ssh to run mysql -pPW`).
-      prefix = name_m.group(1) or ""
-      if (
-          prefix
-          and not (
-              prefix.endswith("bin/")
-              or (prefix.endswith("\\") and prefix.rstrip("\\").endswith("bin"))
-          )
-          and not (
-              line.after_phrase
-              and (
-                  prefix == "./"
-                  or (len(prefix) >= 2 and prefix.rstrip("\\") == ".")
-              )
-          )
-      ):
+      if name_m.group(1) and not name_m.group(1).endswith(("bin/", "bin\\")):
         return
-      if line.in_args:
-        line.after_phrase = False
-        if line.args_only:
-          # An argument is no new command. In prose it may be one, so its flags
-          # count as well.
-          if line.flags and flag_re is _LOGIN_PASSWORD_FLAG_RE:
-            line.want = "subcommand"
-            line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
-          elif line.flags and flag_re is not None:
-            line.add_flag(flag_re)
-            line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
-          elif name == "ssh" and _SHORT_PASSWORD_FLAGS["sshpass"] in line.flags:
-            line.want = "port"
-            line.value_flag_re = _SSH_PASS_VALUE_FLAG_RE
+      if line.args_only:
+        # An argument is no new command. In prose it may be one, so its flags
+        # count as well.
+        if line.flags and flag_re is _LOGIN_PASSWORD_FLAG_RE:
+          line.want = "subcommand"
+        elif line.flags and flag_re is not None:
+          line.add_flag(flag_re)
+        elif name == "ssh" and _SHORT_PASSWORD_FLAGS["sshpass"] in line.flags:
+          line.want = "port"
+        else:
           return
-    flags = () if line.in_wrapper else line.flags
+        line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
+        return
+    flags = line.flags
     line.new_command()
     line.value_flag_re = _VALUE_FLAG_RES.get(name, _ANY_FLAG_RE)
     if name == "ssh":
@@ -22319,7 +22019,7 @@ def _collect_short_flag_spans(
     elif flag_re is _LOGIN_PASSWORD_FLAG_RE:
       line.want = "subcommand"
     elif flag_re is None:
-      line.in_args = line.is_value = line.blocks_cmd = True
+      line.in_args = line.is_value = True
     else:
       # This may still be an argument (`mysql db. curl -pPW`).
       for known_flag_re in (*flags, flag_re):
@@ -22456,7 +22156,7 @@ def _collect_short_flag_spans(
         _end_word(pos)
         if kind == "redirect":
           line.pending = None
-          line.is_value = line.blocks_cmd = bool(line.flags)  # The file, not a tag (`<b>`).
+          line.is_value = bool(line.flags)  # The file, not a tag (`<b>`).
         elif kind != "gap":
           line.new_command()
       elif line.word == -1:
