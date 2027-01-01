@@ -29212,16 +29212,18 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       *,
       check_json: bool = True,
   ) -> None:
-    """Checks exact redaction and 2-pass idempotence on text, diagnostic, and JSON."""
+    """Checks exact redaction and 2-pass idempotence on stored rows, diagnostic, and JSON."""
     for raw, expected in cases:
-      with self.subTest(case=raw):
-        t1 = sanitize.redact_text(raw)
-        self.assertEqual(t1, expected)
-        self.assertEqual(sanitize.redact_text(t1), t1)
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, expected)
+          self.assertEqual(sanitize.redact_text(once), once)
+      with self.subTest(case=raw, surface="diagnostic"):
         d1 = sanitize.redact_diagnostic(raw, max_chars=0)
         self.assertEqual(d1, expected)
         self.assertEqual(sanitize.redact_diagnostic(d1, max_chars=0), d1)
-        if check_json:
+      if check_json:
+        with self.subTest(case=raw, surface="json"):
           j_in = json.dumps({"cmd": raw}, ensure_ascii=False)
           j_exp = json.dumps({"cmd": expected}, ensure_ascii=False)
           j1 = sanitize.redact_text(j_in)
@@ -29263,12 +29265,48 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f'curl -u "a:{red}" , -u bob:{red} https://x',
         ),
         (
+            "valkey-cli -n 0 SET k v , --foo mysql -u root -p S3cr3t1 db",
+            f"valkey-cli -n 0 SET k v , --foo mysql -u root -p {red} db",
+        ),
+        (
+            "redis-cli -n 0 get k , --foo mysql -u root -p S3cr3t1 db",
+            f"redis-cli -n 0 get k , --foo mysql -u root -p {red} db",
+        ),
+        (
+            "curl -s https://x , --foo mysql -u root -p S3cr3t1 db",
+            f"curl -s https://x , --foo mysql -u root -p {red} db",
+        ),
+        (
+            "docker -D , --foo mysql -u root -p S3cr3t1 db",
+            f"docker -D , --foo mysql -u root -p {red} db",
+        ),
+        (
+            "docker -v , login -u bob -p S3cr3t1 r.example",
+            f"docker -v , login -u bob -p {red} r.example",
+        ),
+        (
+            "docker -v , -c ctx login -u bob -p S3cr3t1 r.example",
+            f"docker -v , -c ctx login -u bob -p {red} r.example",
+        ),
+        (
+            "docker -D , podman login -u bob -p S3cr3t1 r.example",
+            f"docker -D , podman login -u bob -p {red} r.example",
+        ),
+        (
             "Run mysql --version and mkdir -p /data",
             "Run mysql --version and mkdir -p /data",
         ),
         (
             "mysql -u root and mkdir -p /data",
             "mysql -u root and mkdir -p /data",
+        ),
+        (
+            'mysql "-p" "-u" "root"',
+            'mysql "-p" "-u" "root"',
+        ),
+        (
+            'curl -u "-u" "bob:SECRET_123" https://x',
+            f'curl -u "-u" "bob:{red}" https://x',
         ),
     ))
     for raw, expected, json_expected in (
@@ -29281,6 +29319,16 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             'mysql -p "-S3cr3t1" db',
             f"mysql -p {red} db",
             f'mysql -p "{red}" db',
+        ),
+        (
+            'mysql -p "-pS3cr3t1" db',
+            f"mysql -p {red} db",
+            f'mysql -p "{red}" db',
+        ),
+        (
+            'mysql -p "-p" "PW_SECRET"',
+            f'mysql -p "-p" {red}',
+            f'mysql -p "-p" "{red}"',
         ),
         (
             'redis-cli -a "--S3cr3t1" ping',
@@ -29343,6 +29391,90 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "docker run --entrypoint=mysql alpine -pS3cr3t1",
             f"docker run --entrypoint=mysql alpine -p{red}",
+        ),
+        (
+            'docker run --rm --entrypoint="mysql" corp/tools:1 -u root -pS3cretPW9 db',
+            f'docker run --rm --entrypoint="mysql" corp/tools:1 -u root -p{red} db',
+        ),
+        (
+            "docker run --rm --entrypoint='mysql' corp/tools:1 -u root -pS3cretPW9 db",
+            f"docker run --rm --entrypoint='mysql' corp/tools:1 -u root -p{red} db",
+        ),
+        (
+            'docker run --rm --entrypoint="curl" corp/tools:1 -u bob:S3cretPW9 https://example.com',
+            f'docker run --rm --entrypoint="curl" corp/tools:1 -u bob:{red} https://example.com',
+        ),
+        (
+            'docker run --rm --entrypoint="redis-cli" redis:7 -a Sample7 PING',
+            f'docker run --rm --entrypoint="redis-cli" redis:7 -a {red} PING',
+        ),
+        (
+            "docker run --rm --entrypoint='redis-cli' redis:7 -a Sample7 PING",
+            f"docker run --rm --entrypoint='redis-cli' redis:7 -a {red} PING",
+        ),
+        (
+            'docker run --rm --entrypoint "redis-cli" redis:7 -a Sample7 PING',
+            f'docker run --rm --entrypoint "redis-cli" redis:7 -a {red} PING',
+        ),
+        (
+            'docker run --rm --entrypoint "mysql" corp/tools:1 -u root -pS3cretPW9 db',
+            f'docker run --rm --entrypoint "mysql" corp/tools:1 -u root -p{red} db',
+        ),
+        (
+            "docker run --entrypoint=mysql --rm alpine curl -u bob:SECRET_1 https://x",
+            f"docker run --entrypoint=mysql --rm alpine curl -u bob:{red} https://x",
+        ),
+        (
+            "docker run --entrypoint mysql --tls alpine -pSECRET_0 curl --tls -u bob:SECRET_1 https://x",
+            f"docker run --entrypoint mysql --tls alpine -p{red} curl --tls -u bob:{red} https://x",
+        ),
+        (
+            "docker run --entrypoint=mysql --rm -i -t alpine curl -u bob:SECRET_1 https://x",
+            f"docker run --entrypoint=mysql --rm -i -t alpine curl -u bob:{red} https://x",
+        ),
+        (
+            "docker run --entrypoint=mysql -e FOO=bar --rm alpine -u root -pSECRET_1",
+            f"docker run --entrypoint=mysql -e FOO=bar --rm alpine -u root -p{red}",
+        ),
+        (
+            "docker run --entrypoint=docker -p 8080:80 --rm alpine login -p SECRET_1",
+            f"docker run --entrypoint=docker -p 8080:80 --rm alpine login -p {red}",
+        ),
+        (
+            "docker run --entrypoint=mysql --rm curlimages/curl:8 -u bob:SECRET_1 https://x",
+            f"docker run --entrypoint=mysql --rm curlimages/curl:8 -u bob:{red} https://x",
+        ),
+        (
+            "docker run --entrypoint=mysql -u and alpine -pSECRET_1",
+            f"docker run --entrypoint=mysql -u and alpine -p{red}",
+        ),
+        (
+            "docker run --entrypoint=mysql -u and curl -u bob:SECRET_1 https://x",
+            f"docker run --entrypoint=mysql -u and curl -u bob:{red} https://x",
+        ),
+        (
+            "docker run --entrypoint=mysql --rm alpine --database redis-cli -p 6379",
+            f"docker run --entrypoint=mysql --rm alpine --database redis-cli -p {red}",
+        ),
+        (
+            "docker run --entrypoint=sh --rm alpine mysql -u root -pSECRET_1",
+            f"docker run --entrypoint=sh --rm alpine mysql -u root -p{red}",
+        ),
+        (
+            "docker -v login -u bob -p S3cr3t1 r.example",
+            f"docker -v login -u bob -p {red} r.example",
+        ),
+        (
+            "mysql -u root. docker -c and curl -u bob:S3cr3t1 https://x",
+            f"mysql -u root. docker -c and curl -u bob:{red} https://x",
+        ),
+        (
+            "mysql -u root docker -c and mkdir -p /data",
+            "mysql -u root docker -c and mkdir -p /data",
+        ),
+        (
+            "docker run --entrypoint=sshpass alpine ssh --where :1 -p S3cr3t1",
+            f"docker run --entrypoint=sshpass alpine ssh --where :1 -p {red}",
         ),
         (
             "podman --identity /k login -u bob -p S3cr3t1 r.example",
@@ -29467,6 +29599,18 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "docker login -u bob r.example. redis-cli -p 65536",
             f"docker login -u bob r.example. redis-cli -p {red}",
+        ),
+        (
+            "redis-cli -a 6379 ping",
+            f"redis-cli -a {red} ping",
+        ),
+        (
+            "valkey-cli -a 6379 ping",
+            f"valkey-cli -a {red} ping",
+        ),
+        (
+            "mysql -u root. sshpass -p S1 ssh -p 2222 -p 1234 host",
+            f"mysql -u root. sshpass -p {red} ssh -p 2222 -p {red} host",
         ),
         (
             "docker login -u bob r.example. redis-cli -p \u00b2\u00b2\u00b2",

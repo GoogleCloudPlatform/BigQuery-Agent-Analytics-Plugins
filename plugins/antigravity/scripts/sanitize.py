@@ -21823,9 +21823,9 @@ class _CliString:
     self.args_only = False  # No later word is a command, not even in prose.
     self.saw_flag = False  # If so, the end of a phrase leaves that as it is.
     # What the next word is after docker or ssh: a "subcommand", an "image", an
-    # "entrypoint", or a "target" (a host or a container). With a "port", flags
-    # before that word may take one, as ssh is then an argument, but sshpass
-    # may run it.
+    # "entrypoint", an "entrypoint_target", or a "target" (a host or a
+    # container). With a "port", flags before that word may take one, as ssh is
+    # then an argument, but sshpass may run it.
     self.want = ""
 
   def take_args(self) -> None:
@@ -21884,6 +21884,15 @@ def _collect_short_flag_spans(
     if val.strip(".,:;!?") and not _is_blank_or_redacted_assign_val(val):
       spans.append((at, end, repl, 1, 1))
 
+  def _apply_entrypoint(line: _CliString, raw: str) -> None:
+    ep_m = _CLI_NAME_RE.fullmatch(raw.strip("\\\"'"))
+    ep_name = ep_m.group("name").removesuffix(".exe") if ep_m else ""
+    ep_flag_re = _SHORT_PASSWORD_FLAGS.get(ep_name)
+    if ep_flag_re is not None:
+      line.in_args = True
+      line.add_flag(ep_flag_re)
+      line.want = "entrypoint_target"
+
   def _end_word(end: int) -> None:
     line = strings[-1]
     start, line.word = line.word, -1
@@ -21900,19 +21909,15 @@ def _collect_short_flag_spans(
       # there is no password. The others take one with a dash, but not `-h` or
       # a whole flag of another client (`-su`). Quoted tokens stay values.
       dashes = "-" if pending is _MYSQL_PASSWORD_FLAG_RE else "--"
-      if quote or (
-          not word.startswith(dashes)
-          and pending.match(word) is None
-          and not any(
-              f.fullmatch(word) for f in (_CLI_LETTER_FLAG_RE, *line.flags)
-          )
+      if (
+          quote
+          or (not word.startswith(dashes) and pending.match(word) is None)
+      ) and not any(
+          f.fullmatch(word) for f in (_CLI_LETTER_FLAG_RE, *line.flags)
       ):
         is_p_flag = pending in _P_PASSWORD_FLAG_RES
         if is_p_flag and line.want == "port":
-          is_port = (
-              _is_ascii_digits(word)
-              and _SHORT_PASSWORD_FLAGS["sshpass"] in line.flags
-          ) or _is_tcp_port(word)
+          is_port = _is_ascii_digits(word)
           line.want = ""
         elif (
             is_p_flag
@@ -21924,7 +21929,10 @@ def _collect_short_flag_spans(
         else:  # `docker run -p 80:80`
           is_port = (
               is_p_flag
-              and (dashes == "-" or line.want == "image")
+              and (
+                  dashes == "-"
+                  or line.want in ("image", "entrypoint_target")
+              )
               and _CLI_PORTS_RE.fullmatch(word) is not None
           )
         if not is_port:
@@ -21956,6 +21964,12 @@ def _collect_short_flag_spans(
       line.is_value = line.is_name_value = False
       return
     ends_phrase = word[-1:] in (",", ".", ":") and word[-2:-1].isalnum()
+    is_flag_comma = (
+        not line.is_value
+        and line.saw_flag
+        and (bool(line.flags) or line.want == "subcommand")
+        and word == ","
+    )
     if (
         (
             not (
@@ -21969,32 +21983,31 @@ def _collect_short_flag_spans(
         or (
             not line.is_value
             and _CLI_JSON_SIGN_RE.match(word)
-            and not (line.saw_flag and word == ",")
+            and not is_flag_comma
         )
         # `Run ls -la, mysql -pPW`. This misses no password, as only commands
         # that take none end here.
         or (ends_phrase and line.in_args and not line.flags)
     ):
       line.new_command()
-    elif not line.is_value and line.saw_flag and word == ",":
+    elif is_flag_comma:
       line.args_only = False
+      if line.value_flag_re is _ANY_FLAG_RE:
+        line.value_flag_re = _NAME_VALUE_FLAG_RE
+      return
     elif ends_phrase and not line.is_value and not line.saw_flag:
       line.args_only = False
     if word == "--":
       line.args_only = line.is_value = line.is_name_value = False  # `kubectl exec x -- mysql`
       return
-    if line.want == "image" and word == "--entrypoint":
+    if line.want in ("image", "entrypoint_target") and word == "--entrypoint":
       line.args_only = line.saw_flag = True
       line.want = "entrypoint"
       return
-    if line.want == "image" and word.startswith("--entrypoint="):
-      ep_m = _CLI_NAME_RE.fullmatch(word[len("--entrypoint=") :])
-      ep_name = ep_m.group("name").removesuffix(".exe") if ep_m else ""
-      ep_flag_re = _SHORT_PASSWORD_FLAGS.get(ep_name)
-      if ep_flag_re is not None:
-        line.take_args()
-        line.add_flag(ep_flag_re)
-        line.want = "target"
+    if line.want in ("image", "entrypoint_target") and word.startswith(
+        "--entrypoint="
+    ):
+      _apply_entrypoint(line, word[len("--entrypoint=") :])
       return
     if word.startswith("-"):
       line.args_only = line.saw_flag = True
@@ -22019,36 +22032,38 @@ def _collect_short_flag_spans(
     if want == "subcommand":
       if word == "exec":
         line.want = "target"
-      elif word in ("create", "run"):
+        return
+      if word in ("create", "run"):
         line.want = "image"
-      elif word in ("compose", "container"):
+        return
+      if word in ("compose", "container"):
         line.want = want
-      else:
+        return
+      if word == "login":
         line.take_args()
-        if word == "login":
-          line.add_flag(_LOGIN_PASSWORD_FLAG_RE)
-      return
+        line.add_flag(_LOGIN_PASSWORD_FLAG_RE)
+        return
+      sub_m = _CLI_NAME_RE.fullmatch(word)
+      sub_name = sub_m.group("name").removesuffix(".exe") if sub_m else ""
+      if sub_name not in _SHORT_PASSWORD_FLAGS:
+        line.take_args()
+        return
     if want == "target":
       return
     if want == "entrypoint":
-      ep_m = _CLI_NAME_RE.fullmatch(word)
-      ep_name = ep_m.group("name").removesuffix(".exe") if ep_m else ""
-      ep_flag_re = _SHORT_PASSWORD_FLAGS.get(ep_name)
-      if ep_flag_re is not None:
-        line.take_args()
-        line.add_flag(ep_flag_re)
-        line.want = "target"
-      else:
-        line.want = "image"
+      line.want = "entrypoint_target" if line.flags else "image"
+      _apply_entrypoint(line, word)
       return
-    if want == "image":
+    if want in ("image", "entrypoint_target"):
       image_leaf = word.partition("@")[0].rsplit("/", 1)[-1].partition(":")[0]
       name_m = _CLI_NAME_RE.fullmatch(image_leaf)
     else:
       name_m = _CLI_NAME_RE.fullmatch(word)
     name = name_m.group("name").removesuffix(".exe") if name_m else ""
     flag_re = _SHORT_PASSWORD_FLAGS.get(name)
-    if want == "image":
+    if want in ("image", "entrypoint_target"):
+      if want == "entrypoint_target":
+        line.take_args()
       if flag_re is not None:
         line.take_args()
         line.add_flag(flag_re)
