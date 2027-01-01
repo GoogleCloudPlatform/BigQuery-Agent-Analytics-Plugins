@@ -1253,7 +1253,7 @@ def step_matches_tool_meta(
     elif meta_failed is not None:
       outcomes_agree = step_failed == meta_failed
     else:
-      outcomes_agree = True
+      outcomes_agree = not step_failed
     if not outcomes_agree:
       return False, ""
 

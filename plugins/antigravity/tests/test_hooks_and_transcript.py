@@ -78083,6 +78083,316 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
     ]
     self.assertEqual(tcs_d2_stop, [(sp_d2, "ERROR", "run_command", 7, False)])
 
+  def test_same_second_open_pre_tool_use_not_stolen_by_earlier_failed_step(
+      self,
+  ) -> None:
+    """Earlier same-second failed ID-less steps do not steal an open PreToolUse span."""
+    # (a) Mid-turn PostToolUse(stepIdx=3) with earlier same-second ERROR step at step_index=2.
+    env_a, tf_a, _ = self._make_env("same_sec_open_midturn_err")
+    ca = {
+        "conversationId": "conv-same-sec-open-midturn-err",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_a),
+    }
+
+    def fire_a(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(
+            ev, {**ca, **kw}, env=env_a, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+      return out
+
+    fire_a("PreInvocation", 1700000010.05, lastUserInput="midturn open err")
+    fire_a("PreToolUse", 1700000010.10, stepIdx=2, toolCall={"name": "run_command"})
+    self._append(
+        tf_a,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": "Command exited with code 0.\nok0",
+        },
+    )
+    fire_a(
+        "PostToolUse",
+        1700000010.15,
+        stepIdx=2,
+        toolCall={"name": "run_command"},
+        result="Command exited with code 0.\nok0",
+    )
+    sp2_a = fire_a(
+        "PreToolUse", 1700000010.30, stepIdx=2, toolCall={"name": "run_command"}
+    )[-1]["span_id"]
+    sp3_a = fire_a(
+        "PreToolUse", 1700000010.35, stepIdx=3, toolCall={"name": "read_file"}
+    )[-1]["span_id"]
+    self._append(
+        tf_a,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "ERROR",
+            "exit_code": 1,
+            "error": "boom",
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": "boom",
+        },
+        {
+            "step_index": 3,
+            "type": "VIEW_FILE",
+            "status": "DONE",
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": "f3",
+        },
+    )
+    r_post3 = fire_a(
+        "PostToolUse",
+        1700000010.45,
+        stepIdx=3,
+        toolCall={"name": "read_file"},
+        result="f3",
+    )
+    p3_spans = [
+        (r["span_id"], r["status"])
+        for r in r_post3
+        if r["event_type"] == "TOOL_COMPLETED"
+    ]
+    self.assertFalse(any(sp == sp2_a for sp, _ in p3_spans))
+    self.assertIn((sp3_a, "OK"), p3_spans)
+
+    self._append(
+        tf_a,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": "Command exited with code 0.\nc2 ok",
+        },
+    )
+    r_post2 = fire_a(
+        "PostToolUse",
+        1700000010.55,
+        stepIdx=2,
+        toolCall={"name": "run_command"},
+        result="Command exited with code 0.\nc2 ok",
+    )
+    tcs_a2 = [
+        (
+            r["span_id"],
+            r["status"],
+            bool(json.loads(str(r["attributes"])).get("transcript_pending")),
+        )
+        for r in r_post2
+        if r["event_type"] == "TOOL_COMPLETED"
+    ]
+    self.assertEqual(tcs_a2, [(sp2_a, "OK", False)])
+
+    # (b) Stop with [boom(ERROR), c2(OK)] preserves sp2 for c2(OK) instead of boom.
+    env_b, tf_b, _ = self._make_env("same_sec_open_stop_err_then_ok")
+    cb = {
+        "conversationId": "conv-same-sec-open-stop-err-ok",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_b),
+    }
+
+    def fire_b(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(
+            ev, {**cb, **kw}, env=env_b, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+      return out
+
+    fire_b("PreInvocation", 1700000010.05, lastUserInput="stop open err ok")
+    fire_b("PreToolUse", 1700000010.10, stepIdx=2, toolCall={"name": "run_command"})
+    self._append(
+        tf_b,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": "Command exited with code 0.\nok0",
+        },
+    )
+    fire_b(
+        "PostToolUse",
+        1700000010.15,
+        stepIdx=2,
+        toolCall={"name": "run_command"},
+        result="Command exited with code 0.\nok0",
+    )
+    sp2_b = fire_b(
+        "PreToolUse", 1700000010.30, stepIdx=2, toolCall={"name": "run_command"}
+    )[-1]["span_id"]
+    self._append(
+        tf_b,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "ERROR",
+            "exit_code": 1,
+            "error": "boom",
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": "boom",
+        },
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": "Command exited with code 0.\nc2 ok",
+        },
+    )
+    r_stop_b = fire_b("Stop", 1700000010.60)
+    tcs_b = [
+        (r["span_id"], r["status"])
+        for r in r_stop_b
+        if r["event_type"] == "TOOL_COMPLETED"
+    ]
+    self.assertEqual(len(tcs_b), 2)
+    self.assertEqual(tcs_b[0][1], "ERROR")
+    self.assertNotEqual(tcs_b[0][0], sp2_b)
+    self.assertEqual(tcs_b[1], (sp2_b, "OK"))
+
+    # (c) Negative controls: lone open-to-ERROR at Stop stays unhooked, while
+    #     PostToolUse(ERROR) in the same second reconciles cleanly onto sp2.
+    env_c1, tf_c1, _ = self._make_env("same_sec_open_lone_err_stop")
+    cc1 = {
+        "conversationId": "conv-same-sec-open-lone-err-stop",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_c1),
+    }
+
+    def fire_c1(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(
+            ev, {**cc1, **kw}, env=env_c1, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+      return out
+
+    fire_c1("PreInvocation", 1700000010.05, lastUserInput="lone err stop")
+    fire_c1("PreToolUse", 1700000010.10, stepIdx=2, toolCall={"name": "run_command"})
+    self._append(
+        tf_c1,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": "Command exited with code 0.\nok0",
+        },
+    )
+    fire_c1(
+        "PostToolUse",
+        1700000010.15,
+        stepIdx=2,
+        toolCall={"name": "run_command"},
+        result="Command exited with code 0.\nok0",
+    )
+    sp2_c1 = fire_c1(
+        "PreToolUse", 1700000010.30, stepIdx=2, toolCall={"name": "run_command"}
+    )[-1]["span_id"]
+    self._append(
+        tf_c1,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "ERROR",
+            "exit_code": 1,
+            "error": "self fail",
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": "self fail",
+        },
+    )
+    r_stop_c1 = fire_c1("Stop", 1700000010.60)
+    tcs_c1 = [
+        (r["span_id"], r["status"])
+        for r in r_stop_c1
+        if r["event_type"] == "TOOL_COMPLETED"
+    ]
+    self.assertEqual(len(tcs_c1), 1)
+    self.assertEqual(tcs_c1[0][1], "ERROR")
+    self.assertNotEqual(tcs_c1[0][0], sp2_c1)
+
+    env_c2, tf_c2, _ = self._make_env("same_sec_post_err_reconciles")
+    cc2 = {
+        "conversationId": "conv-same-sec-post-err-reconciles",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_c2),
+    }
+
+    def fire_c2(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(
+            ev, {**cc2, **kw}, env=env_c2, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+      return out
+
+    fire_c2("PreInvocation", 1700000010.05, lastUserInput="post err same sec")
+    fire_c2("PreToolUse", 1700000010.10, stepIdx=2, toolCall={"name": "run_command"})
+    self._append(
+        tf_c2,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": "Command exited with code 0.\nok0",
+        },
+    )
+    fire_c2(
+        "PostToolUse",
+        1700000010.15,
+        stepIdx=2,
+        toolCall={"name": "run_command"},
+        result="Command exited with code 0.\nok0",
+    )
+    sp2_c2 = fire_c2(
+        "PreToolUse", 1700000010.30, stepIdx=2, toolCall={"name": "run_command"}
+    )[-1]["span_id"]
+    self._append(
+        tf_c2,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "ERROR",
+            "exit_code": 1,
+            "error": "self fail",
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": "self fail",
+        },
+    )
+    r_post_c2 = fire_c2(
+        "PostToolUse",
+        1700000010.45,
+        stepIdx=2,
+        toolCall={"name": "run_command"},
+        error="self fail",
+        result="Command exited with code 1.\nself fail",
+    )
+    tcs_c2 = [
+        (
+            r["span_id"],
+            r["status"],
+            bool(json.loads(str(r["attributes"])).get("transcript_pending")),
+        )
+        for r in r_post_c2
+        if r["event_type"] == "TOOL_COMPLETED"
+    ]
+    self.assertEqual(tcs_c2, [(sp2_c2, "ERROR", False)])
+
 
 if __name__ == "__main__":
   unittest.main()
