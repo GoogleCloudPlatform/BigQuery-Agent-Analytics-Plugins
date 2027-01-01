@@ -5484,6 +5484,38 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"{}")
             self.assertEqual(os.listdir(holder), ["bqaa.json"])
 
+    def test_import_requires_a_nonblank_override_for_one_transcript(self) -> None:
+        shared = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+        enabled = self._run_cli([
+            "enable", *shared, "--gcp-project", "demo-gcp", "--dataset", "agent_analytics",
+        ])
+        self.assertEqual(enabled.returncode, 0, enabled.stderr)
+        lines = self._sample_transcript_lines()
+        first = self._write_transcript("conv-one", lines, trailing_newline=True)
+        self._write_transcript("conv-two", lines, trailing_newline=True)
+        folder = self.root / "brain"
+
+        for path, value in ((first, ""), (first, "  "), (folder, "one-id")):
+            with self.subTest(path=path, value=value):
+                result = self._run_cli([
+                    "import", str(path), "--conversation-id", value, "--json", *shared,
+                ])
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("--conversation-id", json.loads(result.stdout)["error"])
+                self.assertEqual(self._spooled_envelopes(), [])
+
+        single = self._run_cli([
+            "import", str(first), "--conversation-id", " custom ", "--dry-run", "--json", *shared,
+        ])
+        self.assertEqual(single.returncode, 0, single.stderr)
+        self.assertEqual(json.loads(single.stdout)["files"][0]["conversation_id"], "custom")
+        batch = self._run_cli(["import", str(folder), "--dry-run", "--json", *shared])
+        self.assertEqual(batch.returncode, 0, batch.stderr)
+        self.assertEqual(
+            [f["conversation_id"] for f in json.loads(batch.stdout)["files"]],
+            ["conv-one", "conv-two"],
+        )
+
     def test_import_reads_final_transcript_line_without_trailing_newline(self) -> None:
         import bqaa_agy  # noqa: PLC0415
         import transcript  # noqa: PLC0415
