@@ -1456,6 +1456,18 @@ def _replayed_job_ids(envelope: Mapping[str, Any]) -> list[str]:
     return out
 
 
+def _copy_projected_co_pending(src: Mapping[str, Any], dst: dict[str, Any]) -> None:
+    """Propagate co-pending projection markers across quarantine and replay envelopes."""
+    proj_ids = src.get("projected_co_pending_ids")
+    if isinstance(proj_ids, list):
+        clean_ids = sorted({rid for rid in proj_ids if isinstance(rid, str) and rid})
+        if clean_ids:
+            dst["projected_co_pending_ids"] = clean_ids
+            after_job = src.get("projected_after_job_id")
+            if isinstance(after_job, str):
+                dst["projected_after_job_id"] = after_job
+
+
 def quarantine_rows(
     dest_dir: Path,
     envelope: Mapping[str, Any],
@@ -1491,6 +1503,7 @@ def quarantine_rows(
     job_ids = _replayed_job_ids(envelope)
     if job_ids:
         dl_envelope["replayed_job_ids"] = job_ids
+    _copy_projected_co_pending(envelope, dl_envelope)
     return write_envelope_atomic(dl_dir, dl_envelope, filename=_new_envelope_filename("dl-"))
 
 
@@ -1663,6 +1676,7 @@ def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
             job_ids = _replayed_job_ids(env)
             if job_ids:
                 new_env["replayed_job_ids"] = job_ids
+            _copy_projected_co_pending(env, new_env)
             write_envelope_atomic(dest_dir, new_env, filename=target_name)
             created_handoff = True
         try:
