@@ -19436,13 +19436,17 @@ def _end_after_openers(
 
 
 _B64_TAIL_RE = re.compile(
-    r"[^\s|&;()<>,'\"}\\\[\]]*(?:\Z|[|&;()<>,}\]]"
-    r"|[ \t]+(?:[|&;()<>]|--|[\w.-]{1,64}[=:]))"
+    r"[^\s|&;()<>,'\"}\\\[\]]*"
+    r"(?:[\r\n|&;()<>,}\]]|\Z"
+    r"|[ \t]+(?:[\r\n|&;()<>,}\]#]|\Z|-(?:[A-Za-z0-9]|-)|[\w.-]{1,64}[=:]))"
 )
 _B64_JSON_TAIL_RE = re.compile(
-    r"[^\s|&;()<>,'\"}\\\[\]]*(?:\Z|[|&;()<>,}\]]|\"(?=[,}\]]|\Z)"
-    r"|[ \t]+(?:[|&;()<>]|--|[\w.-]{1,64}[=:]))"
+    r"[^\s|&;()<>,'\"}\\\[\]]*"
+    r"(?:[\r\n|&;()<>,}\]]|\\+(?:[rn]|\"(?=[,}\]]|\Z))|\"(?=[,}\]]|\Z)|\Z"
+    r"|[ \t]+(?:[\r\n|&;()<>,}\]#]|\\+(?:[rn]|\"(?=[,}\]]|\Z))"
+    r"|\"(?=[,}\]]|\Z)|\Z|-(?:[A-Za-z0-9]|-)|[\w.-]{1,64}[=:]))"
 )
+_B64_KEYED_SPACE_TAIL_RE = re.compile(r"[^\s|&;()<>,'\"}\\\[\]]*[ \t]+")
 _B64_PREFIX_STOP_CHARS = frozenset("'\"\\;|&,()[]{}<>`")
 
 
@@ -19609,23 +19613,41 @@ def _next_entry_before_quote(
           not ch.isspace() and ch not in _B64_PREFIX_STOP_CHARS
           for ch in text[lo:i]
       )
-      and (
-          not secret
-          or (
-              _B64_JSON_TAIL_RE
-              if (text[quote_at] != '"' or run > 0)
-              else _B64_TAIL_RE
-          ).match(
-              text,
-              quote_at + 1,
-              stop if (closed or string_end == -1) else string_end,
-          )
-          is not None
-      )
   ):
-    # Padded Base64/token values inside quotes (`'ab+cde0='xy`, `'ab+token='xy`)
-    # are not a new entry.
-    return None
+    if not secret:
+      return None
+    tail_stop = stop if (closed or string_end == -1) else string_end
+    tail_re = (
+        _B64_JSON_TAIL_RE
+        if (text[quote_at] != '"' or run > 0)
+        else _B64_TAIL_RE
+    )
+    if tail_re.match(text, quote_at + 1, tail_stop) is not None:
+      # Padded Base64/token values inside quotes (`'ab+cde0='xy`,
+      # `'ab+token='xy`) are not a new entry.
+      return None
+    q_open = lo - 1 - _leading_backslashes(text, lo - 1)
+    if (
+        q_open > 0
+        and (
+            text[q_open - 1] in "=:"
+            or (
+                q_open > 1
+                and text[q_open - 1] in " \t"
+                and text[q_open - 2] in "=:"
+            )
+        )
+        and _PLAIN_SECRET_KEY_RE.fullmatch(text, i, key_end) is None
+        and (
+            text[i - 1] == "+"
+            or not any(ch in "_-." for ch in text[i:key_end])
+        )
+        and _B64_KEYED_SPACE_TAIL_RE.match(text, quote_at + 1, tail_stop)
+        is not None
+    ):
+      # Padded Base64/token values inside keyed quotes (`k='ab+tok='xy done`)
+      # are not a new entry.
+      return None
   if secret and not outer:
     # No string ends right before a word.
     fits = (

@@ -1869,6 +1869,170 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
         ):
             self._assert_all_surfaces_exact(text, want)
 
+    def test_padded_base64_glued_suffix_tails_and_idempotency(self) -> None:
+        # Trailing whitespace, short flags, comments, and subsequent words after
+        # glued quote suffixes inside keyed padded Base64/token values must stay
+        # masked without splitting across RT, RD, and standalone ST.
+        for text, want_rt, want_diag, want_st in (
+            (
+                "tool --password abc_token='ab+Q7mSecret991ZxK='xy  ",
+                "tool --password [REDACTED]  ",
+                "tool --password [REDACTED]",
+                "tool --password [REDACTED]",
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            "tool --password abc_token='ab+Q7mSecret991ZxK='xy  "
+                        )
+                    }
+                ),
+                json.dumps({"cmd": "tool --password [REDACTED]  "}),
+                json.dumps({"cmd": "tool --password [REDACTED] "}),
+                json.dumps({"cmd": "tool --password [REDACTED] "}),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            'tool --password abc_token="ab+Q7mSecret991ZxK="xy  '
+                        )
+                    }
+                ),
+                json.dumps({"cmd": "tool --password [REDACTED]  "}),
+                json.dumps({"cmd": "tool --password [REDACTED] "}),
+                json.dumps({"cmd": "tool --password [REDACTED] "}),
+            ),
+            (
+                "tool --password abc_token='ab+Q7mSecret991ZxK='xy -h db1",
+                "tool --password [REDACTED] -h db1",
+                "tool --password [REDACTED] -h db1",
+                "tool --password [REDACTED] -h db1",
+            ),
+            (
+                "tool --password abc_token='ab+Q7mSecret991ZxK='xy done",
+                "tool --password [REDACTED] done",
+                "tool --password [REDACTED] done",
+                "tool --password [REDACTED] done",
+            ),
+            (
+                'tool --password abc_token="ab+Q7mSecret991ZxK="xy done',
+                "tool --password [REDACTED] done",
+                "tool --password [REDACTED] done",
+                "tool --password [REDACTED] done",
+            ),
+            (
+                "tool --password abc_token='ab/Q7mSecret991ZxK='xy done",
+                "tool --password [REDACTED] done",
+                "tool --password [REDACTED] done",
+                "tool --password [REDACTED] done",
+            ),
+            (
+                "tool --password abc_token='ab+SECRET5='xy # token=foo",
+                "tool --password [REDACTED] # token=[REDACTED]",
+                "tool --password [REDACTED] # token=[REDACTED]",
+                "tool --password [REDACTED] # token=foo",
+            ),
+            (
+                "abc_token='ab-c+Q7mSecret991ZxK='xy \" 'token=' grep    ,",
+                "abc_token=[REDACTED] \" 'token=' grep    ,",
+                "abc_token=[REDACTED] \" 'token=' grep ,",
+                "abc_token=[REDACTED] \" 'token=' grep ,",
+            ),
+            (
+                "tool --password abc_token='ab+Q7mSecret991ZxK='xy  \nnext_line",
+                "tool --password [REDACTED]  \nnext_line",
+                "tool --password [REDACTED] next_line",
+                "tool --password [REDACTED] next_line",
+            ),
+            # Standalone-recognized *_token suffix variants exercise _DIAG_B64_*.
+            (
+                "tool --password abc_token='ab+Q7m_token='xy  ",
+                "tool --password [REDACTED]  ",
+                "tool --password [REDACTED]",
+                "tool --password [REDACTED]",
+            ),
+            (
+                "tool --password abc_token='ab+Q7m_token='xy -h db1",
+                "tool --password [REDACTED] -h db1",
+                "tool --password [REDACTED] -h db1",
+                "tool --password [REDACTED] -h db1",
+            ),
+            (
+                "tool --password abc_token='ab+Q7m_token='xy done",
+                "tool --password [REDACTED] done",
+                "tool --password [REDACTED] done",
+                "tool --password [REDACTED] done",
+            ),
+            (
+                'tool --password abc_token="ab+Q7m_token="xy done',
+                "tool --password [REDACTED] done",
+                "tool --password [REDACTED] done",
+                "tool --password [REDACTED] done",
+            ),
+            (
+                "tool --password abc_token='ab+Q7m_token='xy # token=foo",
+                "tool --password [REDACTED] # token=[REDACTED]",
+                "tool --password [REDACTED] # token=[REDACTED]",
+                "tool --password [REDACTED] # token=foo",
+            ),
+            (
+                "abc_token='ab-c+Q7m_token='xy \" 'token=' grep    ,",
+                "abc_token=[REDACTED] \" 'token=' grep    ,",
+                "abc_token=[REDACTED] \" 'token=' grep ,",
+                "abc_token=[REDACTED] \" 'token=' grep ,",
+            ),
+        ):
+            for label, fn, want in (
+                ("RT", sanitize.redact_text, want_rt),
+                ("RD", lambda t: sanitize.redact_diagnostic(t, 0), want_diag),
+                ("ST", self._standalone, want_st),
+            ):
+                with self.subTest(surface=label, text=text):
+                    got = fn(text)
+                    self.assertEqual(got, want)
+                    self.assertEqual(fn(got), got)
+                    self.assertNotIn("Q7mSecret991ZxK", got)
+                    self.assertNotIn("SECRET5", got)
+                    self.assertNotIn("Q7m_token", got)
+
+        # Keyed plain and compound path-prefixed secret keys still split and
+        # mask multi-word secret tails.
+        for text, want in (
+            (
+                "tool --password abc_token='a/token='my Zz9SecretToken42",
+                "tool --password [REDACTED]/token=[REDACTED]",
+            ),
+            (
+                "tool --password abc_token='a/auth_token='my Zz9SecretToken42",
+                "tool --password [REDACTED]/auth_token=[REDACTED]",
+            ),
+        ):
+            for label, fn in (
+                ("RT", sanitize.redact_text),
+                ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+            ):
+                with self.subTest(surface=label, text=text):
+                    got = fn(text)
+                    self.assertEqual(got, want)
+                    self.assertEqual(fn(got), got)
+
+        # Tail regexes remain linear on long whitespace and backslash runs.
+        for pat in (
+            sanitize._B64_TAIL_RE,
+            sanitize._B64_JSON_TAIL_RE,
+            sanitize._B64_KEYED_SPACE_TAIL_RE,
+            self._bq_only._DIAG_B64_TAIL_RE,
+            self._bq_only._DIAG_B64_JSON_TAIL_RE,
+            self._bq_only._DIAG_B64_KEYED_SPACE_TAIL_RE,
+        ):
+            probe = "xy" + " \t" * 2000 + "\\" * 2000 + "!"
+            t0 = time.perf_counter()
+            pat.match(probe)
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 0.25)
+
     def test_list_flag_chunk_state_json_end_and_cross_quote_stray_guards(self) -> None:
         # Continuation chunks must not leak secrets on trailing odd quotes,
         # delimited keys, glued suffix chars, unclosed leading space, or repr escapes.
