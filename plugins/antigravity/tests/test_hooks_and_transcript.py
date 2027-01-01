@@ -77304,6 +77304,251 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
     ]
     self.assertEqual([r["span_id"] for r in auth_3], [sp_2, sp_3])
 
+  def test_half_numbered_late_prior_turn_close_excludes_resolved_meta(
+      self,
+  ) -> None:
+    """Half-numbered late prior-turn PostToolUse excludes its resolved meta from Turn 2 steps."""
+    # (a) Unhooked Turn-2 reused step_index=2 cannot steal Turn 1's span or suppress Turn 1's row.
+    env_a, tf_a, _ = self._make_env("half_num_late_unhooked")
+    ca = {
+        "conversationId": "conv-half-num-late-unhooked",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_a),
+    }
+
+    def fire_a(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(
+            ev, {**ca, **kw}, env=env_a, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+      return out
+
+    inv1_a = fire_a("PreInvocation", 1700000000.0, lastUserInput="turn 1")[0]["invocation_id"]
+    sp1_a = fire_a(
+        "PreToolUse",
+        1700000001.0,
+        stepIdx=2,
+        toolCall={"id": "t1-cid", "name": "run_command"},
+    )[-1]["span_id"]
+    fire_a("Stop", 1700000002.0)
+    inv2_a = fire_a("PreInvocation", 1700000010.0, lastUserInput="turn 2")[0]["invocation_id"]
+    self._append(
+        tf_a,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "turn 2"},
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:31Z",
+            "content": "Command exited with code 0.\nturn 2 output",
+        },
+    )
+    r_late_a = fire_a(
+        "PostToolUse",
+        1700000012.0,
+        toolCall={"id": "t1-cid", "name": "run_command"},
+        result="Command exited with code 0.\nturn 1 output",
+    )
+    tcs_a1 = [r for r in r_late_a if r["event_type"] == "TOOL_COMPLETED" and r["invocation_id"] == inv1_a]
+    tcs_a2 = [r for r in r_late_a if r["event_type"] == "TOOL_COMPLETED" and r["invocation_id"] == inv2_a]
+    self.assertEqual([r["span_id"] for r in tcs_a1], [sp1_a])
+    self.assertEqual(len(tcs_a2), 1)
+    self.assertNotEqual(tcs_a2[0]["span_id"], sp1_a)
+
+    # (b) With a queued Turn-2 PreToolUse at stepIdx=2, Turn 2 reconciles onto its own span.
+    env_b, tf_b, _ = self._make_env("half_num_late_queued")
+    cb = {
+        "conversationId": "conv-half-num-late-queued",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_b),
+    }
+
+    def fire_b(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(
+            ev, {**cb, **kw}, env=env_b, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+      return out
+
+    inv1_b = fire_b("PreInvocation", 1700000000.0, lastUserInput="turn 1")[0]["invocation_id"]
+    sp1_b = fire_b(
+        "PreToolUse",
+        1700000001.0,
+        stepIdx=2,
+        toolCall={"id": "t1-cid", "name": "run_command"},
+    )[-1]["span_id"]
+    fire_b("Stop", 1700000002.0)
+    inv2_b = fire_b("PreInvocation", 1700000010.0, lastUserInput="turn 2")[0]["invocation_id"]
+    sp2_b = fire_b(
+        "PreToolUse",
+        1700000010.5,
+        stepIdx=2,
+        toolCall={"id": "t2-cid", "name": "run_command"},
+    )[-1]["span_id"]
+    self._append(
+        tf_b,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "turn 2"},
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:31Z",
+            "content": "Command exited with code 0.\nturn 2 output",
+        },
+    )
+    r_late_b = fire_b(
+        "PostToolUse",
+        1700000012.0,
+        toolCall={"id": "t1-cid", "name": "run_command"},
+        result="Command exited with code 0.\nturn 1 output",
+    )
+    tcs_b1 = [r for r in r_late_b if r["event_type"] == "TOOL_COMPLETED" and r["invocation_id"] == inv1_b]
+    tcs_b2 = [r for r in r_late_b if r["event_type"] == "TOOL_COMPLETED" and r["invocation_id"] == inv2_b]
+    self.assertEqual([r["span_id"] for r in tcs_b1], [sp1_b])
+    self.assertEqual([r["span_id"] for r in tcs_b2], [sp2_b])
+
+  def test_same_second_coarse_idless_reused_step_reconciles_open_and_completed(
+      self,
+  ) -> None:
+    """Same-second coarse timestamps reconcile sequential ID-less open and completed calls."""
+    for tool_n, stype in (("read_file", "VIEW_FILE"), ("run_command", "RUN_COMMAND")):
+      with self.subTest(open_meta=tool_n):
+        ok_open, _ = transcript.step_matches_tool_meta(
+            {
+                "step_index": 2,
+                "type": stype,
+                "status": "DONE",
+                "created_at": "2023-11-14T22:13:20Z",
+                "content": "file body" if tool_n == "read_file" else "Command exited with code 0.\nok",
+            },
+            {
+                "tool_name": tool_n,
+                "tool_call_id": "",
+                "span_id": "sp-open-2",
+                "trace_id": "t1",
+                "turn_ms": 1700000000050,
+                "after_ms": 1700000000300,
+                "opened": True,
+            },
+            trace_id="t1",
+        )
+        self.assertTrue(ok_open)
+
+    # Pass-2 zero-exit override keeps strict floor_c < after_ms rejection.
+    ok_ov, _ = transcript.step_matches_tool_meta(
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:20Z",
+            "content": "Command exited with code 0.\nok",
+        },
+        {
+            "tool_name": "run_command",
+            "tool_call_id": "",
+            "span_id": "sp-ov",
+            "trace_id": "t1",
+            "turn_ms": 1700000000050,
+            "after_ms": 1700000000300,
+            "failed": True,
+            "opened": True,
+        },
+        trace_id="t1",
+        allow_zero_exit_override=True,
+    )
+    self.assertFalse(ok_ov)
+
+    # (a) Open PreToolUse after reconciled Call 1 reconciles at Stop in the same second.
+    env_o, tf_o, _ = self._make_env("same_sec_open_stop")
+    co = {
+        "conversationId": "conv-same-sec-open-stop",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_o),
+    }
+
+    def fire_o(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(
+            ev, {**co, **kw}, env=env_o, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+      return out
+
+    fire_o("PreInvocation", 1700000000.05, lastUserInput="open stop")
+    fire_o("PreToolUse", 1700000000.10, stepIdx=2, toolCall={"name": "read_file"})
+    self._append(
+        tf_o,
+        {"step_index": 2, "type": "VIEW_FILE", "status": "DONE", "created_at": "2023-11-14T22:13:20Z", "content": "f1"},
+    )
+    fire_o("PostToolUse", 1700000000.20, stepIdx=2, toolCall={"name": "read_file"}, result="f1")
+    sp_o2 = fire_o("PreToolUse", 1700000000.35, stepIdx=2, toolCall={"name": "read_file"})[-1]["span_id"]
+    self._append(
+        tf_o,
+        {"step_index": 2, "type": "VIEW_FILE", "status": "DONE", "created_at": "2023-11-14T22:13:20Z", "content": "f2"},
+    )
+    r_stop = fire_o("Stop", 1700000000.60)
+    tcs_o = [r for r in r_stop if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual([r["span_id"] for r in tcs_o], [sp_o2])
+
+    # (b) Both-ID-less, PostToolUse-only ID-less, and cross-turn distinct hook IDs w/ ID-less steps.
+    for mode in ("both_idless", "post_only_idless", "cross_turn_distinct_ids"):
+      with self.subTest(mode=mode):
+        env_m, tf_m, _ = self._make_env(f"same_sec_{mode}")
+        cm = {
+            "conversationId": f"conv-same-sec-{mode}",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf_m),
+        }
+
+        def fire_m(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          with mock.patch("time.time", return_value=t_sec):
+            hook_entrypoint.handle_hook(
+                ev, {**cm, **kw}, env=env_m, enqueue_fn=lambda _c, r: out.extend(r)
+            )
+          return out
+
+        fire_m("PreInvocation", 1700000000.05, lastUserInput="turn 1")
+        tc1 = {"id": "x1", "name": "read_file"} if mode == "cross_turn_distinct_ids" else {"name": "read_file"}
+        tc2 = {"id": "x2", "name": "read_file"} if mode == "cross_turn_distinct_ids" else {"name": "read_file"}
+        if mode != "post_only_idless":
+          fire_m("PreToolUse", 1700000000.10, stepIdx=2, toolCall=tc1)
+        fire_m("PostToolUse", 1700000000.20, stepIdx=2, toolCall=tc1, result="f1")
+        if mode == "cross_turn_distinct_ids":
+          fire_m("Stop", 1700000000.25)
+          fire_m("PreInvocation", 1700000000.30, lastUserInput="turn 2")
+        sp_m2 = (
+            fire_m("PreToolUse", 1700000000.35, stepIdx=2, toolCall=tc2)[-1]["span_id"]
+            if mode != "post_only_idless"
+            else ""
+        )
+        self._append(
+            tf_m,
+            {"step_index": 2, "type": "VIEW_FILE", "status": "DONE", "created_at": "2023-11-14T22:13:20Z", "content": "f2"},
+        )
+        r_m2 = fire_m("PostToolUse", 1700000000.55, stepIdx=2, toolCall=tc2, result="f2")
+        auth_m = [
+            r
+            for r in r_m2
+            if r["event_type"] == "TOOL_COMPLETED"
+            and not json.loads(str(r["attributes"])).get("transcript_pending")
+        ]
+        prov_m = [
+            r
+            for r in r_m2
+            if r["event_type"] == "TOOL_COMPLETED"
+            and json.loads(str(r["attributes"])).get("transcript_pending")
+        ]
+        self.assertEqual(len(auth_m), 1)
+        self.assertEqual(prov_m, [])
+        if sp_m2:
+          self.assertEqual(auth_m[0]["span_id"], sp_m2)
+
 
 if __name__ == "__main__":
   unittest.main()

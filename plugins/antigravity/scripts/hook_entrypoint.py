@@ -12376,19 +12376,22 @@ def handle_hook(
       ) -> None:
         if not slice_steps:
           return
-        if not isinstance(meta_entry, dict):
+        own_meta = (
+            resolved_meta if isinstance(resolved_meta, dict) else meta_entry
+        )
+        if not isinstance(own_meta, dict):
           _convert_pt_slice(slice_steps)
           return
-        had_rec_key = "reconciled" in meta_entry
-        prev_rec_val = meta_entry.get("reconciled")
-        meta_entry["reconciled"] = True
+        had_rec_key = "reconciled" in own_meta
+        prev_rec_val = own_meta.get("reconciled")
+        own_meta["reconciled"] = True
         try:
           _convert_pt_slice(slice_steps)
         finally:
           if had_rec_key:
-            meta_entry["reconciled"] = prev_rec_val
+            own_meta["reconciled"] = prev_rec_val
           else:
-            meta_entry.pop("reconciled", None)
+            own_meta.pop("reconciled", None)
 
       cand_positions: list[int] = []
       if has_step_idx and not pre_existing_emitted:

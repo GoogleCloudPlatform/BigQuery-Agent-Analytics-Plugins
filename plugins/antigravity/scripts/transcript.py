@@ -1239,6 +1239,8 @@ def step_matches_tool_meta(
       and floor_c is not None
       and floor_c < after_ms
   ):
+    if allow_zero_exit_override:
+      return False, ""
     coarse_overlap = bool(
         ceil_c is not None and ceil_c > floor_c and ceil_c >= after_ms
     )
@@ -1251,7 +1253,7 @@ def step_matches_tool_meta(
     elif meta_failed is not None:
       outcomes_agree = step_failed == meta_failed
     else:
-      outcomes_agree = False
+      outcomes_agree = True
     if not outcomes_agree:
       return False, ""
 
