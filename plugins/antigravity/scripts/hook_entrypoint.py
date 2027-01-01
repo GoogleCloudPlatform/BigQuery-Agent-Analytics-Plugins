@@ -2667,6 +2667,9 @@ def _meta_entry_matches_call(
   return bool(tool_call_id) and entry.get("tool_call_id") == tool_call_id
 
 
+_CMD_TIMESTAMP_HDR_RE = re.compile(
+    r"^(?:Created|Completed)\s+At:\s+", re.IGNORECASE
+)
 _CMD_RESULT_PREFIX_RE = re.compile(
     r"^(?:Command exited with code \d+\.?\s*(?:(?:\r?\n)+(?:Command output:\s*(?:\r?\n)?)?|$)"
     r"|Exit code:\s*\d+\s*(?:\r?\n|$))",
@@ -2675,7 +2678,28 @@ _CMD_RESULT_PREFIX_RE = re.compile(
 
 
 def _strip_cmd_result_prefix(text: str) -> str:
-  return _CMD_RESULT_PREFIX_RE.sub("", text).strip()
+  lines = text.splitlines()
+  idx = 0
+  while idx < len(lines):
+    stripped = lines[idx].strip()
+    if not stripped or _CMD_TIMESTAMP_HDR_RE.match(stripped):
+      idx += 1
+      continue
+    break
+  cleaned = "\n".join(lines[idx:]).lstrip()
+  return _CMD_RESULT_PREFIX_RE.sub("", cleaned).strip()
+
+
+def _exit_code_contradicts_step(
+    old_ec: int | None,
+    cand_ec: int | None,
+    cand_failed: bool,
+) -> bool:
+  if old_ec is None:
+    return False
+  if cand_ec is not None and old_ec != cand_ec:
+    return True
+  return (old_ec != 0 and not cand_failed) or (old_ec == 0 and cand_failed)
 
 
 def _meta_entry_is_unreconciled(
@@ -13009,25 +13033,19 @@ def handle_hook(
                       or bool(cand_err_r)
                       or (cand_ec_r is not None and cand_ec_r != 0)
                   )
-                  old_contradicts_outcome = False
-                  if (
-                      old_ec is not None
-                      and cand_ec_r is not None
-                      and old_ec != cand_ec_r
-                  ):
-                    old_contradicts_outcome = True
-                  elif old_ec is not None and old_ec != 0 and not cand_failed_r:
-                    old_contradicts_outcome = True
-                  elif old_ec == 0 and cand_failed_r:
-                    old_contradicts_outcome = True
-                  elif old_failed is True and not cand_failed_r:
-                    old_contradicts_outcome = True
-                  elif (
-                      old_failed is False
-                      and cand_failed_r
-                      and old_tool_r.lower() not in transcript_mod._COMMAND_TOOL_NAMES
-                  ):
-                    old_contradicts_outcome = True
+                  old_contradicts_outcome = _exit_code_contradicts_step(
+                      old_ec, cand_ec_r, cand_failed_r
+                  )
+                  if not old_contradicts_outcome:
+                    if old_failed is True and not cand_failed_r:
+                      old_contradicts_outcome = True
+                    elif (
+                        old_failed is False
+                        and cand_failed_r
+                        and old_tool_r.lower()
+                        not in transcript_mod._COMMAND_TOOL_NAMES
+                    ):
+                      old_contradicts_outcome = True
                   if old_contradicts_outcome:
                     continue
                   if not old_ended and (
@@ -13067,6 +13085,29 @@ def handle_hook(
                     allow_zero_exit_override=True,
                 )
                 if old_comp_ok:
+                  raw_old_ec_o = old_c.get("exit_code")
+                  old_ec_o = (
+                      raw_old_ec_o
+                      if isinstance(raw_old_ec_o, int)
+                      and not isinstance(raw_old_ec_o, bool)
+                      else None
+                  )
+                  if old_ec_o is not None:
+                    old_tool_o = str(old_c.get("tool_name") or "") or tool_name
+                    cand_ec_o = transcript_mod.extract_tool_exit_code(
+                        cand_step_o, tool_name=old_tool_o
+                    )
+                    cand_err_o = str(cand_step_o.get("error") or "")
+                    cand_status_o = str(cand_step_o.get("status") or "").upper()
+                    cand_failed_o = (
+                        cand_status_o in ("ERROR", "INVALID")
+                        or bool(cand_err_o)
+                        or (cand_ec_o is not None and cand_ec_o != 0)
+                    )
+                    if _exit_code_contradicts_step(
+                        old_ec_o, cand_ec_o, cand_failed_o
+                    ):
+                      continue
                   older_competing_for_cand.add(cand_pos)
                   break
 

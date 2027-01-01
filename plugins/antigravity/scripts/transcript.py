@@ -1170,13 +1170,6 @@ def step_matches_tool_meta(
     skew_tol = _UNIQUE_ID_TIMESTAMP_SKEW_MS if id_proven_same_turn else 0
     if ceil_c + skew_tol < floor_ms:
       return False, ""
-  if (
-      not id_proven
-      and after_ms > 0
-      and floor_c is not None
-      and floor_c < after_ms
-  ):
-    return False, ""
 
   if not same_turn:
     ended_raw = meta.get("ended_ms")
@@ -1211,6 +1204,28 @@ def step_matches_tool_meta(
   )
   raw_meta_failed = meta.get("failed")
   meta_failed = raw_meta_failed if isinstance(raw_meta_failed, bool) else None
+
+  if (
+      not id_proven
+      and after_ms > 0
+      and floor_c is not None
+      and floor_c < after_ms
+  ):
+    coarse_overlap = bool(
+        ceil_c is not None and ceil_c > floor_c and ceil_c >= after_ms
+    )
+    if not coarse_overlap:
+      return False, ""
+    if meta_code is not None:
+      outcomes_agree = (meta_code != 0) == step_failed and (
+          step_code is None or step_code == meta_code
+      )
+    elif meta_failed is not None:
+      outcomes_agree = step_failed == meta_failed
+    else:
+      outcomes_agree = False
+    if not outcomes_agree:
+      return False, ""
 
   if not id_proven_same_turn:
     if meta_code is not None:
