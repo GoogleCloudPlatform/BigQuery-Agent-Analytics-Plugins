@@ -2756,35 +2756,33 @@ def _find_existing_step_meta(
 def _tool_compat_key_for_after_ms(
     tool_name: str, transcript_mod: Any
 ) -> str:
-  t = str(tool_name or "").strip().lower()
-  if not t or t == "unknown":
-    return ""
-  if t in transcript_mod._COMMAND_TOOL_NAMES:
-    return "run_command"
-  if t in ("view_file", "read_file"):
-    return "read_file"
-  return t
+  return str(transcript_mod.tool_compat_key(str(tool_name or "")))
 
 
 def _record_prior_ended_entry(
     target: dict[str, int],
     *,
     tool_key: str,
+    tool_family: str = "",
     tool_call_id: str,
     ended_ms: int,
 ) -> None:
   if ended_ms <= 0:
     return
-  keys: tuple[str, ...]
+  keys: list[str]
   if not tool_call_id:
-    keys = (f"u:{tool_key}", "u:*")
+    keys = [f"u:{tool_key}", "u:*"]
+    if tool_family and tool_family != tool_key:
+      keys.append(f"uf:{tool_family}")
   else:
-    keys = (
+    keys = [
         f"a:{tool_key}",
         "a:*",
         f"i:{tool_call_id}:{tool_key}",
         f"i:{tool_call_id}:*",
-    )
+    ]
+    if tool_family and tool_family != tool_key:
+      keys.extend((f"af:{tool_family}", f"if:{tool_call_id}:{tool_family}"))
   for k in keys:
     if ended_ms > target.get(k, 0):
       target[k] = ended_ms
@@ -2822,6 +2820,11 @@ def _inherited_after_ms(
     return 0, {}
 
   cur_tk = _tool_compat_key_for_after_ms(tool_name, transcript_mod)
+  cur_fam = (
+      str(transcript_mod.tool_compat_family(str(tool_name or "")))
+      if cur_tk
+      else ""
+  )
   after_ms = 0
   carried_prior: dict[str, int] = {}
 
@@ -2859,38 +2862,55 @@ def _inherited_after_ms(
       if e_after > carried_prior.get("t:", 0):
         carried_prior["t:"] = e_after
     e_cid = str(entry.get("tool_call_id") or "")
-    e_tk = _tool_compat_key_for_after_ms(
-        str(entry.get("tool_name") or ""), transcript_mod
+    e_tool_raw = str(entry.get("tool_name") or "")
+    e_tk = _tool_compat_key_for_after_ms(e_tool_raw, transcript_mod)
+    e_fam = (
+        str(transcript_mod.tool_compat_family(e_tool_raw)) if e_tk else ""
     )
     if e_ended > 0:
       _record_prior_ended_entry(
           carried_prior,
           tool_key=e_tk,
+          tool_family=e_fam,
           tool_call_id=e_cid,
           ended_ms=e_ended,
       )
       is_parallel_sib = (
           bool(tool_call_id and e_cid and tool_call_id != e_cid)
-          or bool(cur_tk and e_tk and cur_tk != e_tk)
+          or bool(
+              cur_tk
+              and e_tk
+              and not transcript_mod._tool_names_compatible(
+                  str(tool_name or ""), e_tool_raw
+              )
+          )
       )
       if not is_parallel_sib:
         after_ms = max(after_ms, e_ended)
 
   if carried_prior:
     if not tool_call_id and not cur_tk:
-      lookup_keys: tuple[str, ...] = ("t:", "u:*", "a:*")
+      lookup_keys: list[str] = ["t:", "u:*", "a:*"]
     elif not tool_call_id and cur_tk:
-      lookup_keys = ("t:", f"u:{cur_tk}", "u:", f"a:{cur_tk}", "a:")
+      lookup_keys = ["t:", f"u:{cur_tk}", "u:", f"a:{cur_tk}", "a:"]
+      if cur_tk in ("code_action", "mcp_tool"):
+        lookup_keys.extend((f"uf:{cur_tk}", f"af:{cur_tk}"))
+      elif cur_fam and cur_fam != cur_tk:
+        lookup_keys.extend((f"u:{cur_fam}", f"a:{cur_fam}"))
     elif tool_call_id and not cur_tk:
-      lookup_keys = ("t:", "u:*", f"i:{tool_call_id}:*")
+      lookup_keys = ["t:", "u:*", f"i:{tool_call_id}:*"]
     else:
-      lookup_keys = (
+      lookup_keys = [
           "t:",
           f"u:{cur_tk}",
           "u:",
           f"i:{tool_call_id}:{cur_tk}",
           f"i:{tool_call_id}:",
-      )
+      ]
+      if cur_tk in ("code_action", "mcp_tool"):
+        lookup_keys.extend((f"uf:{cur_tk}", f"if:{tool_call_id}:{cur_tk}"))
+      elif cur_fam and cur_fam != cur_tk:
+        lookup_keys.extend((f"u:{cur_fam}", f"i:{tool_call_id}:{cur_fam}"))
     for lk in lookup_keys:
       lv = carried_prior.get(lk, 0)
       if lv > after_ms:
@@ -2954,6 +2974,15 @@ def _enqueue_displaced_step_meta(
     step_tool_meta_queue.pop(next(iter(step_tool_meta_queue)), None)
 
 
+def _error_digest(text: str) -> str:
+  cleaned = text.strip()
+  return (
+      hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+      if cleaned
+      else ""
+  )
+
+
 def _record_completed_tool_rows(
     target: list[dict[str, Any]],
     emitted_rows: Sequence[Mapping[str, Any]],
@@ -2994,6 +3023,15 @@ def _record_completed_tool_rows(
         if isinstance(raw_st, int) and not isinstance(raw_st, bool) and raw_st >= 0
         else None
     )
+    raw_ec = attrs.get("exit_code")
+    if not (isinstance(raw_ec, int) and not isinstance(raw_ec, bool)):
+      raw_ec = content.get("exit_code")
+    ec_val = (
+        raw_ec
+        if isinstance(raw_ec, int) and not isinstance(raw_ec, bool)
+        else None
+    )
+    err_hash = _error_digest(str(row.get("error_message") or ""))
     is_failed = str(row.get("status") or "").upper() == "ERROR"
     from_hook = not bool(attrs.get("step_type"))
     if not sp and not cid and st_idx is None:
@@ -3017,6 +3055,10 @@ def _record_completed_tool_rows(
         matched_entry["f"] = True
       if from_hook:
         matched_entry["h"] = True
+      if ec_val is not None and (is_failed or "ec" not in matched_entry):
+        matched_entry["ec"] = ec_val
+      if err_hash:
+        matched_entry["eh"] = err_hash
     else:
       entry: dict[str, Any] = {}
       if st_idx is not None:
@@ -3031,6 +3073,10 @@ def _record_completed_tool_rows(
         entry["f"] = True
       if from_hook:
         entry["h"] = True
+      if ec_val is not None:
+        entry["ec"] = ec_val
+      if err_hash:
+        entry["eh"] = err_hash
       target.append(entry)
   if len(target) > 32:
     del target[:-32]
@@ -9643,7 +9689,7 @@ def handle_hook(
             or transcript_mod.unhooked_tool_matches_hook(hook_name, cand_name)
         )
 
-      matched_tl: dict[str, Any] | None = None
+      matching_tl_entries: list[dict[str, Any]] = []
       if tool_call_id:
         for entry in reversed(lst_tl):
           c_cid = str(entry.get("id") or "")
@@ -9651,9 +9697,8 @@ def handle_hook(
           if c_cid and c_cid == tool_call_id:
             if has_step_idx and isinstance(c_step, int) and c_step != step_idx:
               continue
-            matched_tl = entry
-            break
-      if matched_tl is None and has_step_idx:
+            matching_tl_entries.append(entry)
+      if not matching_tl_entries and has_step_idx:
         for entry in reversed(lst_tl):
           c_step = entry.get("st")
           if c_step != step_idx:
@@ -9666,10 +9711,14 @@ def handle_hook(
             continue
           if not _stopped_tool_compat(str(entry.get("n") or ""), tool_name):
             continue
-          matched_tl = entry
-          break
+          matching_tl_entries.append(entry)
+      matched_tl: dict[str, Any] | None = (
+          matching_tl_entries[0] if matching_tl_entries else None
+      )
 
-      matched_metas: list[dict[str, Any]] = []
+      matching_tl_spans = {
+          str(e.get("sp") or "") for e in matching_tl_entries if e.get("sp")
+      }
       meta_candidates: list[tuple[int | None, dict[str, Any]]] = []
       if has_step_idx:
         s_key_st = str(step_idx)
@@ -9690,8 +9739,7 @@ def handle_hook(
               if isinstance(mv, dict):
                 meta_candidates.append((m_step, mv))
 
-      matched_meta: dict[str, Any] | None = None
-      matched_meta_step: int | None = None
+      all_matching_metas: list[tuple[int | None, dict[str, Any]]] = []
       for m_step, m in reversed(meta_candidates):
         if str(m.get("trace_id") or "") != lst_trace:
           continue
@@ -9704,16 +9752,9 @@ def handle_hook(
         if not is_completed_meta:
           continue
         m_cid = str(m.get("tool_call_id") or "")
-        if matched_tl is not None:
-          tl_sp = str(matched_tl.get("sp") or "")
-          if tl_sp and m_span:
-            if m_span != tl_sp:
-              continue
-            matched_metas.append(m)
-            if matched_meta is None:
-              matched_meta = m
-              matched_meta_step = m_step
-            continue
+        if m_span and m_span in matching_tl_spans:
+          all_matching_metas.append((m_step, m))
+          continue
         if tool_call_id and m_cid:
           if m_cid != tool_call_id:
             continue
@@ -9722,6 +9763,26 @@ def handle_hook(
         elif has_step_idx and m_step != step_idx:
           continue
         elif not _stopped_tool_compat(str(m.get("tool_name") or ""), tool_name):
+          continue
+        all_matching_metas.append((m_step, m))
+
+      matched_metas: list[dict[str, Any]] = []
+      matched_meta: dict[str, Any] | None = None
+      matched_meta_step: int | None = None
+      newest_tl_sp = (
+          str(matched_tl.get("sp") or "") if matched_tl is not None else ""
+      )
+      for m_step, m in all_matching_metas:
+        m_span = str(m.get("span_id") or "")
+        if newest_tl_sp and m_span and m_span != newest_tl_sp:
+          continue
+        if (
+            not newest_tl_sp
+            and matched_meta is not None
+            and m_span
+            and str(matched_meta.get("span_id") or "")
+            and m_span != str(matched_meta.get("span_id") or "")
+        ):
           continue
         matched_metas.append(m)
         if matched_meta is None:
@@ -9739,6 +9800,22 @@ def handle_hook(
       if hook_error and hook_ec == 0:
         hook_ec = None
       hook_failed = bool(hook_error) or (hook_ec is not None and hook_ec != 0)
+      hook_eh_set: set[str] = set()
+      if hook_error:
+        raw_eh = _error_digest(hook_error)
+        red_eh = _error_digest(state_mod.sanitize_mod.redact_text(hook_error))
+        if raw_eh:
+          hook_eh_set.add(raw_eh)
+        if red_eh:
+          hook_eh_set.add(red_eh)
+        hook_eh = red_eh or raw_eh
+      elif hook_ec is not None and hook_ec != 0:
+        hook_eh = _error_digest(f"Command exited with code {hook_ec}")
+        if hook_eh:
+          hook_eh_set.add(hook_eh)
+      else:
+        hook_eh = ""
+
       already_failed = bool(
           (matched_tl is not None and matched_tl.get("f"))
           or any(
@@ -9759,12 +9836,119 @@ def handle_hook(
           st["last_stopped_turn"] = lst_upd
         return True
 
+      metas_by_span: dict[str, list[dict[str, Any]]] = {}
+      for _, m in all_matching_metas:
+        m_sp = str(m.get("span_id") or "")
+        if m_sp:
+          metas_by_span.setdefault(m_sp, []).append(m)
+
+      def _is_exact_failed_replay(
+          cand_ec: int | None, cand_eh_set: set[str]
+      ) -> bool:
+        if cand_ec is not None and hook_ec is not None and cand_ec != hook_ec:
+          return False
+        if (
+            cand_eh_set
+            and hook_eh_set
+            and cand_eh_set.isdisjoint(hook_eh_set)
+        ):
+          return False
+        if (
+            cand_eh_set
+            and hook_eh_set
+            and not cand_eh_set.isdisjoint(hook_eh_set)
+        ):
+          return True
+        if cand_ec is not None and hook_ec is not None and cand_ec == hook_ec:
+          return True
+        return (
+            cand_ec is None
+            and hook_ec is None
+            and not cand_eh_set
+            and not hook_eh_set
+        )
+
+      checked_meta_ids: set[int] = {id(m) for m in matched_metas}
+      is_earlier_replay = False
+      for entry in matching_tl_entries[1:]:
+        e_sp = str(entry.get("sp") or "")
+        linked_metas = metas_by_span.get(e_sp, []) if e_sp else []
+        for lm in linked_metas:
+          checked_meta_ids.add(id(lm))
+        entry_failed = bool(entry.get("f")) or any(
+            bool(lm.get("failed") or lm.get("reconciled_failed"))
+            for lm in linked_metas
+        )
+        if not entry_failed:
+          continue
+        raw_e_ec = entry.get("ec")
+        cand_ec: int | None = (
+            raw_e_ec
+            if isinstance(raw_e_ec, int) and not isinstance(raw_e_ec, bool)
+            else None
+        )
+        cand_eh_set: set[str] = set()
+        if isinstance(entry.get("eh"), str) and entry.get("eh"):
+          cand_eh_set.add(entry["eh"])
+        for lm in linked_metas:
+          if cand_ec is None:
+            raw_m_ec = lm.get("exit_code")
+            if isinstance(raw_m_ec, int) and not isinstance(raw_m_ec, bool):
+              cand_ec = raw_m_ec
+          if isinstance(lm.get("eh"), str) and lm.get("eh"):
+            cand_eh_set.add(lm["eh"])
+          if isinstance(lm.get("hook_error"), str) and lm.get("hook_error"):
+            m_err_h = _error_digest(lm["hook_error"])
+            if m_err_h:
+              cand_eh_set.add(m_err_h)
+        if _is_exact_failed_replay(cand_ec, cand_eh_set):
+          is_earlier_replay = True
+          break
+
+      if not is_earlier_replay:
+        for _, m in all_matching_metas:
+          if id(m) in checked_meta_ids:
+            continue
+          if not (m.get("failed") or m.get("reconciled_failed")):
+            continue
+          raw_m_ec = m.get("exit_code")
+          cand_ec = (
+              raw_m_ec
+              if isinstance(raw_m_ec, int) and not isinstance(raw_m_ec, bool)
+              else None
+          )
+          cand_eh_set = set()
+          if isinstance(m.get("eh"), str) and m.get("eh"):
+            cand_eh_set.add(m["eh"])
+          if isinstance(m.get("hook_error"), str) and m.get("hook_error"):
+            m_err_h = _error_digest(m["hook_error"])
+            if m_err_h:
+              cand_eh_set.add(m_err_h)
+          if _is_exact_failed_replay(cand_ec, cand_eh_set):
+            is_earlier_replay = True
+            break
+
+      if is_earlier_replay:
+        if lst_dirty:
+          lst_upd = dict(lst)
+          lst_upd["tl"] = lst_tl
+          st["last_stopped_turn"] = lst_upd
+        return True
+
       if matched_tl is not None:
         matched_tl["f"] = True
+        if hook_ec is not None:
+          matched_tl["ec"] = hook_ec
+        if hook_eh:
+          matched_tl["eh"] = hook_eh
         lst_dirty = True
       for m in matched_metas:
         m["failed"] = True
         m["reconciled_failed"] = True
+        if hook_ec is not None:
+          m["exit_code"] = hook_ec
+        if hook_eh:
+          m["eh"] = hook_eh
       if lst_dirty:
         lst_upd = dict(lst)
         lst_upd["tl"] = lst_tl
@@ -12173,12 +12357,28 @@ def handle_hook(
         hook_failed = bool(hook_error) or (
             hook_exit_code is not None and hook_exit_code != 0
         )
+        has_hook_outcome = (
+            bool(hook_error)
+            or bool(hook_result)
+            or hook_exit_code is not None
+        )
         hook_failed_pt = hook_failed
         if hook_exit_code is not None:
           meta_entry["exit_code"] = hook_exit_code
         else:
           meta_entry.pop("exit_code", None)
-        meta_entry["failed"] = hook_failed
+        if has_hook_outcome:
+          meta_entry["failed"] = hook_failed
+        else:
+          meta_entry.pop("failed", None)
+        if hook_error:
+          err_h = _error_digest(state_mod.sanitize_mod.redact_text(hook_error))
+          if err_h:
+            meta_entry["eh"] = err_h
+          else:
+            meta_entry.pop("eh", None)
+        else:
+          meta_entry.pop("eh", None)
         if hook_error and cfg.privacy_mode == "full":
           meta_entry["hook_error"] = state_mod.sanitize_mod.redact_text(
               hook_error
@@ -12225,12 +12425,30 @@ def handle_hook(
             hook_failed = bool(hook_error) or (
                 hook_exit_code is not None and hook_exit_code != 0
             )
+            has_hook_outcome = (
+                bool(hook_error)
+                or bool(hook_result)
+                or hook_exit_code is not None
+            )
             hook_failed_pt = hook_failed
             if hook_exit_code is not None:
               sm["exit_code"] = hook_exit_code
             else:
               sm.pop("exit_code", None)
-            sm["failed"] = hook_failed
+            if has_hook_outcome:
+              sm["failed"] = hook_failed
+            else:
+              sm.pop("failed", None)
+            if hook_error:
+              err_h = _error_digest(
+                  state_mod.sanitize_mod.redact_text(hook_error)
+              )
+              if err_h:
+                sm["eh"] = err_h
+              else:
+                sm.pop("eh", None)
+            else:
+              sm.pop("eh", None)
             if hook_error and cfg.privacy_mode == "full":
               sm["hook_error"] = state_mod.sanitize_mod.redact_text(
                   hook_error
@@ -12475,31 +12693,9 @@ def handle_hook(
             out_p.append((c_idx, cand))
           return out_p
 
-        def _preview_active_meta(
-            s_key_p: str,
-        ) -> list[tuple[int, Mapping[str, Any]]]:
-          if not s_key_p:
-            return []
-          out_a: list[tuple[int, Mapping[str, Any]]] = []
-          for c_idx, cand in enumerate(
-              transcript_mod._step_meta_candidates(
-                  step_tool_meta, step_tool_meta_queue, s_key_p
-              )
-          ):
-            c_span = str(cand.get("span_id") or "")
-            if (
-                cand.get("reconciled") is True
-                or (bool(c_span) and c_span in eff_consumed_spans_inc)
-                or (s_key_p, c_idx) in eff_consumed_meta_inc
-            ):
-              continue
-            out_a.append((c_idx, cand))
-          return out_a
-
         def _advance_batch_preview_to(upto_pos: int) -> None:
           nonlocal preview_cursor, preview_max_step_idx
           while preview_cursor < upto_pos:
-            prev_pos = preview_cursor
             prev_s = new_steps[preview_cursor]
             preview_cursor += 1
             prev_idx = prev_s.get("step_index")
@@ -12535,21 +12731,7 @@ def handle_hook(
                     transcript_mod.user_input_hash(u_text_p) if u_text_p else ""
                 )
                 rewound_p = bool(
-                    (prev_max_p is not None and prev_idx <= prev_max_p)
-                    or not transcript_mod._user_input_reuses_same_turn_prefix(
-                        new_steps,
-                        prev_pos,
-                        prev_idx,
-                        emitted_steps=eff_emitted_steps_inc,
-                        turn_planner_steps=eff_turn_planner_steps_inc,
-                        planner_tool_calls=eff_planner_inc,
-                        used_planner_slots=eff_used_inc,
-                        emitted_tool_steps=eff_emitted_inc,
-                        emitted_tool_sigs=eff_emitted_sigs_inc,
-                        privacy_mode=eff_sig_pm_inc,
-                        unconsumed_meta_for_step=_preview_active_meta,
-                        trace_id=trace_id,
-                    )
+                    prev_max_p is not None and prev_idx <= prev_max_p
                 )
                 if (
                     not rewound_p
@@ -13095,7 +13277,15 @@ def handle_hook(
                       old_ec, cand_ec_r, cand_failed_r
                   )
                   if not old_contradicts_outcome:
-                    if old_failed is True and not cand_failed_r:
+                    if (
+                        old_failed is True
+                        and not cand_failed_r
+                        and (
+                            cand_ec_r is not None
+                            or old_tool_r.lower()
+                            not in transcript_mod._COMMAND_TOOL_NAMES
+                        )
+                    ):
                       old_contradicts_outcome = True
                     elif (
                         old_failed is False
@@ -13116,8 +13306,9 @@ def handle_hook(
                   break
 
           older_competing_for_cand: set[int] = set()
+          soft_claimed_older_ids: set[int] = set()
           if older_unrec_pt:
-            for cand_pos in {item[1] for item in matching_cands}:
+            for cand_pos in sorted({item[1] for item in matching_cands}):
               cand_step_o = new_steps[cand_pos]
               _, cand_cid_o = transcript_mod._step_tool_identity(cand_step_o)
               c_planner_o, c_emitted_o, c_used_o, c_exp_o = cand_batch_states[
@@ -13166,8 +13357,25 @@ def handle_hook(
                       old_ec_o, cand_ec_o, cand_failed_o
                   )
                   if not old_contradicts_o:
-                    if old_failed_o is True and not cand_failed_o:
+                    if (
+                        old_failed_o is True
+                        and not cand_failed_o
+                        and (
+                            cand_ec_o is not None
+                            or old_tool_o.lower()
+                            not in transcript_mod._COMMAND_TOOL_NAMES
+                        )
+                    ):
                       old_contradicts_o = True
+                      if (
+                          old_ec_o is None
+                          and cand_ec_o == 0
+                          and old_tool_o.lower()
+                          in transcript_mod._COMMAND_TOOL_NAMES
+                          and id(old_c) not in soft_claimed_older_ids
+                      ):
+                        soft_reserved_for_unended.add(cand_pos)
+                        soft_claimed_older_ids.add(id(old_c))
                     elif (
                         old_failed_o is False
                         and cand_failed_o

@@ -7586,6 +7586,74 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
             [("sp-1", True, "prov-1"), ("tx-2", False, "tx-2")],
         )
 
+    def test_post_stop_step_picked_up_in_next_turn_dedups_by_exact_span_and_call_id(
+        self,
+    ) -> None:
+        shared_span = "aaaa1111bbbb2222"
+        rows = [
+            _live_row(
+                "begin1",
+                "INVOCATION_STARTING",
+                "22:13:20.100000",
+                inv="inv-1",
+                initial_num_steps=0,
+            ),
+            {
+                **_live_row(
+                    "start1",
+                    "TOOL_STARTING",
+                    "22:13:21.100000",
+                    inv="inv-1",
+                    step_index=2,
+                    tool_name="run_command",
+                    tool_call_id="cid-late-stop",
+                ),
+                "span_id": shared_span,
+            },
+            {
+                **_live_row(
+                    "prov1",
+                    "TOOL_COMPLETED",
+                    "22:13:21.500000",
+                    inv="inv-1",
+                    step_index=2,
+                    tool_name="run_command",
+                    tool_call_id="cid-late-stop",
+                    transcript_pending=True,
+                ),
+                "span_id": shared_span,
+            },
+            _live_row("done1", "INVOCATION_COMPLETED", "22:13:22.000000", inv="inv-1"),
+            _live_row(
+                "begin2",
+                "INVOCATION_STARTING",
+                "22:13:30.100000",
+                inv="inv-2",
+                initial_num_steps=2,
+            ),
+            {
+                **_live_row(
+                    "tx1-late",
+                    "TOOL_COMPLETED",
+                    "22:13:21",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="run_command",
+                    tool_call_id="cid-late-stop",
+                ),
+                "span_id": shared_span,
+            },
+        ]
+        self._write_dry_envelope(rows, "outbox-1-post-stop-next-turn.json")
+        payload = self._main_json(["inspect"])
+        self.assertEqual(payload["provisional_hidden"], 1)
+        tool_comps = [
+            e["event_id"]
+            for e in payload["events"]
+            if e["event_type"] == "TOOL_COMPLETED"
+        ]
+        self.assertEqual(tool_comps, ["tx1-late"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1198,6 +1198,17 @@ def step_matches_tool_meta(
     skew_tol = _UNIQUE_ID_TIMESTAMP_SKEW_MS if id_proven_same_turn else 0
     if ceil_c + skew_tol < floor_ms:
       return False, ""
+  if (
+      after_ms > 0
+      and ceil_c is not None
+      and ceil_c < after_ms
+      and (
+          not id_proven
+          or meta.get("reused_step") is True
+          or (ceil_c // 1000) < (after_ms // 1000)
+      )
+  ):
+    return False, ""
 
   if not same_turn:
     ended_raw = meta.get("ended_ms")
@@ -1239,8 +1250,6 @@ def step_matches_tool_meta(
       and floor_c is not None
       and floor_c < after_ms
   ):
-    if allow_zero_exit_override:
-      return False, ""
     coarse_overlap = bool(
         ceil_c is not None and ceil_c > floor_c and ceil_c >= after_ms
     )
@@ -1252,6 +1261,8 @@ def step_matches_tool_meta(
       )
     elif meta_failed is not None:
       outcomes_agree = step_failed == meta_failed
+    elif meta.get("ended_ms") is not None:
+      outcomes_agree = True
     else:
       outcomes_agree = not step_failed
     if not outcomes_agree:
@@ -1614,123 +1625,6 @@ def planner_calls(
           emitted.add(idx)
     calls.append(call)
   return calls
-
-
-def _user_input_reuses_same_turn_prefix(
-    steps: Sequence[Mapping[str, Any]],
-    user_pos: int,
-    step_idx: int,
-    *,
-    emitted_steps: Collection[int] | None,
-    turn_planner_steps: Collection[int],
-    planner_tool_calls: Mapping[str, Sequence[Mapping[str, Any]]],
-    used_planner_slots: Mapping[str, Collection[int]],
-    emitted_tool_steps: Collection[int],
-    emitted_tool_sigs: Mapping[str, str],
-    privacy_mode: str,
-    unconsumed_meta_for_step: Callable[
-        [str], Sequence[tuple[int, Mapping[str, Any]]]
-    ],
-    trace_id: str,
-) -> bool:
-  """Returns True when a repeated USER_INPUT re-scans an unchanged prior prefix."""
-  prior_planners = {
-      k
-      for k in turn_planner_steps
-      if isinstance(k, int) and not isinstance(k, bool) and k > step_idx
-  }
-  prior_tools = {
-      k
-      for k in emitted_tool_steps
-      if isinstance(k, int) and not isinstance(k, bool) and k > step_idx
-  }
-  for raw_k in emitted_tool_sigs:
-    if (
-        isinstance(raw_k, str)
-        and raw_k.isascii()
-        and raw_k.isdigit()
-        and len(raw_k) <= 19
-    ):
-      k_int = int(raw_k)
-      if k_int > step_idx:
-        prior_tools.add(k_int)
-  if not prior_planners and not prior_tools:
-    return True
-
-  prefix_planners: dict[int, list[dict[str, str]]] = {}
-  prefix_tools: dict[int, list[Mapping[str, Any]]] = {}
-  prev_seen_idx = step_idx
-  for nxt in steps[user_pos + 1 :]:
-    if not isinstance(nxt, Mapping):
-      continue
-    n_type = str(nxt.get("type") or "").upper()
-    if n_type == "USER_INPUT":
-      break
-    n_idx = nxt.get("step_index")
-    if not (isinstance(n_idx, int) and not isinstance(n_idx, bool) and n_idx >= 0):
-      continue
-    if n_idx < prev_seen_idx:
-      break
-    prev_seen_idx = n_idx
-    if n_type == "PLANNER_RESPONSE" and n_idx not in prefix_planners:
-      prefix_planners[n_idx] = _extract_planner_slots(nxt)
-    elif step_is_tool_step(nxt):
-      prefix_tools.setdefault(n_idx, []).append(nxt)
-
-  for pk in prior_planners:
-    existing_slots = planner_tool_calls.get(str(pk))
-    if pk not in prefix_planners or not isinstance(existing_slots, list):
-      return False
-    if prefix_planners[pk] != existing_slots:
-      return False
-
-  def _is_unchanged_prior_tool(t_idx: int, step_obj: Mapping[str, Any]) -> bool:
-    if emitted_steps is not None and t_idx not in emitted_steps:
-      return False
-    t_key = str(t_idx)
-    prev_sig = emitted_tool_sigs.get(t_key)
-    if prev_sig is not None and not _tool_sig_matches(
-        step_obj, prev_sig, privacy_mode=privacy_mode
-    ):
-      return False
-    for _, cand in unconsumed_meta_for_step(t_key):
-      c_trace = str(cand.get("trace_id") or "")
-      if not trace_id or not c_trace or c_trace == trace_id:
-        return False
-    return True
-
-  for tk in prior_tools:
-    t_list = prefix_tools.get(tk)
-    if not t_list or len(t_list) != 1:
-      return False
-    if not _is_unchanged_prior_tool(tk, t_list[0]):
-      return False
-
-  sorted_planners = sorted(prior_planners)
-  for p_pos, pk in enumerate(sorted_planners):
-    raw_used = used_planner_slots.get(str(pk))
-    used_count = (
-        len(raw_used)
-        if isinstance(raw_used, Collection)
-        and not isinstance(raw_used, (str, bytes, bytearray))
-        else 0
-    )
-    if used_count <= 0:
-      continue
-    next_pk = (
-        sorted_planners[p_pos + 1] if p_pos + 1 < len(sorted_planners) else None
-    )
-    unchanged_after = 0
-    for tk, t_list in prefix_tools.items():
-      if tk <= pk or (next_pk is not None and tk >= next_pk):
-        continue
-      for s_obj in t_list:
-        if _is_unchanged_prior_tool(tk, s_obj):
-          unchanged_after += 1
-    if unchanged_after < used_count:
-      return False
-
-  return True
 
 
 def steps_to_rows(
@@ -2144,30 +2038,10 @@ def steps_to_rows(
                 )
             )
         )
-        t_id_u = (
-            trace_id
-            if trace_id is not None and invocation_id is not None
-            else cur_trace_id
-        )
         rewound = bool(
             step_idx >= 0
-            and (
-                (prev_batch_max is not None and step_idx <= prev_batch_max)
-                or not _user_input_reuses_same_turn_prefix(
-                    steps,
-                    cur_step_pos,
-                    step_idx,
-                    emitted_steps=emitted_steps,
-                    turn_planner_steps=turn_planner_steps,
-                    planner_tool_calls=eff_planner_calls,
-                    used_planner_slots=eff_used_slots,
-                    emitted_tool_steps=eff_emitted_tools,
-                    emitted_tool_sigs=eff_emitted_sigs,
-                    privacy_mode=eff_sig_pm,
-                    unconsumed_meta_for_step=_unconsumed_meta_candidates,
-                    trace_id=t_id_u,
-                )
-            )
+            and prev_batch_max is not None
+            and step_idx <= prev_batch_max
         )
         if not seen_u or rewound:
           _do(planner_tool_queue.clear)

@@ -1251,8 +1251,10 @@ def _call_matches_tx_step(
         and call.inv == s_inv
     ):
         return False
+    exact_span_id_match = bool(span_match and id_match)
     if (id_match or span_match) and call.inv and s_inv and call.inv != s_inv:
-        return False
+        if not exact_span_id_match:
+            return False
     if span_match and not id_match:
         if not _tools_compatible(call.tool_name, s_tool) and s_tool not in ("generic", "tool"):
             return False
@@ -1260,7 +1262,9 @@ def _call_matches_tx_step(
         return False
 
     same_inv = bool(call.inv and s_inv and call.inv == s_inv)
-    if call.end_key is not None and not (same_inv and (id_match or span_match)):
+    if call.end_key is not None and not (
+        (same_inv and (id_match or span_match)) or exact_span_id_match
+    ):
         if call.exit_code is not None:
             if s_code is not None and s_code != call.exit_code:
                 return False
@@ -1285,7 +1289,7 @@ def _call_matches_tx_step(
         if step_at + 1e-9 < start_sec:
             if not (
                 call.step >= call.first_step
-                and (not call.inv or not s_inv or same_inv)
+                and (not call.inv or not s_inv or same_inv or exact_span_id_match)
                 and step_at + _TURN_START_SKEW_SEC + 1e-9 >= start_sec
                 and (call.prev_turn_at <= 0.0 or step_at > call.prev_turn_at)
             ):

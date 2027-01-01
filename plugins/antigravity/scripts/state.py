@@ -2086,6 +2086,16 @@ def _sanitize_completed_tool_entries(raw: Any) -> list[dict[str, Any]]:
       entry["f"] = True
     if item.get("h") is True:
       entry["h"] = True
+    ec_val = item.get("ec")
+    if (
+        isinstance(ec_val, int)
+        and not isinstance(ec_val, bool)
+        and _MIN_INT64 <= ec_val <= _MAX_INT64
+    ):
+      entry["ec"] = ec_val
+    eh_val = item.get("eh")
+    if isinstance(eh_val, str) and len(eh_val) == 16 and _is_hex_hash(eh_val):
+      entry["eh"] = eh_val
     if "sp" in entry or "id" in entry or "st" in entry:
       out.append(entry)
   return out
@@ -2759,6 +2769,9 @@ def _sanitize_step_tool_meta_entry(
       and privacy_mode != "metadata_only"
   ):
     entry["hook_error"] = sanitize_mod.redact_text(raw_hook_err)[:256]
+  eh_val = v.get("eh")
+  if isinstance(eh_val, str) and len(eh_val) == 16 and _is_hex_hash(eh_val):
+    entry["eh"] = eh_val
   for bkey in (
       "stale",
       "unnumbered_bleed",
