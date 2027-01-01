@@ -3530,6 +3530,8 @@ class _Run:
         # A batch may have ended, or be on its way, since a file was set apart
         # for insertAll: it is compared with the record, and the batch, as they are now.
         delegate, waits = self._for_insert_all(manifest, held, leaving)
+        if self.saw_dry_run or self._dry_run_pending:
+            self.delegated_digests.clear()
         if (self.enabled or handed_over) and delegate:
             delegate, waits = self._shed_delegated_duplicates(
                 delegate, held, waits, everything=everything
@@ -3597,7 +3599,7 @@ class _Run:
         }
         digests = (
             types.MappingProxyType(dict(self.delegated_digests))
-            if self.delegated_digests
+            if self.delegated_digests and not self.saw_dry_run and not self._dry_run_pending
             else _EMPTY_MAPPING
         )
         return BatchPass(
@@ -5109,10 +5111,14 @@ class _Run:
             and pending_prefix is not None
             and pending_prefix in listed.loaded_uncertain_privacy_prefixes.get(row_id, ())
         )
-        same_recorded_prefix = (
-            not on_purpose
-            and pending_prefix is not None
-            and (row_id, pending_prefix) in listed.recorded_meta_prefixes
+        rec_structs = (
+            listed.recorded_meta_prefixes.get((row_id, pending_prefix))
+            if (not on_purpose and pending_prefix is not None)
+            else None
+        )
+        same_recorded_prefix = rec_structs is not None and (
+            "*" in rec_structs
+            or (eff_struct is not None and _meta_digest_matches(eff_struct, rec_structs))
         )
         same_legacy_prefix = (
             not on_purpose
@@ -7315,7 +7321,7 @@ class _Run:
             return path, None
         if envelope.get("dry_run"):
             self.saw_dry_run = True
-            self.delegated_digests[path.name] = hashlib.sha256(raw).hexdigest()
+            self.delegated_digests.clear()
             return path, None
         destination = self._destination(envelope)
         if destination is None:
@@ -7346,7 +7352,11 @@ class _Run:
         if any(row_id in in_flight for row_id in kept_ids):
             in_flight.update(non_empty_kept)
             return None, actual_path.name
-        if self._record_streamed_metadata_only(path, envelope, kept_rows, kept_ids):
+        if (
+            self._record_streamed_metadata_only(path, envelope, kept_rows, kept_ids)
+            and not self.saw_dry_run
+            and not self._dry_run_pending
+        ):
             final_raw = (
                 _envelope_bytes(screened_env)
                 if screened_env is not None
@@ -7357,6 +7367,8 @@ class _Run:
                 )
             )
             self.delegated_digests[actual_path.name] = hashlib.sha256(final_raw).hexdigest()
+        elif self.saw_dry_run or self._dry_run_pending:
+            self.delegated_digests.clear()
         return actual_path, None
 
     def _destination(self, envelope: dict[str, Any]) -> Any:
@@ -8459,7 +8471,7 @@ class _Run:
                 screened_env = self._last_screened_env
                 if actual_path.name != name or not digest_matched:
                     self.delegated_digests.pop(name, None)
-                if digest_matched:
+                if digest_matched and not self.saw_dry_run and not self._dry_run_pending:
                     final_raw = (
                         _envelope_bytes(screened_env)
                         if screened_env is not None

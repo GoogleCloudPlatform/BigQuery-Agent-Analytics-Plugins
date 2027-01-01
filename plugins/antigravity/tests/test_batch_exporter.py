@@ -30128,6 +30128,248 @@ class ChangedContentTest(_ExporterTestBase):
             assert completed is not None
             self.assertTrue(completed.get("metadata_only_prefixes"))
 
+    def test_dry_run_clears_delegated_digests_across_orderings_and_refresh(self) -> None:
+        """Pending dry_run clears delegated_digests across orderings without scanning normal passes."""
+        secret = "TOP_SECRET_DRY_RUN_DELEGATE_PAYLOAD"
+        prefix = "20261231T210000Z-drydd"
+        row_meta = _row(
+            "ev-dry-dd",
+            status="OK",
+            content=None,
+            attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+        )
+        row_full = _row(
+            "ev-dry-dd",
+            status="ERROR",
+            content=json.dumps({"text": secret}),
+            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+        )
+        row_dry = _row("ev-dry-dd-tail", status="OK", content=json.dumps({"text": "dry"}))
+
+        with self.subTest(case="f0_before_f1_with_trailing_dry_run"):
+            self._fresh()
+            f0 = self._envelope(f"{prefix}-b000-{'1' * 16}.json", [row_meta], attempts=1)
+            f1 = self._envelope(f"{prefix}-b001-{'2' * 16}.json", [row_full], attempts=1)
+            self._envelope("zz-dry.json", [row_dry], dry_run=True)
+            dec = self._run(force=True, enabled=False)
+            self.assertEqual(dict(dec.delegated_digests), {})
+            # Streaming f0 persists metadata_only_prefixes; f1 must re-screen and mask secret.
+            snap0 = batch_exporter.screen_envelope_for_streaming(
+                f0,
+                self.dest,
+                self.cfg,
+                extract_destination=_extract,
+                stats=self.stats,
+                expected_digest=dec.delegated_digests.get(f0.name),
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+            )
+            self.assertEqual(snap0.action, "send")
+            f0.unlink()
+            snap1 = batch_exporter.screen_envelope_for_streaming(
+                f1,
+                self.dest,
+                self.cfg,
+                extract_destination=_extract,
+                stats=self.stats,
+                expected_digest=dec.delegated_digests.get(f1.name),
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+            )
+            self.assertEqual(snap1.action, "send")
+            sent1 = (snap1.envelope or {}).get("rows", [])
+            self.assertEqual(len(sent1), 1)
+            self.assertEqual(batch_exporter._row_privacy_mode(sent1[0]), "metadata_only")
+            self.assertNotIn(secret, json.dumps(sent1))
+
+        with self.subTest(case="f1_before_f0_with_trailing_dry_run"):
+            self._fresh()
+            self._envelope(f"{prefix}-b000-{'1' * 16}.json", [row_full], attempts=1)
+            self._envelope(f"{prefix}-b001-{'2' * 16}.json", [row_meta], attempts=1)
+            self._envelope("zz-dry.json", [row_dry], dry_run=True)
+            dec = self._run(force=True, enabled=False)
+            self.assertEqual(dict(dec.delegated_digests), {})
+
+        with self.subTest(case="f1_before_dry_before_f0"):
+            self._fresh()
+            self._envelope("00_full.json", [row_full], attempts=1)
+            self._envelope("01_dry.json", [row_dry], dry_run=True)
+            self._envelope(f"{prefix}-b000-{'3' * 16}.json", [row_meta], attempts=1)
+            dec = self._run(force=True, enabled=False)
+            self.assertEqual(dict(dec.delegated_digests), {})
+
+        with self.subTest(case="shed_delegated_duplicates_does_not_recache_under_dry_run"):
+            self._fresh()
+            row_dup = _row("ev-dry-dd-dup", status="OK", content=json.dumps({"text": "dup"}))
+            self._envelope("00_dup.json", [row_dup], attempts=1)
+            self._envelope(f"{prefix}-b000-{'1' * 16}.json", [row_meta], attempts=1)
+            self._envelope(f"{prefix}-b001-{'2' * 16}.json", [row_dup, row_full], attempts=1)
+            self._envelope("zz-dry.json", [row_dry], dry_run=True)
+            delegated_manifest = {
+                "version": batch_exporter.MANIFEST_VERSION,
+                "job_id": "del-job-dry",
+                "job_project": _PROJECT,
+                "location": "US",
+                "destination": {"project": _PROJECT, "dataset": _DATASET, "table": _TABLE},
+                "state": "delegated",
+                "attempt": 1,
+                "sealed_at": self.clock.wall - 50.0,
+                "retry_age_s": 0.0,
+                "row_count": 1,
+                "payload_bytes": 100,
+                "files": [
+                    {
+                        "name": "other-del.json",
+                        "rows_sha256": "1" * 64,
+                        "rows": 1,
+                        "row_ids": "c" * batch_exporter.ROW_ID_HEX,
+                    }
+                ],
+            }
+            (self.dest / batch_exporter.MANIFEST_FILENAME).write_text(
+                json.dumps(delegated_manifest), encoding="utf-8"
+            )
+            dec = self._run(force=True, enabled=False)
+            self.assertEqual(dict(dec.delegated_digests), {})
+
+        with self.subTest(case="normal_full_pass_skips_dry_run_disk_scan"):
+            self._fresh()
+            f_norm = self._envelope(f"{prefix}-b000-{'9' * 16}.json", [row_full], attempts=1)
+            with mock.patch.object(
+                batch_exporter._Run,
+                "_has_dry_run_pending",
+                side_effect=AssertionError("normal pass must not scan disk for dry_run"),
+            ):
+                dec = self._run(force=True, enabled=False)
+            self.assertIn(f_norm.name, dec.delegated_digests)
+
+    def test_should_skip_projected_row_respects_recorded_consumed_structs(self) -> None:
+        """same_recorded_prefix only skips when consumed_structs matches or has wildcard."""
+        p0 = "20261231T210500Z-rc0"
+        p1 = "20261231T210600Z-rc1"
+        secret = "SECRET_REVERT_OK_PAYLOAD"
+        for final_mode in ("load_job", "insert_all"):
+            with self.subTest(case=f"streamed_error_then_same_prefix_ok_revert_{final_mode}"):
+                self._fresh()
+                self.server.reply_done = True
+                ev = f"ev-rec-struct-{final_mode}"
+                row_p0_ok = _row(
+                    ev,
+                    status="OK",
+                    content=None,
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                )
+                row_p1_err = _row(
+                    ev,
+                    status="ERROR",
+                    content=None,
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                )
+                row_p1_ok_full = _row(
+                    ev,
+                    status="OK",
+                    content=json.dumps({"text": secret}),
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                )
+                self._envelope(f"{p0}-b000-{'1' * 16}.json", [row_p0_ok])
+                self._until_quiet(force=True)
+                f_err = self._envelope(f"{p1}-b000-{'2' * 16}.json", [row_p1_err], attempts=1)
+                dec_err = self._run(force=True)
+                snap_err = batch_exporter.screen_envelope_for_streaming(
+                    f_err,
+                    self.dest,
+                    self.cfg,
+                    extract_destination=_extract,
+                    stats=self.stats,
+                    expected_digest=dec_err.delegated_digests.get(f_err.name),
+                    now=self.clock.now,
+                    monotonic=self.clock.monotonic,
+                )
+                self.assertEqual(snap_err.action, "send")
+                f_err.unlink()
+
+                f_rev = self._envelope(
+                    f"{p1}-b001-{'3' * 16}.json",
+                    [row_p1_ok_full],
+                    attempts=0 if final_mode == "load_job" else 1,
+                )
+                dec_rev = self._run(force=True, enabled=(final_mode == "load_job"))
+                self.assertEqual(dec_rev.rows_already_loaded, 0)
+                if final_mode == "load_job":
+                    with self.server.lock:
+                        self.assertEqual([r["status"] for r in self.server.table], ["OK", "OK"])
+                        self.assertEqual(
+                            batch_exporter._row_privacy_mode(self.server.table[1]),
+                            "metadata_only",
+                        )
+                        self.assertNotIn(secret, json.dumps(self.server.table))
+                else:
+                    self.assertEqual(dec_rev.delegate, (f_rev,))
+                    snap_rev = batch_exporter.screen_envelope_for_streaming(
+                        f_rev,
+                        self.dest,
+                        self.cfg,
+                        extract_destination=_extract,
+                        stats=self.stats,
+                        expected_digest=dec_rev.delegated_digests.get(f_rev.name),
+                        now=self.clock.now,
+                        monotonic=self.clock.monotonic,
+                    )
+                    self.assertEqual(snap_rev.action, "send")
+                    rev_rows = (snap_rev.envelope or {}).get("rows", [])
+                    self.assertEqual([r["status"] for r in rev_rows], ["OK"])
+                    self.assertEqual(
+                        batch_exporter._row_privacy_mode(rev_rows[0]), "metadata_only"
+                    )
+                    self.assertNotIn(secret, json.dumps(rev_rows))
+
+        with self.subTest(case="direct_consumed_structs_edge_cases"):
+            rid = "b" * batch_exporter.ROW_ID_HEX
+            ok_row = _row(
+                "ev-rec-edge",
+                status="OK",
+                content=None,
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            ok_line = batch_exporter._lines([ok_row])[0]
+            ok_digest = batch_exporter._row_digest(ok_line)
+            ok_struct = batch_exporter._row_meta_digest(ok_row)
+            err_row = _row(
+                "ev-rec-edge",
+                status="ERROR",
+                content=None,
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            err_struct = batch_exporter._row_meta_digest(err_row)
+            for label, rec_map, eff_row, pfx, expected in (
+                ("empty_consumed_same_p1", {(rid, "p1"): frozenset()}, ok_row, "p1", False),
+                ("other_consumed_same_p1", {(rid, "p1"): frozenset({err_struct})}, ok_row, "p1", False),
+                ("matching_consumed_same_p1", {(rid, "p1"): frozenset({ok_struct})}, ok_row, "p1", True),
+                ("wildcard_eff_none", {(rid, "p1"): frozenset({"*"})}, "non-mapping", "p1", True),
+                ("empty_eff_none", {(rid, "p1"): frozenset()}, "non-mapping", "p1", False),
+                ("cross_prefix_p2", {(rid, "p1"): frozenset({ok_struct})}, ok_row, "p2", False),
+            ):
+                with self.subTest(edge=label):
+                    listed = batch_exporter._ListedRows(
+                        loaded_any=set(),
+                        loaded_digests={rid: {ok_digest}},
+                        loaded_latest_digests={rid: {ok_digest}},
+                        loaded_prefixes={rid: {"p0"}},
+                        loaded_meta_prefixes={rid: {"p0"}},
+                        loaded_meta_struct_digests={rid: {ok_struct}},
+                        loaded_metadata_only={rid},
+                        loaded_metadata_only_at={rid: 100.0},
+                        loaded_metadata_only_seq={rid: 0},
+                        recorded_meta_prefixes=rec_map,
+                        aside={},
+                    )
+                    self.assertEqual(
+                        batch_exporter._Run._should_skip_projected_row(
+                            rid, eff_row, ok_line, pfx, listed, on_purpose=False
+                        ),
+                        expected,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
