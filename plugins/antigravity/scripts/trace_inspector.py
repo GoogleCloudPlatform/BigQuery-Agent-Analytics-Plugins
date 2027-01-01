@@ -1168,6 +1168,27 @@ def _tool_compat_key(name: str) -> str:
     return name
 
 
+def _tool_compat_family(name: str) -> str:
+    tx_mod = _import_sibling("transcript")
+    fam_fn = getattr(tx_mod, "tool_compat_family", None)
+    if callable(fam_fn):
+        return str(fam_fn(name))
+    return _tool_compat_key(name)
+
+
+def _compat_bucket_queries(name: str) -> tuple[tuple[str, ...], str]:
+    """Returns `(exact_tks, umbrella_fam)` matching `_tools_compatible`."""
+    tk = _tool_compat_key(name)
+    if not tk:
+        return (), ""
+    fam = _tool_compat_family(name)
+    if fam in ("code_action", "mcp_tool"):
+        if tk == fam:
+            return (tk, ""), fam
+        return (tk, fam, ""), ""
+    return (tk, ""), ""
+
+
 def _tools_compatible(a: str, b: str, *, step_type: str = "") -> bool:
     tx_mod = _import_sibling("transcript")
     compat_fn = getattr(tx_mod, "tools_compatible", None)
@@ -1401,20 +1422,30 @@ class _StepCallIndex:
             stop_j = next_diff_inv[run_start]
             run_by_tk_cid: dict[tuple[str, str], list[int]] = {}
             run_by_tk: dict[str, list[int]] = {}
+            run_by_fam_cid: dict[tuple[str, str], list[int]] = {}
+            run_by_fam: dict[str, list[int]] = {}
             run_by_cid: dict[str, list[int]] = {}
             run_all: list[int] = []
             for j in range(run_start, stop_j):
                 cj = calls[j]
                 tk_j = _tool_compat_key(cj.tool_name)
+                fam_j = _tool_compat_family(cj.tool_name)
                 cid_j = cj.tool_call_id
                 run_by_tk_cid.setdefault((tk_j, cid_j), []).append(j)
                 run_by_tk.setdefault(tk_j, []).append(j)
+                if fam_j and fam_j != tk_j:
+                    run_by_fam_cid.setdefault((fam_j, cid_j), []).append(j)
+                    run_by_fam.setdefault(fam_j, []).append(j)
                 run_by_cid.setdefault(cid_j, []).append(j)
                 run_all.append(j)
             tree_by_tk_cid = {
                 k: _build_max_ts_tree(v) for k, v in run_by_tk_cid.items()
             }
             tree_by_tk = {k: _build_max_ts_tree(v) for k, v in run_by_tk.items()}
+            tree_by_fam_cid = {
+                k: _build_max_ts_tree(v) for k, v in run_by_fam_cid.items()
+            }
+            tree_by_fam = {k: _build_max_ts_tree(v) for k, v in run_by_fam.items()}
             tree_by_cid = {k: _build_max_ts_tree(v) for k, v in run_by_cid.items()}
             tree_all = _build_max_ts_tree(run_all)
             for i in range(run_start, stop_j):
@@ -1425,25 +1456,36 @@ class _StepCallIndex:
                 e_end = float(c_i.end_key[0])
                 thresh = e_end + 1e-9
                 tk_i = _tool_compat_key(c_i.tool_name)
+                exact_tks, umbrella_fam = _compat_bucket_queries(c_i.tool_name)
                 cid_i = c_i.tool_call_id
                 cand_lists: list[tuple[list[int], tuple[int, list[float]]]] = []
                 if not tk_i and not cid_i:
                     cand_lists.append((run_all, tree_all))
                 elif tk_i and not cid_i:
-                    for tk_q in (tk_i, ""):
+                    for tk_q in exact_tks:
                         lst_q = run_by_tk.get(tk_q)
                         if lst_q:
                             cand_lists.append((lst_q, tree_by_tk[tk_q]))
+                    if umbrella_fam:
+                        lst_f = run_by_fam.get(umbrella_fam)
+                        if lst_f:
+                            cand_lists.append((lst_f, tree_by_fam[umbrella_fam]))
                 elif not tk_i and cid_i:
                     for cid_q in (cid_i, ""):
                         lst_q = run_by_cid.get(cid_q)
                         if lst_q:
                             cand_lists.append((lst_q, tree_by_cid[cid_q]))
                 else:
-                    for pair_q in ((tk_i, cid_i), (tk_i, ""), ("", cid_i), ("", "")):
-                        lst_q = run_by_tk_cid.get(pair_q)
-                        if lst_q:
-                            cand_lists.append((lst_q, tree_by_tk_cid[pair_q]))
+                    for tk_q in exact_tks:
+                        for cid_q in (cid_i, ""):
+                            lst_q = run_by_tk_cid.get((tk_q, cid_q))
+                            if lst_q:
+                                cand_lists.append((lst_q, tree_by_tk_cid[(tk_q, cid_q)]))
+                    if umbrella_fam:
+                        for cid_q in (cid_i, ""):
+                            lst_f = run_by_fam_cid.get((umbrella_fam, cid_q))
+                            if lst_f:
+                                cand_lists.append((lst_f, tree_by_fam_cid[(umbrella_fam, cid_q)]))
                 best_j: int | None = None
                 for lst_q, (sz_q, tr_q) in cand_lists:
                     m_q = len(lst_q)
@@ -1921,14 +1963,20 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     # each entry stores (latest_end_at, running_max_at, prev_end_at, prev_max_at).
     closed_by_tk_cid: dict[tuple[int, str, str, str], tuple[float, float, float, float]] = {}
     closed_by_tk: dict[tuple[int, str, str], tuple[float, float, float, float]] = {}
+    closed_by_fam_cid: dict[tuple[int, str, str, str], tuple[float, float, float, float]] = {}
+    closed_by_fam: dict[tuple[int, str, str], tuple[float, float, float, float]] = {}
     closed_by_cid: dict[tuple[int, str, str], tuple[float, float, float, float]] = {}
     closed_any: dict[tuple[int, str], tuple[float, float, float, float]] = {}
     live_closed_by_tk_cid: dict[tuple[int, str, str, str], dict[int, _HookCall]] = {}
     live_closed_by_tk: dict[tuple[int, str, str], dict[int, _HookCall]] = {}
+    live_closed_by_fam_cid: dict[tuple[int, str, str, str], dict[int, _HookCall]] = {}
+    live_closed_by_fam: dict[tuple[int, str, str], dict[int, _HookCall]] = {}
     live_closed_by_cid: dict[tuple[int, str, str], dict[int, _HookCall]] = {}
     live_closed_any: dict[tuple[int, str], dict[int, _HookCall]] = {}
     dirty_closed_by_tk_cid: set[tuple[int, str, str, str]] = set()
     dirty_closed_by_tk: set[tuple[int, str, str]] = set()
+    dirty_closed_by_fam_cid: set[tuple[int, str, str, str]] = set()
+    dirty_closed_by_fam: set[tuple[int, str, str]] = set()
     dirty_closed_by_cid: set[tuple[int, str, str]] = set()
     dirty_closed_any: set[tuple[int, str]] = set()
     hook_llms_by_inv: dict[str, list[tuple[int, tuple[Any, ...], int]]] = {}
@@ -2061,6 +2109,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         end_at = float(call.end_key[0])
         max_at = call.max_at
         tk = _tool_compat_key(call.tool_name)
+        fam = _tool_compat_family(call.tool_name)
         cid = call.tool_call_id
         _add_closed_live(
             closed_by_tk_cid,
@@ -2080,6 +2129,25 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
             end_at,
             max_at,
         )
+        if fam and fam != tk:
+            _add_closed_live(
+                closed_by_fam_cid,
+                live_closed_by_fam_cid,
+                dirty_closed_by_fam_cid,
+                (step_num, call_inv, fam, cid),
+                call,
+                end_at,
+                max_at,
+            )
+            _add_closed_live(
+                closed_by_fam,
+                live_closed_by_fam,
+                dirty_closed_by_fam,
+                (step_num, call_inv, fam),
+                call,
+                end_at,
+                max_at,
+            )
         _add_closed_live(
             closed_by_cid,
             live_closed_by_cid,
@@ -2113,6 +2181,8 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         new_cid = call.tool_call_id
         if (new_inv, new_tk, new_cid) == (old_inv, old_tk, old_cid):
             return
+        old_fam = _tool_compat_family(old_tk)
+        new_fam = _tool_compat_family(new_tk)
         _remove_closed_live(
             closed_by_tk_cid,
             live_closed_by_tk_cid,
@@ -2128,6 +2198,23 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 (step_num, old_inv, old_tk),
                 call,
             )
+        if old_fam and old_fam != old_tk:
+            if (new_inv, new_fam, new_cid) != (old_inv, old_fam, old_cid) or new_fam == new_tk:
+                _remove_closed_live(
+                    closed_by_fam_cid,
+                    live_closed_by_fam_cid,
+                    dirty_closed_by_fam_cid,
+                    (step_num, old_inv, old_fam, old_cid),
+                    call,
+                )
+            if (new_inv, new_fam) != (old_inv, old_fam) or new_fam == new_tk:
+                _remove_closed_live(
+                    closed_by_fam,
+                    live_closed_by_fam,
+                    dirty_closed_by_fam,
+                    (step_num, old_inv, old_fam),
+                    call,
+                )
         if (new_inv, new_cid) != (old_inv, old_cid):
             _remove_closed_live(
                 closed_by_cid,
@@ -2240,6 +2327,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         if not by_inv:
             return
         cur_tk = _tool_compat_key(cur_tool)
+        cur_exact_tks, cur_umbrella_fam = _compat_bucket_queries(cur_tool)
         for other_inv in list(by_inv.keys()):
             if cur_inv and other_inv == cur_inv:
                 if has_start:
@@ -2251,7 +2339,16 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     if not cur_tk and not cur_cid:
                         cand_keys = list(buckets.keys())
                     elif cur_tk and not cur_cid:
-                        for tk_q in (cur_tk, ""):
+                        seen_tks: set[str] = set()
+                        tks_to_scan = list(cur_exact_tks)
+                        if cur_umbrella_fam:
+                            for tk_cand in tk_idx:
+                                if tk_cand and _tool_compat_family(tk_cand) == cur_umbrella_fam:
+                                    tks_to_scan.append(tk_cand)
+                        for tk_q in tks_to_scan:
+                            if tk_q in seen_tks:
+                                continue
+                            seen_tks.add(tk_q)
                             for cid_q in list(tk_idx.get(tk_q, ())):
                                 cand_keys.append((tk_q, cid_q))
                     elif not cur_tk and cur_cid:
@@ -2259,9 +2356,25 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                             for tk_q in list(cid_idx.get(cid_q, ())):
                                 cand_keys.append((tk_q, cid_q))
                     else:
-                        for pair_q in ((cur_tk, cur_cid), (cur_tk, ""), ("", cur_cid), ("", "")):
-                            if pair_q in buckets:
-                                cand_keys.append(pair_q)
+                        seen_pairs: set[tuple[str, str]] = set()
+                        for tk_q in cur_exact_tks:
+                            for cid_q in (cur_cid, ""):
+                                pair_q = (tk_q, cid_q)
+                                if pair_q in buckets and pair_q not in seen_pairs:
+                                    seen_pairs.add(pair_q)
+                                    cand_keys.append(pair_q)
+                        if cur_umbrella_fam:
+                            for cid_q in (cur_cid, ""):
+                                for tk_q in list(cid_idx.get(cid_q, ())):
+                                    pair_q = (tk_q, cid_q)
+                                    if (
+                                        tk_q
+                                        and _tool_compat_family(tk_q) == cur_umbrella_fam
+                                        and pair_q in buckets
+                                        and pair_q not in seen_pairs
+                                    ):
+                                        seen_pairs.add(pair_q)
+                                        cand_keys.append(pair_q)
                     for b_key in cand_keys:
                         lst_b = buckets.get(b_key)
                         if not lst_b:
@@ -2277,7 +2390,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                                 or bool(
                                     cur_tk
                                     and _tool_compat_key(old_c.tool_name)
-                                    and cur_tk != _tool_compat_key(old_c.tool_name)
+                                    and not _tools_compatible(cur_tool, old_c.tool_name)
                                 )
                             )
                             if (
@@ -2345,17 +2458,28 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         same_end = 0.0
         if cur_inv:
             cur_tk = _tool_compat_key(cur_tool)
+            cur_exact_tks, cur_umbrella_fam = _compat_bucket_queries(cur_tool)
             if not cur_tk and not cur_cid:
                 same_end = _read_closed_bucket(
                     closed_any, live_closed_any, dirty_closed_any, (step_num, cur_inv), cur_at
                 )
             elif cur_tk and not cur_cid:
-                for tk_q in (cur_tk, ""):
+                for tk_q in cur_exact_tks:
                     v = _read_closed_bucket(
                         closed_by_tk,
                         live_closed_by_tk,
                         dirty_closed_by_tk,
                         (step_num, cur_inv, tk_q),
+                        cur_at,
+                    )
+                    if v > same_end:
+                        same_end = v
+                if cur_umbrella_fam:
+                    v = _read_closed_bucket(
+                        closed_by_fam,
+                        live_closed_by_fam,
+                        dirty_closed_by_fam,
+                        (step_num, cur_inv, cur_umbrella_fam),
                         cur_at,
                     )
                     if v > same_end:
@@ -2372,21 +2496,28 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     if v > same_end:
                         same_end = v
             else:
-                for tk_q, cid_q in (
-                    (cur_tk, cur_cid),
-                    (cur_tk, ""),
-                    ("", cur_cid),
-                    ("", ""),
-                ):
-                    v = _read_closed_bucket(
-                        closed_by_tk_cid,
-                        live_closed_by_tk_cid,
-                        dirty_closed_by_tk_cid,
-                        (step_num, cur_inv, tk_q, cid_q),
-                        cur_at,
-                    )
-                    if v > same_end:
-                        same_end = v
+                for tk_q in cur_exact_tks:
+                    for cid_q in (cur_cid, ""):
+                        v = _read_closed_bucket(
+                            closed_by_tk_cid,
+                            live_closed_by_tk_cid,
+                            dirty_closed_by_tk_cid,
+                            (step_num, cur_inv, tk_q, cid_q),
+                            cur_at,
+                        )
+                        if v > same_end:
+                            same_end = v
+                if cur_umbrella_fam:
+                    for cid_q in (cur_cid, ""):
+                        v = _read_closed_bucket(
+                            closed_by_fam_cid,
+                            live_closed_by_fam_cid,
+                            dirty_closed_by_fam_cid,
+                            (step_num, cur_inv, cur_umbrella_fam, cid_q),
+                            cur_at,
+                        )
+                        if v > same_end:
+                            same_end = v
         return other_end if other_end >= same_end else same_end
 
     def _push_active(step_num: int, call: _HookCall, is_started: bool) -> None:

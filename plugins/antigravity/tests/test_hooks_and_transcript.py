@@ -76896,6 +76896,414 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
     self.assertEqual(auth_b[0]["span_id"], sp_b2)
     self.assertEqual(prov_b, [])
 
+  def test_tool_compat_aliases_and_resumed_repeated_prompt_planner_reset(
+      self,
+  ) -> None:
+    """Tool aliases match symmetrically and repeated-prompt resumes reset stale planner slots."""
+    for a, b, want in (
+        ("grep_search", "code_search", True),
+        ("code_search", "grep_search", True),
+        ("mcp_bigquery_query", "call_mcp_tool", True),
+        ("call_mcp_tool", "custom_mcp", True),
+        ("write_file", "write_to_file", True),
+        ("write_to_file", "write_file", True),
+        ("read_file", "write_file", False),
+        ("read_file", "write_to_file", False),
+        ("call_mcp_tool", "read_file", False),
+        ("call_mcp_tool", "run_command", False),
+        ("mcp_alpha", "mcp_beta", False),
+        ("write_file", "edit_file", False),
+    ):
+      with self.subTest(compat=(a, b)):
+        self.assertIs(transcript.tools_compatible(a, b), want)
+        self.assertIs(transcript.unhooked_tool_matches_hook(a, b), want)
+        ok_meta, _ = transcript.step_matches_tool_meta(
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "DONE",
+                "tool_calls": [{"name": b}],
+            },
+            {"tool_name": a, "trace_id": "t1"},
+            trace_id="t1",
+        )
+        self.assertIs(ok_meta, want)
+        self.assertIs(
+            transcript.zero_exit_override_allowed(
+                {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "exit_code": 0,
+                },
+                {"tool_name": a, "trace_id": "t1", "failed": True},
+                trace_id="t1",
+                planner_tool_calls={"1": [{"name": b}]},
+            ),
+            want,
+        )
+
+    cfg = config.ResolvedConfig(
+        enabled=True,
+        gcp_project="demo-gcp",
+        dataset="agent_analytics",
+        table="agent_events",
+        privacy_mode="full",
+        agy_project="demo-app",
+    )
+    prompt_hash = transcript.user_input_hash("check status")
+    old_sig = transcript.tool_step_signature(
+        {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "old file"},
+        privacy_mode="full",
+    )
+
+    # (a) Resumed turn restarting at step 0 with repeated prompt updates stale planner slot.
+    rows_resumed = transcript.steps_to_rows(
+        [
+            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "check status"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"id": "t2", "name": "run_command"}],
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Command exited with code 7.\n\nCommand output:\nboom",
+            },
+        ],
+        cfg,
+        "conv-repeat-resume",
+        invocation_id="conv-repeat-resume:inv-2",
+        trace_id="t2",
+        parent_span_id="p2",
+        emitted_steps={0, 1, 2},
+        emitted_user_input_hashes={prompt_hash},
+        planner_tool_calls={"1": [{"id": "t1", "name": "read_file"}]},
+        used_planner_slots={"1": [0]},
+        emitted_tool_steps={2},
+        emitted_tool_sigs={"2": old_sig},
+    )
+    tcs_resumed = [r for r in rows_resumed if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs_resumed), 1)
+    self.assertEqual(tcs_resumed[0]["status"], "ERROR")
+    attrs_resumed = json.loads(str(tcs_resumed[0]["attributes"]))
+    self.assertEqual(attrs_resumed.get("tool_name"), "run_command")
+    self.assertEqual(attrs_resumed.get("exit_code"), 7)
+
+    # (b) Same-batch rewind with repeated prompt and identical ID-less planner slot resets used slots.
+    same_turn_sig = transcript.tool_step_signature(
+        {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\nok"},
+        privacy_mode="full",
+    )
+    rows_rewind = transcript.steps_to_rows(
+        [
+            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "check status"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "run_command"}],
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Command exited with code 0.\nok",
+            },
+            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "check status"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "run_command"}],
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Command exited with code 7.\n\nCommand output:\nfail",
+            },
+        ],
+        cfg,
+        "conv-repeat-rewind",
+        invocation_id="conv-repeat-rewind:inv-2",
+        trace_id="t2",
+        parent_span_id="p2",
+        emitted_steps={0, 1, 2},
+        emitted_user_input_hashes={prompt_hash},
+        planner_tool_calls={"1": [{"name": "run_command"}]},
+        used_planner_slots={"1": [0]},
+        emitted_tool_steps={2},
+        emitted_tool_sigs={"2": same_turn_sig},
+    )
+    tcs_rewind = [r for r in rows_rewind if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs_rewind), 1)
+    self.assertEqual(tcs_rewind[0]["status"], "ERROR")
+    self.assertEqual(json.loads(str(tcs_rewind[0]["attributes"])).get("tool_name"), "run_command")
+    self.assertEqual(json.loads(str(tcs_rewind[0]["attributes"])).get("exit_code"), 7)
+
+    # (c) Pin both branches of planner reuse guard:
+    #     1. Identical re-scan preserves used_planner_slots={"1": [0]} so step 3 gets slot 1.
+    rows_rescan = transcript.steps_to_rows(
+        [
+            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "check status"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "read_file"}, {"name": "run_command"}],
+            },
+            {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "old file"},
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Command exited with code 7.\n\nCommand output:\nboom",
+            },
+        ],
+        cfg,
+        "conv-rescan-keep-used",
+        invocation_id="conv-rescan-keep-used:inv-1",
+        trace_id="t1",
+        parent_span_id="p1",
+        emitted_steps={0, 1, 2},
+        emitted_user_input_hashes={prompt_hash},
+        planner_tool_calls={"1": [{"name": "read_file"}, {"name": "run_command"}]},
+        used_planner_slots={"1": [0]},
+        emitted_tool_steps={2},
+        emitted_tool_sigs={"2": old_sig},
+    )
+    tcs_rescan = [r for r in rows_rescan if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs_rescan), 1)
+    self.assertEqual(tcs_rescan[0]["status"], "ERROR")
+    self.assertEqual(json.loads(str(tcs_rescan[0]["attributes"])).get("tool_name"), "run_command")
+    self.assertEqual(json.loads(str(tcs_rescan[0]["attributes"])).get("exit_code"), 7)
+
+    #     2. Text-only PLANNER_RESPONSE at a step not in turn_planner_steps clears stale slot "0".
+    rows_text_only = transcript.steps_to_rows(
+        [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "done"},
+            {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "new output"},
+        ],
+        cfg,
+        "conv-text-only-planner-clear",
+        invocation_id="conv-text-only-planner-clear:inv-1",
+        trace_id="t1",
+        parent_span_id="p1",
+        emitted_steps={0, 1},
+        planner_tool_calls={"0": [{"id": "s0", "name": "read_file"}]},
+    )
+    tcs_text_only = [r for r in rows_text_only if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs_text_only), 1)
+    self.assertNotEqual(
+        json.loads(str(tcs_text_only[0]["attributes"])).get("tool_name"), "read_file"
+    )
+
+    # (d) Incremental preview in hook_entrypoint handles resumed repeated prompt cleanly.
+    env, tfile, _ = self._make_env("repeat_prompt_preview")
+    common = {
+        "conversationId": "conv-repeat-prompt-preview",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**common, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    self._append(
+        tfile,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "check status"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"id": "t1", "name": "read_file"}],
+        },
+        {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "old file"},
+    )
+    fire("PreInvocation", lastUserInput="check status")
+    fire("PreToolUse", stepIdx=2, toolCall={"id": "t1", "name": "read_file"})
+    fire("PostToolUse", stepIdx=2, toolCall={"id": "t1", "name": "read_file"}, result="old file")
+    self._append(
+        tfile,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "check status"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"id": "t2", "name": "run_command"}],
+        },
+        {
+            "step_index": 2,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Command exited with code 7.\n\nCommand output:\nboom",
+        },
+    )
+    pre_t2 = fire("PreToolUse", stepIdx=2, toolCall={"id": "t2", "name": "run_command"})
+    sp_t2 = pre_t2[-1]["span_id"]
+    r_t2 = fire(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"id": "t2", "name": "run_command"},
+        error="Command exited with code 7",
+        result="Command exited with code 7.\n\nCommand output:\nboom",
+    )
+    auth_t2 = [
+        r
+        for r in r_t2
+        if r["event_type"] == "TOOL_COMPLETED"
+        and not json.loads(str(r["attributes"])).get("transcript_pending")
+    ]
+    self.assertEqual(len(auth_t2), 1)
+    self.assertEqual(auth_t2[0]["span_id"], sp_t2)
+    self.assertEqual(auth_t2[0]["status"], "ERROR")
+    self.assertEqual(json.loads(str(auth_t2[0]["attributes"])).get("exit_code"), 7)
+
+  def test_rejected_id_matching_candidate_falls_back_to_valid_idless_candidate(
+      self,
+  ) -> None:
+    """A rejected stale/wrong-turn ID match falls back to a valid ID-less candidate."""
+    cfg = config.ResolvedConfig(
+        enabled=True,
+        gcp_project="demo-gcp",
+        dataset="agent_analytics",
+        table="agent_events",
+        privacy_mode="full",
+        agy_project="demo-app",
+    )
+    step = {
+        "step_index": 2,
+        "type": "RUN_COMMAND",
+        "status": "DONE",
+        "tool_call_id": "cid-1",
+        "exit_code": 0,
+        "created_at": "2026-12-01T18:00:05Z",
+        "content": "Command exited with code 0.\nok",
+    }
+    stale_cand = {
+        "tool_name": "run_command",
+        "tool_call_id": "cid-1",
+        "span_id": "sp-stale-t1",
+        "trace_id": "t1",
+        "stale": True,
+        "exit_code": 0,
+        "failed": False,
+        "ended_ms": 1796148000000,
+    }
+
+    # (a) Valid current-turn ID-less candidate is reconciled when ID match fails.
+    rows_fb = transcript.steps_to_rows(
+        [step],
+        cfg,
+        "conv-idless-fallback",
+        invocation_id="conv-idless-fallback:inv-2",
+        trace_id="t2",
+        parent_span_id="p2",
+        step_tool_meta={
+            "2": {
+                "tool_name": "run_command",
+                "tool_call_id": "",
+                "span_id": "sp-idless-t2",
+                "trace_id": "t2",
+                "exit_code": 0,
+                "failed": False,
+                "ended_ms": 1796148006000,
+            }
+        },
+        step_tool_meta_queue={"2": [stale_cand]},
+    )
+    tcs_fb = [r for r in rows_fb if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs_fb), 1)
+    self.assertEqual(tcs_fb[0]["span_id"], "sp-idless-t2")
+
+    # (b) Negative control: candidate with a different non-empty tool_call_id is never stolen.
+    rows_neg = transcript.steps_to_rows(
+        [step],
+        cfg,
+        "conv-idless-fallback-neg",
+        invocation_id="conv-idless-fallback-neg:inv-2",
+        trace_id="t2",
+        parent_span_id="p2",
+        step_tool_meta={
+            "2": {
+                "tool_name": "run_command",
+                "tool_call_id": "cid-other",
+                "span_id": "sp-other-t2",
+                "trace_id": "t2",
+                "exit_code": 0,
+                "failed": False,
+                "ended_ms": 1796148006000,
+            }
+        },
+        step_tool_meta_queue={"2": [stale_cand]},
+    )
+    tcs_neg = [r for r in rows_neg if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs_neg), 1)
+    self.assertNotEqual(tcs_neg[0]["span_id"], "sp-other-t2")
+    self.assertNotEqual(tcs_neg[0]["span_id"], "sp-stale-t1")
+
+    # (c) Incremental preview in hook_entrypoint also falls back to the valid ID-less candidate.
+    env, tfile, _ = self._make_env("idless_fallback_preview")
+    common = {
+        "conversationId": "conv-idless-fallback-preview",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**common, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    # Turn 1 leaves a stale candidate for cid-1 at stepIdx=2.
+    fire("PreInvocation", lastUserInput="turn 1")
+    fire("PreToolUse", stepIdx=2, toolCall={"id": "cid-1", "name": "run_command"})
+    fire("PostToolUse", stepIdx=2, toolCall={"id": "cid-1", "name": "run_command"}, result="ok1")
+    fire("Stop")
+    # Turn 2 opens an ID-less call at stepIdx=2 and another call at stepIdx=3.
+    fire("PreInvocation", lastUserInput="turn 2")
+    pre_2 = fire("PreToolUse", stepIdx=2, toolCall={"name": "run_command"})
+    sp_2 = pre_2[-1]["span_id"]
+    fire("PostToolUse", stepIdx=2, toolCall={"name": "run_command"}, result="ok2")
+    pre_3 = fire("PreToolUse", stepIdx=3, toolCall={"id": "cid-3", "name": "read_file"})
+    sp_3 = pre_3[-1]["span_id"]
+    self._append(
+        tfile,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "tool_call_id": "cid-1",
+            "exit_code": 0,
+            "content": "Command exited with code 0.\nok2",
+        },
+        {
+            "step_index": 3,
+            "type": "VIEW_FILE",
+            "status": "DONE",
+            "tool_call_id": "cid-3",
+            "content": "file body",
+        },
+    )
+    r_3 = fire("PostToolUse", stepIdx=3, toolCall={"id": "cid-3", "name": "read_file"}, result="file body")
+    auth_3 = [
+        r
+        for r in r_3
+        if r["event_type"] == "TOOL_COMPLETED"
+        and not json.loads(str(r["attributes"])).get("transcript_pending")
+    ]
+    self.assertEqual([r["span_id"] for r in auth_3], [sp_2, sp_3])
+
 
 if __name__ == "__main__":
   unittest.main()

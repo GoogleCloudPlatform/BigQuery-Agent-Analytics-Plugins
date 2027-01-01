@@ -7372,6 +7372,220 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
                 comps = _pair(hook_tool, tx_step_type, tx_tool)
                 self.assertEqual(len(comps), 2)
 
+    def test_tool_compat_aliases_and_step_call_index_family_bucketing(
+        self,
+    ) -> None:
+        """Tool alias pairs deduplicate and family bucketing separates consecutive calls."""
+        ti = _trace_inspector()
+        begin = (
+            (10.0, "f", 1),
+            {
+                "event_type": "INVOCATION_STARTING",
+                "invocation_id": "inv-1",
+                "span_id": "i1",
+                "attributes": "{}",
+                "content": "{}",
+            },
+        )
+
+        def _pair(
+            hook_tool: str,
+            tx_step_type: str,
+            tx_tool: str,
+        ) -> list[dict[str, Any]]:
+            prov = (
+                (10.2, "f", 2),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": f"sp-{hook_tool}",
+                    "status": "OK",
+                    "attributes": json.dumps({
+                        "tool_name": hook_tool,
+                        "step_index": 2,
+                        "transcript_pending": True,
+                        "source": "hook",
+                    }),
+                    "content": json.dumps({"tool": hook_tool}),
+                },
+            )
+            tx = (
+                (10.1, "f", 3),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": f"tx-{tx_tool}",
+                    "status": "OK",
+                    "attributes": json.dumps({
+                        "tool_name": tx_tool,
+                        "step_type": tx_step_type,
+                        "step_index": 2,
+                        "source": "transcript",
+                    }),
+                    "content": json.dumps({"tool": tx_tool, "result": "ok"}),
+                },
+            )
+            out = ti._timeline([begin, prov, tx])
+            return [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+
+        for hook_tool, tx_step_type, tx_tool in (
+            ("grep_search", "CODE_SEARCH", "code_search"),
+            ("code_search", "GREP_SEARCH", "grep_search"),
+            ("mcp_query", "CALL_MCP_TOOL", "call_mcp_tool"),
+            ("write_file", "WRITE_TO_FILE", "write_to_file"),
+        ):
+            with self.subTest(alias=(hook_tool, tx_step_type, tx_tool)):
+                comps = _pair(hook_tool, tx_step_type, tx_tool)
+                self.assertEqual(len(comps), 1)
+                self.assertEqual(comps[0]["span_id"], f"tx-{tx_tool}")
+
+        def _hc(
+            span_id: str,
+            tool_name: str,
+            start_at: float,
+            end_at: float,
+            seq: int,
+            earlier_end_at: float = 0.0,
+        ) -> Any:
+            return ti._HookCall(
+                inv="inv-1",
+                step=2,
+                span_id=span_id,
+                tool_name=tool_name,
+                tool_call_id="",
+                turn_start_at=100.0,
+                first_step=1,
+                prev_turn_at=0.0,
+                earlier_end_at=earlier_end_at,
+                started=True,
+                start_key=(start_at, seq),
+                end_key=(end_at, seq + 1),
+            )
+
+        idx_ca = ti._StepCallIndex([
+            _hc("sp1", "write_to_file", 101.0, 102.0, 0),
+            _hc("sp2", "code_action", 105.0, 106.0, 2, earlier_end_at=102.0),
+        ])
+        self.assertEqual(idx_ca.next_ats, [106.0, None])
+
+        idx_mcp = ti._StepCallIndex([
+            _hc("sp1", "custom_mcp", 101.0, 102.0, 0),
+            _hc("sp2", "mcp_tool", 105.0, 106.0, 2, earlier_end_at=102.0),
+        ])
+        self.assertEqual(idx_mcp.next_ats, [106.0, None])
+
+        idx_distinct_mcp = ti._StepCallIndex([
+            _hc("sp1", "mcp_alpha", 101.0, 102.0, 0),
+            _hc("sp2", "mcp_beta", 105.0, 106.0, 2),
+        ])
+        self.assertEqual(idx_distinct_mcp.next_ats, [None, None])
+
+        idx_distinct_ca = ti._StepCallIndex([
+            _hc("sp1", "write_file", 101.0, 102.0, 0),
+            _hc("sp2", "edit_file", 105.0, 106.0, 2),
+        ])
+        self.assertEqual(idx_distinct_ca.next_ats, [None, None])
+
+        # Full _timeline: consecutive write_to_file -> code_action at step 2;
+        # an unattributed ID-less CODE_ACTION transcript row after Call 2 matches
+        # Call 2 (preserving Call 1's provisional row) rather than stealing Call 1.
+        out = ti._timeline([
+            (
+                (100.0, "f", 1),
+                {
+                    "event_type": "INVOCATION_STARTING",
+                    "invocation_id": "inv-1",
+                    "span_id": "i1",
+                    "attributes": "{}",
+                    "content": "{}",
+                },
+            ),
+            (
+                (101.0, "f", 2),
+                {
+                    "event_type": "TOOL_STARTING",
+                    "invocation_id": "inv-1",
+                    "span_id": "sp-1",
+                    "attributes": json.dumps(
+                        {"tool_name": "write_to_file", "step_index": 2, "source": "hook"}
+                    ),
+                    "content": json.dumps({"tool": "write_to_file"}),
+                },
+            ),
+            (
+                (102.0, "f", 3),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": "sp-1",
+                    "status": "OK",
+                    "attributes": json.dumps({
+                        "tool_name": "write_to_file",
+                        "step_index": 2,
+                        "transcript_pending": True,
+                        "source": "hook",
+                    }),
+                    "content": json.dumps({"tool": "write_to_file", "result": "prov-1"}),
+                },
+            ),
+            (
+                (105.0, "f", 4),
+                {
+                    "event_type": "TOOL_STARTING",
+                    "invocation_id": "inv-1",
+                    "span_id": "sp-2",
+                    "attributes": json.dumps(
+                        {"tool_name": "code_action", "step_index": 2, "source": "hook"}
+                    ),
+                    "content": json.dumps({"tool": "code_action"}),
+                },
+            ),
+            (
+                (106.0, "f", 5),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": "sp-2",
+                    "status": "OK",
+                    "attributes": json.dumps({
+                        "tool_name": "code_action",
+                        "step_index": 2,
+                        "transcript_pending": True,
+                        "source": "hook",
+                    }),
+                    "content": json.dumps({"tool": "code_action", "result": "prov-2"}),
+                },
+            ),
+            (
+                (106.0, "f", 6),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "",
+                    "span_id": "tx-2",
+                    "status": "OK",
+                    "attributes": json.dumps({
+                        "tool_name": "code_action",
+                        "step_type": "CODE_ACTION",
+                        "step_index": 2,
+                        "source": "transcript",
+                    }),
+                    "content": json.dumps({"tool": "code_action", "result": "tx-2"}),
+                },
+            ),
+        ])
+        comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(
+            [
+                (
+                    r["span_id"],
+                    bool(json.loads(str(r["attributes"])).get("transcript_pending")),
+                    json.loads(str(r["content"])).get("result"),
+                )
+                for r in comps
+            ],
+            [("sp-1", True, "prov-1"), ("tx-2", False, "tx-2")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12445,6 +12445,7 @@ def handle_hook(
         eff_consumed_meta_inc: set[tuple[str, int]] = set()
         eff_sig_pm_inc = cfg.privacy_mode
         preview_cursor = 0
+        preview_max_step_idx: int | None = None
 
         def _preview_unconsumed(
             s_key_p: str,
@@ -12472,7 +12473,7 @@ def handle_hook(
           return out_p
 
         def _advance_batch_preview_to(upto_pos: int) -> None:
-          nonlocal preview_cursor
+          nonlocal preview_cursor, preview_max_step_idx
           while preview_cursor < upto_pos:
             prev_s = new_steps[preview_cursor]
             preview_cursor += 1
@@ -12483,12 +12484,23 @@ def handle_hook(
                 and prev_idx >= 0
             ):
               continue
+            prev_max_p = preview_max_step_idx
+            if preview_max_step_idx is None or prev_idx > preview_max_step_idx:
+              preview_max_step_idx = prev_idx
             prev_type = str(prev_s.get("type") or "").upper()
             prev_is_tool = transcript_mod.step_is_tool_step(prev_s)
             s_key_p = str(prev_idx)
             if prev_type == "PLANNER_RESPONSE":
               if prev_idx in eff_turn_planner_steps_inc:
-                continue
+                slots_chk = transcript_mod._extract_planner_slots(prev_s)
+                existing_chk = eff_planner_inc.get(s_key_p)
+                slots_changed_p = (
+                    existing_chk != slots_chk
+                    if isinstance(existing_chk, list)
+                    else bool(slots_chk)
+                )
+                if not slots_changed_p:
+                  continue
             elif prev_type == "USER_INPUT":
               if prev_idx in eff_emitted_steps_inc:
                 u_text_p = transcript_mod.extract_user_request_text(
@@ -12497,10 +12509,17 @@ def handle_hook(
                 u_hash_p = (
                     transcript_mod.user_input_hash(u_text_p) if u_text_p else ""
                 )
-                if u_hash_p and (
-                    u_hash_p in pending_hook_user_hashes
-                    or u_hash_p in transcript_emitted_user_hashes
-                    or u_hash_p in prior_tx_user_hashes
+                rewound_p = bool(
+                    prev_max_p is not None and prev_idx <= prev_max_p
+                )
+                if (
+                    not rewound_p
+                    and u_hash_p
+                    and (
+                        u_hash_p in pending_hook_user_hashes
+                        or u_hash_p in transcript_emitted_user_hashes
+                        or u_hash_p in prior_tx_user_hashes
+                    )
                 ):
                   continue
             elif prev_idx in eff_emitted_steps_inc:
@@ -12611,30 +12630,24 @@ def handle_hook(
               prev_meta: Mapping[str, Any] | None = None
               prev_matched_slot = ""
               prev_matched_idx: int | None = None
-              id_matching_p = (
-                  [
-                      (c_idx, cand)
-                      for c_idx, cand in unconsumed_p
-                      if str(cand.get("tool_call_id") or "") == prev_cid
-                  ]
-                  if prev_cid and unconsumed_p
-                  else []
-              )
-              if len(id_matching_p) == 1:
-                c_idx, cand = id_matching_p[0]
-                c_ok, c_slot = transcript_mod.step_matches_tool_meta(
-                    prev_s,
-                    cand,
-                    trace_id=trace_id,
-                    planner_tool_calls=eff_planner_inc,
-                    emitted_tool_steps=eff_emitted_inc,
-                    used_planner_slots=eff_used_inc,
-                    explicit_used_planner_slots=eff_explicit_used_inc,
-                )
-                if c_ok:
-                  prev_meta = cand
-                  prev_matched_slot = c_slot
-                  prev_matched_idx = c_idx
+              matched_id_p: list[tuple[int, Mapping[str, Any], str]] = []
+              if prev_cid and unconsumed_p:
+                for c_idx, cand in unconsumed_p:
+                  if str(cand.get("tool_call_id") or "") != prev_cid:
+                    continue
+                  c_ok, c_slot = transcript_mod.step_matches_tool_meta(
+                      prev_s,
+                      cand,
+                      trace_id=trace_id,
+                      planner_tool_calls=eff_planner_inc,
+                      emitted_tool_steps=eff_emitted_inc,
+                      used_planner_slots=eff_used_inc,
+                      explicit_used_planner_slots=eff_explicit_used_inc,
+                  )
+                  if c_ok:
+                    matched_id_p.append((c_idx, cand, c_slot))
+              if len(matched_id_p) == 1:
+                prev_matched_idx, prev_meta, prev_matched_slot = matched_id_p[0]
               if prev_meta is None and unconsumed_p:
                 prev_err_s = str(prev_s.get("error") or "")
                 prev_status_s = str(prev_s.get("status") or "").upper()
@@ -12645,19 +12658,25 @@ def handle_hook(
                 scored_p: list[
                     tuple[tuple[int, int, int, int, int], int, Mapping[str, Any], str]
                 ] = []
-                candidates_to_score_p = id_matching_p or unconsumed_p
-                for c_idx, cand in candidates_to_score_p:
-                  c_ok, c_slot = transcript_mod.step_matches_tool_meta(
-                      prev_s,
-                      cand,
-                      trace_id=trace_id,
-                      planner_tool_calls=eff_planner_inc,
-                      emitted_tool_steps=eff_emitted_inc,
-                      used_planner_slots=eff_used_inc,
-                      explicit_used_planner_slots=eff_explicit_used_inc,
-                  )
-                  if not c_ok:
-                    continue
+                if matched_id_p:
+                  matched_p_to_score = matched_id_p
+                else:
+                  matched_p_to_score = []
+                  for c_idx, cand in unconsumed_p:
+                    if prev_cid and str(cand.get("tool_call_id") or "") == prev_cid:
+                      continue
+                    c_ok, c_slot = transcript_mod.step_matches_tool_meta(
+                        prev_s,
+                        cand,
+                        trace_id=trace_id,
+                        planner_tool_calls=eff_planner_inc,
+                        emitted_tool_steps=eff_emitted_inc,
+                        used_planner_slots=eff_used_inc,
+                        explicit_used_planner_slots=eff_explicit_used_inc,
+                    )
+                    if c_ok:
+                      matched_p_to_score.append((c_idx, cand, c_slot))
+                for c_idx, cand, c_slot in matched_p_to_score:
                   cand_ended = (
                       1
                       if (

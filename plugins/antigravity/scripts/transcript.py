@@ -87,6 +87,10 @@ _LIST_DIR_TOOL_NAMES = frozenset({
     "list_dir",
     "list_directory",
 })
+_WRITE_FILE_TOOL_NAMES = frozenset({
+    "write_file",
+    "write_to_file",
+})
 _CODE_ACTION_TOOL_NAMES = frozenset({
     "code_action",
     "write_to_file",
@@ -94,6 +98,10 @@ _CODE_ACTION_TOOL_NAMES = frozenset({
     "edit_file",
     "replace_file_content",
     "multi_replace_file_content",
+})
+_MCP_GENERIC_TOOL_NAMES = frozenset({
+    "mcp_tool",
+    "call_mcp_tool",
 })
 _MCP_TOOL_NAMES = frozenset({
     "mcp_tool",
@@ -673,7 +681,23 @@ def tool_compat_key(name: str) -> str:
     return "list_dir"
   if raw in _SEARCH_CODE_TOOL_NAMES:
     return "grep_search"
+  if raw in _WRITE_FILE_TOOL_NAMES:
+    return "write_file"
+  if raw in _MCP_GENERIC_TOOL_NAMES:
+    return "mcp_tool"
   return raw
+
+
+def tool_compat_family(name: str) -> str:
+  """Returns the canonical compatibility family key for umbrella bucketing."""
+  tk = tool_compat_key(name)
+  if not tk:
+    return ""
+  if tk in _CODE_ACTION_TOOL_NAMES:
+    return "code_action"
+  if tk in _MCP_TOOL_NAMES or _mcp_family_compatible(tk):
+    return "mcp_tool"
+  return tk
 
 
 def _mcp_family_compatible(other_raw: str) -> bool:
@@ -720,12 +744,16 @@ def _tool_names_compatible(
     return True
   if al in _LIST_DIR_TOOL_NAMES and bl in _LIST_DIR_TOOL_NAMES:
     return True
+  if al in _SEARCH_CODE_TOOL_NAMES and bl in _SEARCH_CODE_TOOL_NAMES:
+    return True
+  if al in _WRITE_FILE_TOOL_NAMES and bl in _WRITE_FILE_TOOL_NAMES:
+    return True
   if (al == "code_action" and bl in _CODE_ACTION_TOOL_NAMES) or (
       bl == "code_action" and al in _CODE_ACTION_TOOL_NAMES
   ):
     return True
-  if (al == "mcp_tool" and _mcp_family_compatible(bl)) or (
-      bl == "mcp_tool" and _mcp_family_compatible(al)
+  if (al in _MCP_GENERIC_TOOL_NAMES and _mcp_family_compatible(bl)) or (
+      bl in _MCP_GENERIC_TOOL_NAMES and _mcp_family_compatible(al)
   ):
     return True
   if (
@@ -1788,6 +1816,12 @@ def steps_to_rows(
       for rk in eff_planner_calls
       if isinstance(rk, str) and rk.isascii() and rk.isdigit() and len(rk) <= 19
   }
+  batch_max_step_idx: int | None = None
+
+  def _note_batch_step_idx(idx: int) -> None:
+    nonlocal batch_max_step_idx
+    if batch_max_step_idx is None or idx > batch_max_step_idx:
+      batch_max_step_idx = idx
 
   def _prune_planner_tracking_from(idx: int) -> None:
     reused_epoch = idx in eff_emitted_tools
@@ -1965,6 +1999,9 @@ def steps_to_rows(
   ) -> dict[str, Any] | None:
     step_idx = step.get("step_index")
     has_int_idx = isinstance(step_idx, int) and not isinstance(step_idx, bool)
+    prev_batch_max = batch_max_step_idx
+    if has_int_idx and step_idx >= 0:
+      _do(_note_batch_step_idx, step_idx)
     stype = str(step.get("type") or "").upper()
     allow_tool_reuse = False
     if has_int_idx and emitted_steps is not None and step_idx in emitted_steps:
@@ -1988,19 +2025,31 @@ def steps_to_rows(
                 )
             )
         )
-        if not seen_u:
+        rewound = bool(
+            step_idx >= 0
+            and prev_batch_max is not None
+            and step_idx <= prev_batch_max
+        )
+        if not seen_u or rewound:
           _do(planner_tool_queue.clear)
           _do(_reset_planner_on_user_input, step_idx)
         return None
       if stype == "PLANNER_RESPONSE":
-        if step_idx >= 0 and step_idx not in turn_planner_steps:
+        if step_idx >= 0:
           reused_slots = _extract_planner_slots(step)
-          _do(planner_tool_queue.clear)
-          _do(_record_planner_slots, step_idx, reused_slots)
-          for slot_r in reused_slots:
-            if slot_r.get("name"):
-              _do(planner_tool_queue.append, slot_r["name"])
-          _do(turn_planner_steps.add, step_idx)
+          existing_slots = eff_planner_calls.get(str(step_idx))
+          slots_changed = (
+              existing_slots != reused_slots
+              if isinstance(existing_slots, list)
+              else bool(reused_slots)
+          )
+          if step_idx not in turn_planner_steps or slots_changed:
+            _do(planner_tool_queue.clear)
+            _do(_record_planner_slots, step_idx, reused_slots)
+            for slot_r in reused_slots:
+              if slot_r.get("name"):
+                _do(planner_tool_queue.append, slot_r["name"])
+            _do(turn_planner_steps.add, step_idx)
         return None
       if step_is_tool_step(step):
         prev_sig = eff_emitted_sigs.get(str(step_idx))
@@ -2392,41 +2441,11 @@ def steps_to_rows(
       meta: Mapping[str, Any] | None = None
       matched_slot_name = ""
       matched_cand_idx: int | None = None
-      id_matching_candidates = (
-          [
-              (cand_idx, cand)
-              for cand_idx, cand in unconsumed_candidates
-              if str(cand.get("tool_call_id") or "") == step_call_id
-          ]
-          if step_call_id and unconsumed_candidates
-          else []
-      )
-      if len(id_matching_candidates) == 1:
-        cand_idx, cand = id_matching_candidates[0]
-        c_ok, c_slot = step_matches_tool_meta(
-            step,
-            cand,
-            trace_id=t_id,
-            planner_tool_calls=eff_planner_calls,
-            emitted_tool_steps=eff_emitted_tools,
-            used_planner_slots=eff_used_slots,
-            explicit_used_planner_slots=eff_explicit_used_slots,
-        )
-        if c_ok:
-          meta = cand
-          matched_slot_name = c_slot
-          matched_cand_idx = cand_idx
-      if meta is None and unconsumed_candidates:
-        step_err_s = str(step.get("error") or "")
-        step_status_s = str(step.get("status") or "").upper()
-        step_completed_s = (
-            step_status_s in ("DONE", "ERROR", "INVALID") or not step_status_s
-        )
-        scored_meta_cands: list[
-            tuple[tuple[int, int, int, int, int], int, Mapping[str, Any], str]
-        ] = []
-        candidates_to_score = id_matching_candidates or unconsumed_candidates
-        for cand_idx, cand in candidates_to_score:
+      matched_id_candidates: list[tuple[int, Mapping[str, Any], str]] = []
+      if step_call_id and unconsumed_candidates:
+        for cand_idx, cand in unconsumed_candidates:
+          if str(cand.get("tool_call_id") or "") != step_call_id:
+            continue
           c_ok, c_slot = step_matches_tool_meta(
               step,
               cand,
@@ -2436,8 +2455,38 @@ def steps_to_rows(
               used_planner_slots=eff_used_slots,
               explicit_used_planner_slots=eff_explicit_used_slots,
           )
-          if not c_ok:
-            continue
+          if c_ok:
+            matched_id_candidates.append((cand_idx, cand, c_slot))
+      if len(matched_id_candidates) == 1:
+        matched_cand_idx, meta, matched_slot_name = matched_id_candidates[0]
+      if meta is None and unconsumed_candidates:
+        step_err_s = str(step.get("error") or "")
+        step_status_s = str(step.get("status") or "").upper()
+        step_completed_s = (
+            step_status_s in ("DONE", "ERROR", "INVALID") or not step_status_s
+        )
+        scored_meta_cands: list[
+            tuple[tuple[int, int, int, int, int], int, Mapping[str, Any], str]
+        ] = []
+        if matched_id_candidates:
+          matched_to_score = matched_id_candidates
+        else:
+          matched_to_score = []
+          for cand_idx, cand in unconsumed_candidates:
+            if step_call_id and str(cand.get("tool_call_id") or "") == step_call_id:
+              continue
+            c_ok, c_slot = step_matches_tool_meta(
+                step,
+                cand,
+                trace_id=t_id,
+                planner_tool_calls=eff_planner_calls,
+                emitted_tool_steps=eff_emitted_tools,
+                used_planner_slots=eff_used_slots,
+                explicit_used_planner_slots=eff_explicit_used_slots,
+            )
+            if c_ok:
+              matched_to_score.append((cand_idx, cand, c_slot))
+        for cand_idx, cand, c_slot in matched_to_score:
           cand_ended = (
               1
               if (
