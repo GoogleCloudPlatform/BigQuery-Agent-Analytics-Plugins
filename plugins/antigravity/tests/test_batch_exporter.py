@@ -28851,6 +28851,334 @@ class ChangedContentTest(_ExporterTestBase):
         self.assertEqual(res.delegate, (f1, f2))
         self.assertTrue(f3.exists())
 
+    def test_join_watermark_conflict_and_absent_after_job_fail_open(self) -> None:
+        """Missing/evicted or conflicting projected_after_job_id fails open on replay."""
+        for variant in ("absent", "empty", "evicted"):
+            with self.subTest(variant=variant):
+                self._fresh()
+                row_ok = _row(
+                    "ev-wm-open",
+                    status="OK",
+                    content=json.dumps({"text": "ok"}),
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                )
+                self._envelope(f"20261231T121001Z-w1-b000-{'1' * 16}.json", [row_ok])
+                self.assertEqual(self._run(force=True), _DONE)
+                dest = _extract({"destination": dict(_DESTINATION)}, self.cfg)
+                rid = batch_exporter._row_ids(dest, [row_ok], batch_exporter._lines([row_ok]))[0]
+                extra: dict[str, Any] = {
+                    "projected_co_pending_ids": [rid],
+                    "replayed_from": "dl-prior.json",
+                }
+                if variant == "empty":
+                    extra["projected_after_job_id"] = ""
+                elif variant == "evicted":
+                    extra["projected_after_job_id"] = "job_evicted_999"
+                self._envelope("replay-wm-open.json", [row_ok], **extra)
+                self.stats.clear()
+                self._until_quiet(force=True)
+                self.assertEqual(self.stats.get("rows_already_loaded", 0), 0)
+                with self.server.lock:
+                    self.assertEqual([r["status"] for r in self.server.table], ["OK", "OK"])
+
+        with self.subTest(variant="join_conflict"):
+            self._fresh()
+            ev1_ok = _row(
+                "ev-jm-1",
+                status="OK",
+                content=json.dumps({"text": "t1"}),
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            ev2_ok = _row(
+                "ev-jm-2",
+                status="OK",
+                content=json.dumps({"text": "t2"}),
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            ev2_err = _row(
+                "ev-jm-2",
+                status="ERROR",
+                content=json.dumps({"text": "t2"}),
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            self._envelope(f"20261231T121101Z-j0-b000-{'1' * 16}.json", [ev1_ok, ev2_ok])
+            self.assertEqual(self._run(force=True), _DONE)
+            job0 = self._record()["batches"][-1]["job_id"]
+            self._envelope(f"20261231T121102Z-j1-b000-{'2' * 16}.json", [ev2_err])
+            self.assertEqual(self._run(force=True), _DONE)
+            self._envelope(f"20261231T121103Z-j2-b000-{'3' * 16}.json", [ev2_ok])
+            self.assertEqual(self._run(force=True), _DONE)
+            job2 = self._record()["batches"][-1]["job_id"]
+
+            dest = _extract({"destination": dict(_DESTINATION)}, self.cfg)
+            rid1 = batch_exporter._row_ids(dest, [ev1_ok], batch_exporter._lines([ev1_ok]))[0]
+            rid2 = batch_exporter._row_ids(dest, [ev2_ok], batch_exporter._lines([ev2_ok]))[0]
+            m = {
+                "job_id": "job_unc_join_wm",
+                "state": "uncertain",
+                "job_project": _DESTINATION["project"],
+                "location": _DESTINATION["location"],
+                "destination": dict(_DESTINATION),
+                "created_at": self.clock.now(),
+            }
+            entry = {
+                "name": "mixed_join_wm.json",
+                "rows_sha256": "b" * 64,
+                "rows": 2,
+                "row_ids": rid1 + rid2,
+                "copied": rid1,
+            }
+            held_base = self._envelope_dict(
+                [ev1_ok],
+                projected_co_pending_ids=[rid1],
+                projected_after_job_id=job0,
+            )
+            source_ev2 = self._envelope_dict(
+                [],
+                projected_co_pending_ids=[rid2],
+                projected_after_job_id=job2,
+            )
+            source_ev2.pop("rows", None)
+            ev2_line = batch_exporter._lines([ev2_ok])[0]
+            run = batch_exporter._Run(
+                [],
+                self.dest,
+                self.cfg,
+                self.client,
+                enabled=True,
+                extract_destination=_extract,
+                deadline=self.clock.monotonic() + 600.0,
+                max_retry_age_s=0.0,
+                stats=self.stats,
+                force=True,
+                ignore_backoff=False,
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+                sleep=self.clock.sleep,
+                new_seal_id=self._new_seal,
+            )
+            run._join(
+                m,
+                entry,
+                "uncertain",
+                ({"name": "mixed_join_wm.json"}, held_base),
+                {rid2: [(ev2_ok, ev2_line, source_ev2)]},
+            )
+            dl_dir = spool.dead_letter_dir(self.dest)
+            spool.ensure_secure_dir(dl_dir, root_boundary=self.dest)
+            for uf in self._uncertain_files():
+                os.replace(uf, dl_dir / uf.name)
+            spool.replay_dead_letters(self.dest)
+            self.stats.clear()
+            self._until_quiet(force=True)
+            with self.server.lock:
+                ev2_statuses = [r["status"] for r in self.server.table if r["event_id"] == "ev-jm-2"]
+            self.assertEqual(ev2_statuses, ["OK", "ERROR", "OK", "OK"])
+
+    def test_pending_delegate_does_not_overtake_deferred_loadable_envelope(self) -> None:
+        """Staged delegates wait behind earlier deferred loadable files and strip loaded retries."""
+        for mode in ("content_parts", "attempts1"):
+            with self.subTest(mode=mode):
+                self._fresh()
+                r1 = _row("ev-ord", status="PENDING", content=json.dumps({"text": "v1"}))
+                r2 = _row("ev-ord", status="ERROR", content=json.dumps({"text": "v2"}))
+                if mode == "content_parts":
+                    r3 = _row(
+                        "ev-ord",
+                        status="OK",
+                        content=json.dumps({"text": "v3"}),
+                        content_parts=[{"mime_type": "text/plain", "text": "v3"}],
+                    )
+                    extra3: dict[str, Any] = {}
+                else:
+                    r3 = _row("ev-ord", status="OK", content=json.dumps({"text": "v3"}))
+                    extra3 = {"attempts": 1}
+                self._envelope(f"20261231T122001Z-o1-b000-{'1' * 16}.json", [r1])
+                self._envelope(f"20261231T122002Z-o2-b000-{'2' * 16}.json", [r2])
+                self._envelope(f"20261231T122003Z-o3-b000-{'3' * 16}.json", [r3], **extra3)
+                delivered: list[dict[str, Any]] = []
+                for _ in range(8):
+                    if not self._pending():
+                        break
+                    dec = self._run(force=True)
+                    with self.server.lock:
+                        while len(delivered) < len(self.server.table):
+                            delivered.append(self.server.table[len(delivered)])
+                    for p in dec.delegate:
+                        if not p.exists():
+                            continue
+                        snap = batch_exporter.screen_envelope_for_streaming(
+                            p,
+                            self.dest,
+                            self.cfg,
+                            extract_destination=_extract,
+                            stats=self.stats,
+                            now=self.clock.now,
+                            monotonic=self.clock.monotonic,
+                        )
+                        if snap.action == "send":
+                            live = snap.path or p
+                            env = snap.envelope or json.loads(live.read_bytes())
+                            for row in env["rows"]:
+                                with self.server.lock:
+                                    self.server.table.append(row)
+                                delivered.append(row)
+                            live.unlink()
+                self.assertEqual([r["status"] for r in delivered], ["PENDING", "ERROR", "OK"])
+
+        with self.subTest(mode="already_loaded_attempt1_before_new_batch"):
+            self._fresh()
+            r_meta = _row(
+                "ev-ord-loaded",
+                status="OK",
+                content=None,
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            r_dup = _row(
+                "ev-ord-loaded",
+                status="OK",
+                content=json.dumps({"text": "dup"}),
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            r_next = _row(
+                "ev-ord-loaded",
+                status="CANCELED",
+                content=json.dumps({"text": "next"}),
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                content_parts=[{"mime_type": "text/plain", "text": "next"}],
+            )
+            self._envelope(f"20261231T122101Z-a1-b000-{'1' * 16}.json", [r_meta])
+            self.assertEqual(self._run(force=True), _DONE)
+            f_dup = self._envelope(
+                f"20261231T122102Z-a2-b000-{'2' * 16}.json", [r_dup], attempts=1
+            )
+            self._envelope(f"20261231T122103Z-a3-b000-{'3' * 16}.json", [r_next])
+            dec = self._run(force=True)
+            self.assertEqual(dec.delegate, ())
+            self.assertFalse(f_dup.exists())
+            with self.server.lock:
+                self.assertEqual([r["status"] for r in self.server.table], ["OK", "CANCELED"])
+
+    def test_streamed_revision_supersedes_loaded_digest_and_preserves_uncertain_revert(
+        self,
+    ) -> None:
+        """A streamed intermediate revision invalidates prior loaded_latest_digests across modes."""
+        with self.subTest(case="cross_mode_batch_stream_batch"):
+            self._fresh()
+            r_ok = _row(
+                "ev-xmode",
+                status="OK",
+                content=json.dumps({"text": "same"}),
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            r_err = _row(
+                "ev-xmode",
+                status="ERROR",
+                content=json.dumps({"text": "err"}),
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                content_parts=[{"mime_type": "text/plain", "text": "err"}],
+            )
+            self._envelope(f"20261231T123001Z-u1-b000-{'1' * 16}.json", [r_ok])
+            self.assertEqual(self._run(force=True), _DONE)
+            f_u2 = self._envelope(f"20261231T123002Z-u2-b000-{'2' * 16}.json", [r_err])
+            dec = self._run(force=True)
+            self.assertEqual(dec.delegate, (f_u2,))
+            snap = batch_exporter.screen_envelope_for_streaming(
+                f_u2,
+                self.dest,
+                self.cfg,
+                extract_destination=_extract,
+                stats=self.stats,
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+            )
+            self.assertEqual(snap.action, "send")
+            with self.server.lock:
+                self.server.table.extend((snap.envelope or json.loads(f_u2.read_bytes()))["rows"])
+            f_u2.unlink()
+            self._envelope(f"20261231T123003Z-u3-b000-{'3' * 16}.json", [r_ok])
+            self.stats.clear()
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(self.stats.get("rows_already_loaded", 0), 0)
+            with self.server.lock:
+                self.assertEqual([r["status"] for r in self.server.table], ["OK", "ERROR", "OK"])
+
+        with self.subTest(case="uncertain_revert_after_streamed_revision"):
+            self._fresh()
+            r_pend = _row(
+                "ev-xmode-unc",
+                status="PENDING",
+                content=None,
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            r_ok = _row(
+                "ev-xmode-unc",
+                status="OK",
+                content=json.dumps({"text": "ok"}),
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            r_err = _row(
+                "ev-xmode-unc",
+                status="ERROR",
+                content=json.dumps({"text": "err"}),
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            r_can = _row(
+                "ev-xmode-unc",
+                status="CANCELED",
+                content=json.dumps({"text": "can"}),
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            self._envelope(f"20261231T123100Z-v0-b000-{'0' * 16}.json", [r_pend])
+            self.assertEqual(self._run(force=True), _DONE)
+            self._envelope(f"20261231T123101Z-v1-b000-{'1' * 16}.json", [r_ok])
+            f_v2 = self._envelope(
+                f"20261231T123102Z-v2-b000-{'2' * 16}.json", [r_err], attempts=1
+            )
+            self._envelope(f"20261231T123103Z-v3-b000-{'3' * 16}.json", [r_ok])
+            dec1 = self._run(force=True)
+            self.assertEqual(dec1.delegate, (f_v2,))
+            snap = batch_exporter.screen_envelope_for_streaming(
+                f_v2,
+                self.dest,
+                self.cfg,
+                extract_destination=_extract,
+                stats=self.stats,
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+            )
+            self.assertEqual(snap.action, "send")
+            with self.server.lock:
+                self.server.table.extend((snap.envelope or json.loads(f_v2.read_bytes()))["rows"])
+            f_v2.unlink()
+
+            self.server.reply_done = False
+            self.server.faults["upload"].append(_UNAVAILABLE)
+            self.server.faults["job"].extend([_UNAVAILABLE] * 20)
+            for _ in range(8):
+                self._run(force=True, max_retry_age_s=1500)
+                self.clock.advance(400.0)
+                if self._uncertain_files():
+                    break
+            self.server.faults.clear()
+            self.server.reply_done = True
+
+            self._envelope(f"20261231T123103Z-v3-b001-{'4' * 16}.json", [r_ok])
+            self._envelope(f"20261231T123104Z-v4-b000-{'5' * 16}.json", [r_can])
+            self.stats.clear()
+            self._until_quiet(force=True)
+            self.assertEqual(self.stats.get("rows_already_loaded", 0), 0)
+            with self.server.lock:
+                self.assertEqual(
+                    [r["status"] for r in self.server.table], ["PENDING", "OK", "ERROR"]
+                )
+            unc_statuses = [
+                r["status"]
+                for uf in self._uncertain_files()
+                for r in json.loads(uf.read_bytes())["rows"]
+            ]
+            self.assertEqual(sorted(unc_statuses), ["CANCELED", "OK"])
+
 
 if __name__ == "__main__":
     unittest.main()
