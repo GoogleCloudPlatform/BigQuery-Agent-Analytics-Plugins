@@ -21758,6 +21758,7 @@ _CLI_WRAPPER_ENTRYPOINTS = frozenset((
     "timeout",
     "zsh",
 ))
+_MYSQL_ADMIN_TOOLS = frozenset(("mysqladmin", "mariadb-admin"))
 _CLI_REDACTED_TAIL_RE = re.compile(r"\[REDACTED(?::[^\]\r\n]{0,64})?\]\Z")
 # Flags whose value is the next word, so that word is no command: a user or a
 # host after `sudo` and the like, and any value of docker, ssh, and sshpass.
@@ -21784,6 +21785,14 @@ _SSH_VALUE_FLAG_RE = re.compile(
 _SSH_PASS_VALUE_FLAG_RE = re.compile(
     rf"{_SSH_VALUE_FLAG_RE.pattern}|--[^=\s]+"
 )
+_MYSQL_BLOCK_FLAG_RE = re.compile(
+    r"-[ABCEfNnqstvX]*[DePoSr]|--(?:database|defaults-(?:extra-)?file"
+    r"|defaults-group-suffix|execute|init-file|port|protocol|result-file"
+    r"|socket|ssl-(?:ca|capath|cert|cipher|key|mode)|tables?)|--[^=\s]+=.+"
+)
+# Distinct from _ANY_FLAG_RE so `--entrypoint=mysql` keeps value flags blocking
+# without letting unknown flags swallow a trailing command.
+_MYSQL_ENTRYPOINT_FLAG_RE = re.compile(r"-[\s\S]*")
 _VALUE_FLAG_RES: dict[str, re.Pattern[str]] = {
     "docker": _DOCKER_VALUE_FLAG_RE,
     "docker-compose": _DOCKER_VALUE_FLAG_RE,
@@ -21862,9 +21871,9 @@ class _CliString:
     # `--entrypoint` replaces the earlier one cleanly.
     self.ep_base: tuple[tuple[re.Pattern[str], ...], bool] | None = None
     # What the next word is after docker or ssh: a "subcommand", an "image", an
-    # "entrypoint", an "entrypoint_target", a "wrapper_image", an
-    # "overridden_image", a "target" (a host or a container), or a "port" /
-    # "ssh_target" (ssh under sshpass).
+    # "image_cmd" (command right after a known image), an "entrypoint", an
+    # "entrypoint_target", a "wrapper_image", an "overridden_image", a "target"
+    # (a host or a container), or a "port" / "ssh_target" (ssh under sshpass).
     self.want = ""
 
   def take_args(self) -> None:
@@ -21875,6 +21884,20 @@ class _CliString:
   def add_flag(self, flag_re: re.Pattern[str]) -> None:
     self.args_only = True
     self.flags = (flag_re, *(f for f in self.flags if f is not flag_re))
+
+
+def _cli_bin_leaf(word: str) -> str:
+  """Returns the command leaf if ``word`` is bare or under a ``bin`` dir."""
+  sep = max(word.rfind("/"), word.rfind("\\"))
+  if sep != -1:
+    prefix = word[: sep + 1]
+    if not (
+        prefix.endswith("bin/")
+        or (prefix.endswith("\\") and prefix.rstrip("\\").endswith("bin"))
+    ):
+      return ""
+    word = word[sep + 1 :]
+  return word.removesuffix(".exe")
 
 
 def _collect_short_flag_spans(
@@ -21974,10 +21997,12 @@ def _collect_short_flag_spans(
       if ch == "]" and extra_sq > 0:
         stem_end -= 1
         extra_sq -= 1
+        stripped_punct = False
         continue
       if ch == "}" and extra_br > 0:
         stem_end -= 1
         extra_br -= 1
+        stripped_punct = False
         continue
       if not stripped_punct:
         if text.endswith("...", start, stem_end):
@@ -22080,6 +22105,8 @@ def _collect_short_flag_spans(
     if is_flag:
       line.args_only = line.saw_flag = True
       line.is_value = line.blocks_cmd = False
+      if line.want == "image_cmd":
+        line.want = ""
       if ends_phrase:
         _note_phrase_end(line)
       return
@@ -22113,15 +22140,34 @@ def _collect_short_flag_spans(
     ):
       line.args_only = line.saw_flag = True
       _apply_entrypoint(line, word[len("--entrypoint=") :])
+      if ends_phrase:
+        line.want = ""
+        _note_phrase_end(line)
       return
     if word.startswith("-"):
       line.args_only = line.saw_flag = True
+      if line.want == "image_cmd" or (
+          ends_phrase
+          and (
+              line.want == "subcommand"
+              or (line.want in _CLI_IMAGE_WANTS and "=" not in word)
+          )
+      ):
+        line.want = ""
       line.is_value = (
           not ends_phrase and line.value_flag_re.fullmatch(word) is not None
       )
       if line.value_flag_re is _SSH_PASS_VALUE_FLAG_RE:
         line.blocks_cmd = line.is_value and (
             _SSH_VALUE_FLAG_RE.fullmatch(word) is not None
+            or _NAME_VALUE_FLAG_RE.fullmatch(word) is not None
+        )
+      elif line.value_flag_re is _MYSQL_ENTRYPOINT_FLAG_RE:
+        line.blocks_cmd = line.is_value and (
+            (
+                not line.after_phrase
+                and _MYSQL_BLOCK_FLAG_RE.fullmatch(word) is not None
+            )
             or _NAME_VALUE_FLAG_RE.fullmatch(word) is not None
         )
       else:
@@ -22133,7 +22179,7 @@ def _collect_short_flag_spans(
       return
     was_value, line.is_value = line.is_value, False
     blocks_cmd, line.blocks_cmd = line.blocks_cmd, False
-    if blocks_cmd:
+    if blocks_cmd or (was_value and _CLI_JSON_SIGN_RE.match(word) is not None):
       return
     # The name may follow a comment sign or the like (`#mysql -pPW`).
     word = word.lstrip("#@*!%+{[,:}]\"'")
@@ -22159,6 +22205,8 @@ def _collect_short_flag_spans(
           line.new_command()
         else:
           line.take_args()
+          if ends_phrase:
+            _note_phrase_end(line)
         return
     if want in ("port", "ssh_target"):
       line.value_flag_re = _NAME_VALUE_FLAG_RE
@@ -22169,7 +22217,17 @@ def _collect_short_flag_spans(
       return
     if want == "entrypoint":
       _apply_entrypoint(line, word)
+      if ends_phrase:
+        line.want = ""
+        _note_phrase_end(line)
       return
+    if want == "image_cmd":
+      if _cli_bin_leaf(word) in _CLI_WRAPPER_ENTRYPOINTS:
+        line.in_args = False
+        line.in_wrapper = True
+        line.after_phrase = True
+        line.value_flag_re = _ANY_FLAG_RE
+        return
     if want in _CLI_IMAGE_WANTS:
       image_leaf = word.partition("@")[0].rsplit("/", 1)[-1].partition(":")[0]
       name_m = _CLI_NAME_RE.fullmatch(image_leaf)
@@ -22181,14 +22239,19 @@ def _collect_short_flag_spans(
       line.ep_base = None
       if want == "entrypoint_target":
         line.take_args()
-        if (
-            flag_re is _MYSQL_PASSWORD_FLAG_RE
-            and line.flags
-            and line.flags[0] is _MYSQL_PASSWORD_FLAG_RE
-        ):
-          line.after_phrase = True
-      elif want == "image" and flag_re is not None:
+        if line.flags and line.flags[0] is _MYSQL_PASSWORD_FLAG_RE:
+          line.value_flag_re = _MYSQL_ENTRYPOINT_FLAG_RE
+      elif (
+          want == "image"
+          or (
+              want == "wrapper_image"
+              and not line.flags
+              and _CLI_NAME_RE.fullmatch(word) is not None
+          )
+      ) and flag_re is not None:
         line.take_args()
+        if not ends_phrase:
+          line.want = "image_cmd"
       elif flag_re is not None:
         line.value_flag_re = _ANY_FLAG_RE
         line.after_phrase = True
@@ -22206,6 +22269,14 @@ def _collect_short_flag_spans(
     if not line.in_args and not line.in_wrapper:
       line.flags = ()  # The command that sshpass runs starts here.
     if name_m is None:
+      if (
+          line.in_wrapper
+          and _MYSQL_PASSWORD_FLAG_RE in line.flags
+          and _cli_bin_leaf(word) in _MYSQL_ADMIN_TOOLS
+      ):
+        line.in_wrapper = False
+        line.in_args = True
+        line.after_phrase = False
       return
     if line.in_args or line.in_wrapper:
       # Only prose has a command here (`Use ssh to run mysql -pPW`).
@@ -22240,8 +22311,6 @@ def _collect_short_flag_spans(
             line.want = "port"
             line.value_flag_re = _SSH_PASS_VALUE_FLAG_RE
           return
-      elif flag_re is None and was_value:
-        return
     flags = () if line.in_wrapper else line.flags
     line.new_command()
     line.value_flag_re = _VALUE_FLAG_RES.get(name, _ANY_FLAG_RE)
