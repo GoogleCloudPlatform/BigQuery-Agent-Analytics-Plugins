@@ -1316,33 +1316,6 @@ def _diag_end_after_openers(
     return _diag_end_with_open_string(text, lo, end, opened, memo, is_flag=is_flag)
 
 
-_DIAG_B64_TAIL_RE = re.compile(
-    r"[^\s|&;()<>,'\"}\\\[\]]*"
-    r"(?:[\r\n|&;()<>,}\]]|\Z"
-    r"|[ \t]+(?:[\r\n|&;()<>,}\]#]|\Z|-(?:[A-Za-z0-9]|-)|[\w.-]{1,64}[=:]))"
-)
-_DIAG_B64_JSON_TAIL_RE = re.compile(
-    r"[^\s|&;()<>,'\"}\\\[\]]*"
-    r"(?:[\r\n|&;()<>,}\]]|\\+(?:[rn]|\"(?=[,}\]]|\Z))|\"(?=[,}\]]|\Z)|\Z"
-    r"|[ \t]+(?:[\r\n|&;()<>,}\]#]|\\+(?:[rn]|\"(?=[,}\]]|\Z))"
-    r"|\"(?=[,}\]]|\Z)|\Z|-(?:[A-Za-z0-9]|-)|[\w.-]{1,64}[=:]))"
-)
-_DIAG_B64_STRICT_TAIL_RE = re.compile(
-    r"[^\s|&;()<>,'\"}\\\[\]]*"
-    r"(?:[\r\n]|\Z|;(?=[ \t\r\n]|\Z)"
-    r"|[ \t]+(?:[\r\n]|\Z|&&|\|\||;|--|[\w.-]{1,64}[=:]))"
-)
-_DIAG_B64_STRICT_JSON_TAIL_RE = re.compile(
-    r"[^\s|&;()<>,'\"}\\\[\]]*"
-    r"(?:[\r\n]|\Z|;(?=[ \t\r\n]|\Z)|\\+(?:[rn]|\"(?=[,}\]]|\Z))|\"(?=[,}\]]|\Z)"
-    r"|[ \t]+(?:[\r\n]|\Z|&&|\|\||;|\\+(?:[rn]|\"(?=[,}\]]|\Z))"
-    r"|\"(?=[,}\]]|\Z)|--|[\w.-]{1,64}[=:]))"
-)
-_DIAG_B64_KEYED_SPACE_TAIL_RE = re.compile(r"[^\s|&;()<>,'\"}\\\[\]]*[ \t]+")
-_DIAG_B64_PUNCT_SEPS = frozenset("!$@")
-_DIAG_B64_PREFIX_STOP_CHARS = frozenset("'\"\\;|&,()[]{}<>`")
-
-
 def _diag_next_entry(
     text: str,
     lo: int,
@@ -1482,69 +1455,6 @@ def _diag_next_entry(
     end = _diag_gap_start(text, lo, end, False)
     if end == i or end <= lo and string_end == -1:
         return None
-    if (
-        not (secret and outer)
-        and text[key_end:key_pos] == "="
-        and end > lo
-        and (text[i - 1] in "+/" or text[i - 1] in _DIAG_B64_PUNCT_SEPS)
-        and all(
-            not ch.isspace() and ch not in _DIAG_B64_PREFIX_STOP_CHARS
-            for ch in text[lo:i]
-        )
-    ):
-        sep_ch = text[i - 1]
-        seg = text[i:key_end]
-        is_opaque = bool(seg) and (
-            seg[0] == "-" or any(ch.isdigit() for ch in seg)
-        )
-        if sep_ch in "+/" and not secret:
-            return None
-        if sep_ch in "+/" or is_opaque:
-            tail_stop = len(text) if (closed or string_end == -1) else string_end
-            use_json_tail = text[stop] != '"' or run > 0
-            if sep_ch in "+/" and is_opaque:
-                tail_re = (
-                    _DIAG_B64_JSON_TAIL_RE
-                    if use_json_tail
-                    else _DIAG_B64_TAIL_RE
-                )
-            else:
-                tail_re = (
-                    _DIAG_B64_STRICT_JSON_TAIL_RE
-                    if use_json_tail
-                    else _DIAG_B64_STRICT_TAIL_RE
-                )
-            if tail_re.match(text, stop + 1, tail_stop) is not None:
-                # Padded Base64/token values inside quotes (`'ab+cde0='xy`,
-                # `'ab+token='xy`) are not a new key=value entry.
-                return None
-            if (
-                sep_ch in "+/"
-                and is_opaque
-                and not (
-                    closed
-                    and _DIAG_AFTER_STRING_RE.match(text, string_end) is not None
-                )
-            ):
-                q_open = lo - 1 - _diag_leading_backslashes(text, lo - 1)
-                if (
-                    q_open > 0
-                    and (
-                        text[q_open - 1] in "=:"
-                        or (
-                            q_open > 1
-                            and text[q_open - 1] in " \t"
-                            and text[q_open - 2] in "=:"
-                        )
-                    )
-                    and _DIAG_B64_KEYED_SPACE_TAIL_RE.match(
-                        text, stop + 1, tail_stop
-                    )
-                    is not None
-                ):
-                    # Padded Base64/token values inside keyed quotes
-                    # (`k='ab+tok9='xy done`) are not a new key=value entry.
-                    return None
     if secret and not outer:
         # No string ends right before a word.
         fits = (
@@ -3608,7 +3518,7 @@ _DIAG_AFTER_PUNCT_STRAY_RE = re.compile(
     r"|[ \t]+(?:[\w.-]{1,64}[=:]|--)"
 )
 _DIAG_LIST_CHUNK_CLOSE_SEP_RE = re.compile(
-    r"[ \t]*(?:,[ \t]*(?:['\"\\\]})\r\n]|\Z)|[\]})](?:[\s\]}),;\\'\"]|\Z))"
+    r"(?:,[ \t]*(?:['\"\\\]})\r\n]|\Z)|[\]})](?:[\s\]}),;|&\\'\"]|\Z))"
 )
 
 
@@ -3616,9 +3526,9 @@ def _diag_continues_list_chunk(text: str, end: int, quote: str) -> bool:
     """True when `end` (right after a closed continuation chunk) is followed by
     a list separator or another implicitly-concatenated quoted fragment rather
     than a stray-quote command tail. This is sanitize._continues_list_chunk."""
-    if _DIAG_LIST_CHUNK_CLOSE_SEP_RE.match(text, end) is not None:
-        return True
     next_start = _DIAG_LINE_GAP_RE.match(text, end).end()
+    if _DIAG_LIST_CHUNK_CLOSE_SEP_RE.match(text, next_start) is not None:
+        return True
     next_q_at = _diag_backslashes_end(text, next_start)
     if next_q_at >= len(text) or text[next_q_at] not in ("'", '"'):
         return False
@@ -3769,7 +3679,16 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                 same_dq = first == '"' and next_q == '"' and next_run == first_run
                 ends_json = raw_ends_json and not (same_dq and next_start > end)
                 is_stray_quote = False
-                if not ends_json:
+                adj_empty_word = (
+                    next_start == end
+                    and next_q in ("'", '"')
+                    and (after_nq := _diag_backslashes_end(text, next_quote_at + 1))
+                    < len(text)
+                    and text[after_nq] == next_q
+                    and after_nq - (next_quote_at + 1) == next_run
+                    and _diag_is_word_char(text, after_nq + 1)
+                )
+                if not ends_json and not adj_empty_word:
                     if next_q == '"' and (opened & (next_run + 1)):
                         if not _diag_is_word_char(text, next_quote_at + 1):
                             if not same_dq:

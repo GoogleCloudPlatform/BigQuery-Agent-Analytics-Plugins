@@ -19435,33 +19435,6 @@ def _end_after_openers(
   )
 
 
-_B64_TAIL_RE = re.compile(
-    r"[^\s|&;()<>,'\"}\\\[\]]*"
-    r"(?:[\r\n|&;()<>,}\]]|\Z"
-    r"|[ \t]+(?:[\r\n|&;()<>,}\]#]|\Z|-(?:[A-Za-z0-9]|-)|[\w.-]{1,64}[=:]))"
-)
-_B64_JSON_TAIL_RE = re.compile(
-    r"[^\s|&;()<>,'\"}\\\[\]]*"
-    r"(?:[\r\n|&;()<>,}\]]|\\+(?:[rn]|\"(?=[,}\]]|\Z))|\"(?=[,}\]]|\Z)|\Z"
-    r"|[ \t]+(?:[\r\n|&;()<>,}\]#]|\\+(?:[rn]|\"(?=[,}\]]|\Z))"
-    r"|\"(?=[,}\]]|\Z)|\Z|-(?:[A-Za-z0-9]|-)|[\w.-]{1,64}[=:]))"
-)
-_B64_STRICT_TAIL_RE = re.compile(
-    r"[^\s|&;()<>,'\"}\\\[\]]*"
-    r"(?:[\r\n]|\Z|;(?=[ \t\r\n]|\Z)"
-    r"|[ \t]+(?:[\r\n]|\Z|&&|\|\||;|--|[\w.-]{1,64}[=:]))"
-)
-_B64_STRICT_JSON_TAIL_RE = re.compile(
-    r"[^\s|&;()<>,'\"}\\\[\]]*"
-    r"(?:[\r\n]|\Z|;(?=[ \t\r\n]|\Z)|\\+(?:[rn]|\"(?=[,}\]]|\Z))|\"(?=[,}\]]|\Z)"
-    r"|[ \t]+(?:[\r\n]|\Z|&&|\|\||;|\\+(?:[rn]|\"(?=[,}\]]|\Z))"
-    r"|\"(?=[,}\]]|\Z)|--|[\w.-]{1,64}[=:]))"
-)
-_B64_KEYED_SPACE_TAIL_RE = re.compile(r"[^\s|&;()<>,'\"}\\\[\]]*[ \t]+")
-_B64_PUNCT_SEPS = frozenset("!$@")
-_B64_PREFIX_STOP_CHARS = frozenset("'\"\\;|&,()[]{}<>`")
-
-
 def _next_entry_before_quote(
     text: str,
     lo: int,
@@ -19616,56 +19589,6 @@ def _next_entry_before_quote(
   end = _entry_gap_start(text, lo, end, False)
   if end == i or end <= lo and string_end == -1:
     return None
-  if (
-      not (secret and outer)
-      and text[key_end:key_pos] == "="
-      and end > lo
-      and (text[i - 1] in "+/" or text[i - 1] in _B64_PUNCT_SEPS)
-      and all(
-          not ch.isspace() and ch not in _B64_PREFIX_STOP_CHARS
-          for ch in text[lo:i]
-      )
-  ):
-    sep_ch = text[i - 1]
-    seg = text[i:key_end]
-    is_opaque = bool(seg) and (
-        seg[0] == "-" or any(ch.isdigit() for ch in seg)
-    )
-    if sep_ch in "+/" and not secret:
-      return None
-    if sep_ch in "+/" or is_opaque:
-      tail_stop = stop if (closed or string_end == -1) else string_end
-      use_json_tail = text[quote_at] != '"' or run > 0
-      if sep_ch in "+/" and is_opaque:
-        tail_re = _B64_JSON_TAIL_RE if use_json_tail else _B64_TAIL_RE
-      else:
-        tail_re = (
-            _B64_STRICT_JSON_TAIL_RE if use_json_tail else _B64_STRICT_TAIL_RE
-        )
-      if tail_re.match(text, quote_at + 1, tail_stop) is not None:
-        # Padded Base64/token values inside quotes (`'ab+cde0='xy`,
-        # `'ab+token='xy`) are not a new entry.
-        return None
-      if sep_ch in "+/" and is_opaque and not (
-          closed and _AFTER_STRING_RE.match(text, string_end, stop) is not None
-      ):
-        q_open = lo - 1 - _leading_backslashes(text, lo - 1)
-        if (
-            q_open > 0
-            and (
-                text[q_open - 1] in "=:"
-                or (
-                    q_open > 1
-                    and text[q_open - 1] in " \t"
-                    and text[q_open - 2] in "=:"
-                )
-            )
-            and _B64_KEYED_SPACE_TAIL_RE.match(text, quote_at + 1, tail_stop)
-            is not None
-        ):
-          # Padded Base64/token values inside keyed quotes
-          # (`k='ab+tok9='xy done`) are not a new entry.
-          return None
   if secret and not outer:
     # No string ends right before a word.
     fits = (
@@ -21215,15 +21138,21 @@ def _is_sq_quoted_key_boundary(text: str, after: int, stop: int) -> bool:
     nxt = after + 1
     while nxt < stop and text[nxt] in ",}])":
       nxt += 1
-    if nxt >= stop or text[nxt] in " \t'\"|&;":
+    if nxt >= stop or text[nxt] in " \t":
+      return True
+    if text[nxt] == '"' and _match_json_string_end(text, nxt, stop) is not None:
       return True
     if text[nxt] == "\\":
       after_bs = _backslash_run_end(text, nxt, stop)
-      return (
-          (after_bs - nxt) % 2 == 1
-          and after_bs < stop
-          and text[after_bs] in "rnt'\""
-      )
+      if (after_bs - nxt) % 2 == 1 and after_bs < stop:
+        if text[after_bs] in "rnt":
+          return True
+        if (
+            ch in "}])"
+            and text[after_bs] == '"'
+            and _match_json_string_end(text, after_bs, stop) is not None
+        ):
+          return True
     return False
   if ch == "\\":
     after_bs = _backslash_run_end(text, after, stop)
@@ -21791,7 +21720,7 @@ def _scan_assign_val_part(
                 is_flag=is_flag,
             )
             if entry is not None:
-              return entry[1], None
+              return q_end + 1, None
             opened = _open_dq_levels(text, quote_cursor, i + 1)
             if q == "'":
               bs_run = _leading_backslashes(text, q_end)
@@ -22887,7 +22816,7 @@ _AFTER_PUNCT_STRAY_RE = re.compile(
     r"|[ \t]+(?:[\w.-]{1,64}[=:]|--)"
 )
 _LIST_CHUNK_CLOSE_SEP_RE = re.compile(
-    r"[ \t]*(?:,[ \t]*(?:['\"\\\]})\r\n]|\Z)|[\]})](?:[\s\]}),;\\'\"]|\Z))"
+    r"(?:,[ \t]*(?:['\"\\\]})\r\n]|\Z)|[\]})](?:[\s\]}),;|&\\'\"]|\Z))"
 )
 
 
@@ -22895,9 +22824,9 @@ def _continues_list_chunk(text: str, end: int, quote: str, stop: int) -> bool:
   """True when ``end`` (right after a closed continuation chunk) is followed by
   a list separator or another implicitly-concatenated quoted fragment rather
   than a stray-quote command tail."""
-  if _LIST_CHUNK_CLOSE_SEP_RE.match(text, end, stop) is not None:
-    return True
   next_start = _LINE_GAP_RE.match(text, end, stop).end()
+  if _LIST_CHUNK_CLOSE_SEP_RE.match(text, next_start, stop) is not None:
+    return True
   next_q_at = _backslash_run_end(text, next_start, stop)
   if next_q_at >= stop or text[next_q_at] not in ("'", '"'):
     return False
@@ -23052,7 +22981,16 @@ def _collect_list_flag_spans(
         same_dq = first == '"' and next_q == '"' and next_run == first_run
         ends_json = raw_ends_json and not (same_dq and next_start > end)
         is_stray_quote = False
-        if not ends_json:
+        adj_empty_word = (
+            next_start == end
+            and next_q in ("'", '"')
+            and (after_nq := _backslash_run_end(text, next_quote_at + 1, stop))
+            < stop
+            and text[after_nq] == next_q
+            and after_nq - (next_quote_at + 1) == next_run
+            and _is_word_char(text, after_nq + 1, stop)
+        )
+        if not ends_json and not adj_empty_word:
           if next_q == '"' and (opened & (next_run + 1)):
             if not _is_word_char(text, next_quote_at + 1, stop):
               if not same_dq:
