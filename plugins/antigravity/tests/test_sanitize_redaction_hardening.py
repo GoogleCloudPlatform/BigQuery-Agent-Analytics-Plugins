@@ -37,6 +37,7 @@ _SCRIPTS_DIR = _TESTS_DIR.parent / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+import bigquery_rest  # noqa: E402
 import sanitize  # noqa: E402
 
 
@@ -3166,6 +3167,76 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             row = sanitize.sanitize_value({"cmd": text})
             self.assertNotIn(secret, row["cmd"])
 
+        # Three (or more) adjacent string literals without spaces after an
+        # established credential must stay fully masked through every
+        # confirmed literal while preserving following separate arguments.
+        for text, secrets, keep in (
+            (
+                '["curl", "--cookie", "lang=en""; sessionid=DemoSess42"'
+                '"; csrftoken=DemoCsrf99", "--host", "example.com"]',
+                ("DemoSess42", "DemoCsrf99"),
+                ("--host", "example.com"),
+            ),
+            (
+                "['curl', '--cookie', 'lang=en''; sessionid=DemoSess42'"
+                "'; csrftoken=DemoCsrf99', '--host', 'example.com']",
+                ("DemoSess42", "DemoCsrf99"),
+                ("--host", "example.com"),
+            ),
+            (
+                '["curl", "--cookie", "lang=en"", sessionid=DemoSess42"'
+                '", token=DemoCsrf99", "--host", "example.com"]',
+                ("DemoSess42", "DemoCsrf99"),
+                ("--host", "example.com"),
+            ),
+            (
+                "['curl', '--cookie', 'lang=en'', sessionid=DemoSess42'"
+                "', token=DemoCsrf99', '--host', 'example.com']",
+                ("DemoSess42", "DemoCsrf99"),
+                ("--host", "example.com"),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            '["curl", "--cookie", "lang=en""; '
+                            'sessionid=DemoSess42""; csrftoken=DemoCsrf99", '
+                            '"--host", "example.com"]'
+                        )
+                    }
+                ),
+                ("DemoSess42", "DemoCsrf99"),
+                ("--host", "example.com"),
+            ),
+            (
+                r"'[\'curl\', \'--cookie\', \'lang=en\'\'; "
+                r"sessionid=DemoSess42\'\'; csrftoken=DemoCsrf99\', "
+                r"\'--host\', \'example.com\']'",
+                ("DemoSess42", "DemoCsrf99"),
+                ("--host", "example.com"),
+            ),
+        ):
+            self.assertEqual(
+                [(s, e) for s, e, *_ in sanitize._collect_list_flag_spans(text, ())],
+                bigquery_rest._diag_list_flag_values(text),
+            )
+            for label, fn in self._surfaces():
+                with self.subTest(surface=label, multi_lit=text[:64]):
+                    got = fn(text)
+                    for secret in secrets:
+                        self.assertNotIn(secret, got)
+                    for token in keep:
+                        self.assertIn(token, got)
+                    self.assertEqual(fn(got), got)
+                    if label == "RT" and text.startswith("{"):
+                        json.loads(got)
+            row = sanitize.sanitize_value({"cmd": text})
+            for secret in secrets:
+                self.assertNotIn(secret, row["cmd"])
+            for token in keep:
+                self.assertIn(token, row["cmd"])
+            self.assertEqual(sanitize.sanitize_value(row), row)
+
         # Stray quotes before separate quoted arguments, assignments, or shell
         # commands must still terminate the prior credential cleanly.
         for text, secret, keep in (
@@ -3837,6 +3908,246 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 with self.subTest(surface=label, empty_run=text[:48]):
                     got = fn(text)
                     self.assertEqual(fn(got), got)
+
+    def test_same_quote_embedded_key_prefix_truncation_and_glued_delimiters(
+        self,
+    ) -> None:
+        secret1 = "FirstSecret11"
+        secret2 = "Kz7Pr319Sec91"
+        secret3 = "Zz9SecretToken42"
+
+        cases = (
+            # Same-quote continuations before a nested sensitive list flag.
+            (
+                f"['--password', '-p' 'x, \"--token\", \"users' {secret2}\"']",
+                (secret2,),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            f"['--password', '-p' 'x, \"--token\", \"users' {secret2}\"']"
+                        )
+                    }
+                ),
+                (secret2,),
+            ),
+            (
+                f"['--password', '-p' 'x, \"--token\", \"a', '{secret3}']",
+                (secret3,),
+            ),
+            # Cross-quote continuation before an embedded key assignment.
+            (
+                f'["--password", "-p" \'x; token="users\' {secret2}"\']',
+                (secret2,),
+            ),
+            (
+                json.dumps(
+                    {"cmd": f'["--password", "-p" \'x; token="users\' {secret2}"\']'}
+                ),
+                (secret2,),
+            ),
+            # Dual-secret prefix truncation (closed and unclosed cross-quote).
+            (
+                f'["--password", "-p" \'{secret1}, "--token", "{secret2}"\']',
+                (secret1, secret2),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            f'["--password", "-p" \'{secret1}, "--token", "{secret2}"\']'
+                        )
+                    }
+                ),
+                (secret1, secret2),
+            ),
+            (
+                f'["--password", "-p" \'{secret1}", "--token", "{secret2}"]',
+                (secret1, secret2),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            f'["--password", "-p" \'{secret1}", "--token", "{secret2}"]'
+                        )
+                    }
+                ),
+                (secret1, secret2),
+            ),
+            # Empty-pair glued text starting directly with a sensitive flag/key.
+            (f'["--password", "-p"""--token "&{secret2}"]', (secret2,)),
+            (f'["--password", "-p""""--token "&{secret2}"]', (secret2,)),
+            (f'["--password", "-p"""token="&{secret2}"]', (secret2,)),
+            (f'["--password", "-p"""""token="&{secret2}"]', (secret2,)),
+            # Escaped single-quote glued command chain containing a sensitive flag.
+            (
+                r"'[\'--password\', \'-p\' \' a!\'\'; tool --token='"
+                + secret2
+                + "' '",
+                (secret2,),
+            ),
+            # Semicolon-delimited quoted sensitive list flags after glued empty runs.
+            (f'["--password", "-p"""a; "--token", "{secret3}"]', (secret3,)),
+            (
+                f'["--password", "-p" \'\'\'x, ; "--token", "!{secret2}" \']',
+                (secret2,),
+            ),
+            # Controls: trailing key= continuation and attacker-injected [REDACTED].
+            (
+                f"['--password', '-p' 'foo token=' '{secret3}']",
+                (secret3,),
+            ),
+            (
+                f'["--api-key", "-p"\'\'{secret1}, "--token", "[REDACTED]"]',
+                (secret1,),
+            ),
+        )
+        for text, secrets in cases:
+            self.assertEqual(
+                [(s, e) for s, e, *_ in sanitize._collect_list_flag_spans(text, ())],
+                bigquery_rest._diag_list_flag_values(text),
+            )
+            for label, fn in self._surfaces():
+                with self.subTest(surface=label, text=text[:64]):
+                    got = fn(text)
+                    for secret in secrets:
+                        self.assertNotIn(secret, got)
+                    self.assertEqual(fn(got), got)
+                    if label == "RT" and text.startswith("{"):
+                        json.loads(got)
+            row = sanitize.sanitize_value({"cmd": text})
+            for secret in secrets:
+                self.assertNotIn(secret, row["cmd"])
+            self.assertEqual(sanitize.sanitize_value(row), row)
+
+        # Multi-field JSON payload with embedded --token must remain valid JSON
+        # and strictly idempotent across all surfaces without harming siblings.
+        idem_payload = json.dumps(
+            {
+                "before": "it's ok",
+                "cmd": f'["--password", "-p" \'x, --token "\'{secret2}""]',
+                "after": "Safe",
+            }
+        )
+        for label, fn in self._surfaces():
+            with self.subTest(surface=label, idem="json_embedded_flag"):
+                got = fn(idem_payload)
+                self.assertNotIn(secret2, got)
+                self.assertEqual(fn(got), got)
+                if label == "RT":
+                    parsed = json.loads(got)
+                    self.assertEqual(parsed["before"], "it's ok")
+                    self.assertEqual(parsed["after"], "Safe")
+        row = sanitize.sanitize_value({"cmd": idem_payload})
+        self.assertNotIn(secret2, row["cmd"])
+        self.assertEqual(sanitize.sanitize_value(row), row)
+
+    def test_list_flag_glue_guards_and_linear_scan_invariants(self) -> None:
+        secret = "SecretVal99"
+
+        # 1. Glued-delimiter sensitive key assignment vs benign key control.
+        sensitive_glue = f'["--password", "-p""a, api_key={secret}"]'
+        benign_glue = f'["--password", "-p""a, host=example.com, {secret}"]'
+        for label, fn in self._surfaces():
+            with self.subTest(surface=label, kind="glue_key_prefix"):
+                got_sens = fn(sensitive_glue)
+                self.assertNotIn(secret, got_sens)
+                self.assertIn("api_key=", got_sens)
+                self.assertEqual(fn(got_sens), got_sens)
+                got_benign = fn(benign_glue)
+                self.assertNotIn(secret, got_benign)
+                self.assertEqual(fn(got_benign), got_benign)
+
+        # 2. Unclosed escaped single-quote unquoted glued delimiter collision.
+        unclosed_esc = (
+            r"'[\'--password\', \'-p\'\'\'a; api_key='" + secret + "' '"
+        )
+        for label, fn in self._surfaces():
+            with self.subTest(surface=label, kind="unclosed_esc_unquoted"):
+                got = fn(unclosed_esc)
+                self.assertNotIn(secret, got)
+                self.assertEqual(fn(got), got)
+        self.assertNotIn(secret, sanitize.sanitize_value({"cmd": unclosed_esc})["cmd"])
+
+        # 3. Cache-limit cap at empty_prefix_end for glued empty-quote prefixes.
+        cache_text = f'["--password", "-p" """{secret}"]'
+        q_idx = cache_text.index('"""')
+        san_cache: dict[Any, Any] = {}
+        sanitize._list_chunk_state(
+            cache_text,
+            q_idx,
+            '"',
+            0,
+            1,
+            0,
+            len(cache_text),
+            san_cache,
+            '"',
+            0,
+            0,
+            0,
+            {},
+            {},
+            [-1, -1],
+            [-1, -1, -1],
+        )
+        san_entry = next(iter(san_cache.values()))
+        self.assertLessEqual(san_entry[1], q_idx + 2)
+        diag_cache: dict[Any, Any] = {}
+        bigquery_rest._diag_list_chunk_state(
+            cache_text,
+            q_idx,
+            '"',
+            0,
+            1,
+            0,
+            diag_cache,
+            '"',
+            0,
+            0,
+            0,
+            {},
+            {},
+            [-1, -1],
+            [-1, -1, -1],
+        )
+        diag_entry = next(iter(diag_cache.values()))
+        self.assertEqual(san_entry, diag_entry)
+
+        # 4. Deterministic linear scan bounds for empty-quote & embedded-key regexes.
+        empty_sq_payload = '["--password", "-p" \'' + ("''" * 400) + ";x']"
+        san_em = _CountingRegex(sanitize._EMPTY_SQ_STRINGS_RE)
+        diag_em = _CountingRegex(bigquery_rest._DIAG_EMPTY_SQ_STRINGS_RE)
+        with mock.patch.object(sanitize, "_EMPTY_SQ_STRINGS_RE", san_em), mock.patch.object(
+            bigquery_rest, "_DIAG_EMPTY_SQ_STRINGS_RE", diag_em
+        ):
+            sanitize._collect_list_flag_spans(empty_sq_payload, ())
+            bigquery_rest._diag_list_flag_values(empty_sq_payload)
+        self.assertGreater(san_em.calls, 0)
+        self.assertLessEqual(san_em.scanned_chars, 4 * len(empty_sq_payload))
+        self.assertGreater(diag_em.calls, 0)
+        self.assertLessEqual(diag_em.scanned_chars, 4 * len(empty_sq_payload))
+
+        benign_delim_payload = (
+            '["--password", "-p" \''
+            + ("a; --host=example.com, user=ok; " * 250)
+            + "']"
+        )
+        san_ek = _CountingRegex(sanitize._EMBEDDED_SENSITIVE_KEY_RE)
+        diag_ek = _CountingRegex(bigquery_rest._DIAG_EMBEDDED_SENSITIVE_KEY_RE)
+        with mock.patch.object(
+            sanitize, "_EMBEDDED_SENSITIVE_KEY_RE", san_ek
+        ), mock.patch.object(
+            bigquery_rest, "_DIAG_EMBEDDED_SENSITIVE_KEY_RE", diag_ek
+        ):
+            sanitize._collect_list_flag_spans(benign_delim_payload, ())
+            bigquery_rest._diag_list_flag_values(benign_delim_payload)
+        self.assertGreater(san_ek.calls, 0)
+        self.assertLessEqual(san_ek.scanned_chars, 4 * len(benign_delim_payload))
+        self.assertGreater(diag_ek.calls, 0)
+        self.assertLessEqual(diag_ek.scanned_chars, 4 * len(benign_delim_payload))
 
 
 if __name__ == "__main__":

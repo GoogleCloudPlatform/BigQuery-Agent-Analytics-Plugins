@@ -22902,7 +22902,7 @@ def _collect_pattern_spans(
 # A flag in quotes that is an item of a list or a call, and the quote that opens the
 # next item (`['--password', 'v']`).
 _LIST_FLAG_RE = re.compile(
-    rf"[\[,(]{_JSON_SPACE}(\\*)(['\"])--([A-Za-z0-9][A-Za-z0-9_-]{{1,63}})\1\2"
+    rf"[\[,(;]{_JSON_SPACE}(\\*)(['\"])--([A-Za-z0-9][A-Za-z0-9_-]{{1,63}})\1\2"
     rf"{_JSON_SPACE},{_JSON_SPACE}(\\*)(['\"])"
 )
 # A flag of one letter, as a second name of a flag (`f('--password', '-p')`).
@@ -23183,37 +23183,91 @@ _GLUE_FLAG_AFTER_RE = re.compile(
 _GLUE_KEY_PREFIX_RE = re.compile(
     r"\{?[ \t]*\\*['\"]?([A-Za-z0-9_.-]{1,64})(?:\\*['\"])?[ \t]*[:=]"
 )
+_EMBEDDED_SENSITIVE_KEY_RE = re.compile(
+    r"(?:(?:&&|\|\||[,;(&|])[ \t]*|[ \t])"
+    r"(?:--([A-Za-z0-9][A-Za-z0-9_-]{1,63})(?=[\s=:]|$)"
+    r"|\\*(['\"]?)([A-Za-z0-9_.-]{1,64})(?:\\*\2)?[ \t]*[:=])"
+)
 
 
-def _starts_sensitive_flag_or_key(
-    text: str, pos: int, stop: int, allow_quoted_flag: bool = True
-) -> bool:
+def _starts_sensitive_flag_or_key(text: str, pos: int, stop: int) -> bool:
   """True when ``text[pos:stop]`` begins with a sensitive flag or key."""
   fm = _GLUE_FLAG_AFTER_RE.match(text, pos, stop)
   if fm is not None and is_sensitive_key(fm.group(1)):
-    if allow_quoted_flag or text[pos] == "-":
-      return True
+    return True
   km = _GLUE_KEY_PREFIX_RE.match(text, pos, stop)
   return km is not None and is_sensitive_key(km.group(1))
 
 
+def _next_embedded_sensitive_key(
+    text: str, start: int, stop: int, state: list[int]
+) -> tuple[int, int]:
+  """Returns ``(match_start, match_end)`` of the first delimited sensitive
+  flag or key assignment in ``[start, stop)``, or ``(stop, stop)``, memoized
+  monotonically in ``state``. This is
+  bigquery_rest._diag_next_embedded_sensitive_key."""
+  if state[0] != -1 and state[0] <= start <= state[1]:
+    return state[1], state[2]
+  pos = start
+  found_start = stop
+  found_end = stop
+  while (m := _EMBEDDED_SENSITIVE_KEY_RE.search(text, pos, stop)) is not None:
+    key_name = m.group(1) or m.group(3)
+    if key_name and is_sensitive_key(key_name):
+      tail = text[m.end() : stop].lstrip(" \t")
+      tail_unq = tail.lstrip("'\"\\")
+      if not tail or (
+          tail[0] not in ";,&|)]}"
+          and not _starts_sensitive_flag_or_key(text, stop - len(tail), stop)
+          and not (
+              tail_unq
+              and len(tail_unq) < len(tail)
+              and _starts_sensitive_flag_or_key(
+                  text, stop - len(tail_unq), stop
+              )
+          )
+      ):
+        found_start = m.start()
+        found_end = m.end()
+        break
+    pos = m.start() + 1
+  state[0] = start
+  state[1] = found_start
+  state[2] = found_end
+  return found_start, found_end
+
+
 def _glue_delim_collides(
-    text: str, scan_from: int, scan_end: int, stop: int
+    text: str,
+    scan_from: int,
+    scan_end: int,
+    stop: int,
+    next_key_cache: list[int],
 ) -> bool:
   """True when a delimiter in ``text[scan_from:scan_end]`` introduces a shell
   chain or sensitive flag/key rather than continuing a glued value. This is
   bigquery_rest._diag_glue_delim_collides."""
+  emb_start, emb_end = _next_embedded_sensitive_key(
+      text, scan_from, stop, next_key_cache
+  )
+  if emb_start < scan_end and text[emb_end:scan_end].strip():
+    return True
   pos = scan_from
   while (m := _GLUE_DELIM_RE.search(text, pos, scan_end)) is not None:
     d_pos = m.start()
+    if (
+        text[d_pos] == "]"
+        and d_pos >= 9
+        and text[d_pos - 9 : d_pos + 1] == "[REDACTED]"
+    ):
+      pos = d_pos + 1
+      continue
     p = d_pos + 1
     while p < stop and text[p] in " \t\r\n":
       p += 1
     if p < stop and (
         _GLUE_CHAIN_AFTER_RE.match(text, p, stop) is not None
-        or _starts_sensitive_flag_or_key(
-            text, p, stop, allow_quoted_flag=(text[d_pos] != ";")
-        )
+        or _starts_sensitive_flag_or_key(text, p, stop)
     ):
       return True
     pos = max(d_pos + 1, min(p, scan_end))
@@ -23255,8 +23309,8 @@ def _list_chunk_state(
     opened: int,
     stop: int,
     cache: dict[
-        tuple[str, int, int, int, str, int, int, int],
-        tuple[int, int, bool, bool, bool],
+        tuple[str, int, int, int, str, int, int, int, bool],
+        tuple[int, int, bool, bool, bool, int],
     ],
     first: str,
     first_run: int,
@@ -23265,19 +23319,34 @@ def _list_chunk_state(
     pair_memo: dict[tuple[int, int, int, bool], bool],
     end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]],
     next_flag_cache: list[int],
-) -> tuple[bool, bool, bool]:
-  """Returns ``(closed, clean, collided)`` for a quoted continuation chunk at
-  ``quote_at``: whether a matching quote closes it before a valid post-string
-  delimiter, whether that close avoids trailing a delimited secret key or quote
-  collision, and whether a quote collision occurred."""
-  key = (quote, run, unit, opened, first, first_run, list_opened, around)
+    next_key_cache: list[int],
+    established: bool = False,
+) -> tuple[bool, bool, bool, int]:
+  """Returns ``(closed, clean, collided, cut_at)`` for a quoted continuation
+  chunk at ``quote_at``: whether a matching quote closes it before a valid
+  post-string delimiter, whether that close avoids trailing a delimited secret
+  key or quote collision, whether a quote collision occurred, and the truncation
+  index ``cut_at`` (or ``-1`` if none) before an embedded sensitive flag or
+  key."""
+  key = (
+      quote,
+      run,
+      unit,
+      opened,
+      first,
+      first_run,
+      list_opened,
+      around,
+      established,
+  )
   cached = cache.get(key)
   if cached is not None and cached[0] <= quote_at < cached[1]:
-    return cached[2], cached[3], cached[4]
+    return cached[2], cached[3], cached[4], cached[5]
   end = quote_at + 1
   closed = True
   has_delimited_key = False
   collided = False
+  cut_at = -1
   unquoted_scan_from = -1
   quoted_glue_start = -1
   quoted_scan_from = -1
@@ -23297,12 +23366,16 @@ def _list_chunk_state(
         continue
     content_end = end - unit if quote == '"' else end - 1 - run
     if unquoted_scan_from != -1:
-      if _glue_delim_collides(text, unquoted_scan_from, content_end, stop):
+      if _glue_delim_collides(
+          text, unquoted_scan_from, content_end, stop, next_key_cache
+      ):
         collided = True
         break
       unquoted_scan_from = content_end
     if quoted_scan_from != -1:
-      if _glue_delim_collides(text, quoted_delim_from, content_end, stop):
+      if _glue_delim_collides(
+          text, quoted_delim_from, content_end, stop, next_key_cache
+      ):
         collided = True
         break
       quoted_delim_from = content_end
@@ -23312,6 +23385,7 @@ def _list_chunk_state(
             rb > quoted_glue_start
             and rb + 1 < content_end
             and text[rb + 1] in " \t\r\n,;)]}"
+            and not (rb >= 9 and text[rb - 9 : rb + 1] == "[REDACTED]")
         ):
           collided = True
           break
@@ -23319,6 +23393,33 @@ def _list_chunk_state(
       if collided:
         break
       quoted_scan_from = max(quoted_scan_from, content_end - 1)
+    if unquoted_scan_from == -1 and quoted_scan_from == -1:
+      flag_at = _next_sensitive_list_flag(
+          text, quote_at + 1, stop, next_flag_cache
+      )
+      emb_start, emb_end = _next_embedded_sensitive_key(
+          text, quote_at + 1, stop, next_key_cache
+      )
+      hit_at = flag_at if flag_at < content_end else content_end
+      if emb_start < content_end and (
+          text[emb_end:content_end].strip()
+          or not _continues_list_chunk(
+              text,
+              end,
+              first,
+              first_run,
+              list_opened,
+              around,
+              stop,
+              pair_memo,
+              end_cache,
+          )
+      ):
+        hit_at = min(hit_at, emb_start)
+      if hit_at < content_end:
+        has_delimited_key = True
+        cut_at = hit_at
+        break
     key_info = _key_before_value(text, quote_at + 1, content_end)
     if (
         key_info is not None
@@ -23338,6 +23439,11 @@ def _list_chunk_state(
         )
     ):
       has_delimited_key = True
+      if unquoted_scan_from == -1 and quoted_scan_from == -1:
+        flag_at = _next_sensitive_list_flag(
+            text, quote_at + 1, stop, next_flag_cache
+        )
+        cut_at = min(flag_at, key_info[0] - 1)
       break
     glued_at, is_unquoted_glue, empty_end = _adj_empty_glued_end(
         text, end, quote, run, stop
@@ -23347,6 +23453,19 @@ def _list_chunk_state(
         empty_prefix_end = empty_end
       first_iter = False
     if glued_at != -1:
+      if (
+          established
+          and not is_unquoted_glue
+          and content_end > quote_at + 1
+          and unquoted_scan_from == -1
+          and quoted_scan_from == -1
+      ):
+        break
+      if content_end == quote_at + 1 and _starts_sensitive_flag_or_key(
+          text, glued_at, stop
+      ):
+        collided = True
+        break
       if is_unquoted_glue:
         if unquoted_scan_from == -1:
           unquoted_scan_from = glued_at
@@ -23368,6 +23487,9 @@ def _list_chunk_state(
     ):
       if content_end == quote_at + 1:
         if unquoted_scan_from == -1:
+          if _starts_sensitive_flag_or_key(text, end, stop):
+            collided = True
+            break
           unquoted_scan_from = end
         continue
       if content_end < quote_at + 1 or not _is_word_char(
@@ -23385,14 +23507,17 @@ def _list_chunk_state(
       and quote == "'"
       and run
       and unquoted_scan_from != -1
-      and _glue_delim_collides(text, unquoted_scan_from, end, stop)
+      and _glue_delim_collides(
+          text, unquoted_scan_from, end, stop, next_key_cache
+      )
   ):
     collided = True
   if not closed and not collided and quoted_scan_from != -1:
-    if quote == "'" and run and _glue_delim_collides(
-        text, quoted_delim_from, end, stop
-    ):
-      collided = True
+    if quote == "'" and run:
+      if _glue_delim_collides(
+          text, quoted_delim_from, end, stop, next_key_cache
+      ):
+        collided = True
     else:
       rb = text.find("]", quoted_scan_from, end)
       while rb != -1:
@@ -23400,6 +23525,7 @@ def _list_chunk_state(
             rb > quoted_glue_start
             and rb + 1 < end
             and text[rb + 1] in " \t\r\n,;)]}"
+            and not (rb >= 9 and text[rb - 9 : rb + 1] == "[REDACTED]")
         ):
           collided = True
           break
@@ -23418,20 +23544,44 @@ def _list_chunk_state(
         has_delimited_key = True
         if not closed:
           limit = key_info[0]
+        if unquoted_scan_from == -1 and quoted_scan_from == -1:
+          k_pos = key_info[0]
+          if k_pos >= quote_at + 3 and text[k_pos - 2 : k_pos] == "--":
+            k_pos -= 2
+          flag_at = _next_sensitive_list_flag(
+              text, quote_at + 1, stop, next_flag_cache
+          )
+          emb_start, _ = _next_embedded_sensitive_key(
+              text, quote_at + 1, stop, next_key_cache
+          )
+          hit = min(flag_at, emb_start, k_pos)
+          if hit >= quote_at + 1:
+            cut_at = hit
         break
       red_at = text.find("[REDACTED]", red_at + 10, scan_end)
-    if not has_delimited_key and quote != first and (closed or unquoted_scan_from == -1):
+    if not has_delimited_key and (closed or unquoted_scan_from == -1):
       flag_at = _next_sensitive_list_flag(
           text, quote_at + 1, stop, next_flag_cache
       )
-      if flag_at < scan_end:
+      hit_at = flag_at
+      if not closed and unquoted_scan_from == -1 and quoted_scan_from == -1:
+        emb_start, emb_end = _next_embedded_sensitive_key(
+            text, quote_at + 1, stop, next_key_cache
+        )
+        if emb_start < scan_end and text[emb_end:scan_end].strip():
+          hit_at = min(hit_at, emb_start)
+      if hit_at < scan_end:
         has_delimited_key = True
-        limit = min(limit, flag_at)
+        if unquoted_scan_from == -1 and quoted_scan_from == -1:
+          cut_at = hit_at
+        limit = min(limit, hit_at)
   if unquoted_scan_from != -1 or quoted_scan_from != -1:
     limit = min(limit, empty_prefix_end)
+  if cut_at != -1:
+    limit = min(limit, quote_at + 1)
   clean = not (has_delimited_key or collided)
-  cache[key] = (quote_at, limit, closed, clean, collided)
-  return closed, clean, collided
+  cache[key] = (quote_at, limit, closed, clean, collided, cut_at)
+  return closed, clean, collided, cut_at
 
 
 def _collect_list_flag_spans(
@@ -23450,13 +23600,14 @@ def _collect_list_flag_spans(
   pair_memo: dict[tuple[int, int, int, bool], bool] = {}
   end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]] = {}
   chunk_close_cache: dict[
-      tuple[str, int, int, int, str, int, int, int],
-      tuple[int, int, bool, bool, bool],
+      tuple[str, int, int, int, str, int, int, int, bool],
+      tuple[int, int, bool, bool, bool, int],
   ] = {}
   empty_cache: dict[tuple[str, int], tuple[int, int, bool]] = {}
   esc_empty_cache: dict[int, tuple[int, int, bool]] = {}
   cont_cache: dict[int, tuple[int, int, bool]] = {}
   next_flag_cache = [-1, -1]
+  next_key_cache = [-1, -1, -1]
   cache_stop = -1
   pos = 0
   while (m := _LIST_FLAG_RE.search(text, pos)) is not None:
@@ -23479,6 +23630,7 @@ def _collect_list_flag_spans(
       esc_empty_cache.clear()
       cont_cache.clear()
       next_flag_cache[:] = (-1, -1)
+      next_key_cache[:] = (-1, -1, -1)
       cache_stop = stop
     # A quote in an item before the flag opens no string of JSON (`['"', '--password'`).
     opened = around = _open_dq_levels(text, cursor, m.start(4))
@@ -23530,6 +23682,9 @@ def _collect_list_flag_spans(
         same_dq = first == '"' and next_q == '"' and next_run == first_run
         ends_json = raw_ends_json and not (same_dq and next_start > end)
         is_stray_quote = False
+        chunk_closed = False
+        chunk_collided = False
+        chunk_cut_at = -1
         adj_empty_cont = (
             next_start == end
             and next_q in ("'", '"')
@@ -23553,7 +23708,7 @@ def _collect_list_flag_spans(
               ):
                 is_stray_quote = True
               elif _AFTER_STRING_RE.match(text, next_quote_at + 1, stop) is not None:
-                chunk_closed, chunk_clean, _ = _list_chunk_state(
+                chunk_closed, chunk_clean, _, chunk_cut_at = _list_chunk_state(
                     text,
                     next_quote_at,
                     '"',
@@ -23569,6 +23724,8 @@ def _collect_list_flag_spans(
                     pair_memo,
                     end_cache,
                     next_flag_cache,
+                    next_key_cache,
+                    not is_flag_first,
                 )
                 is_stray_quote = not chunk_clean or (
                     not chunk_closed
@@ -23601,22 +23758,26 @@ def _collect_list_flag_spans(
             q_unit = (
                 next_run + 1 if next_q == '"' else 1 << around.bit_length()
             )
-            chunk_closed, chunk_clean, chunk_collided = _list_chunk_state(
-                text,
-                next_quote_at,
-                next_q,
-                next_run,
-                q_unit,
-                q_opened,
-                stop,
-                chunk_close_cache,
-                first,
-                first_run,
-                opened,
-                around,
-                pair_memo,
-                end_cache,
-                next_flag_cache,
+            chunk_closed, chunk_clean, chunk_collided, chunk_cut_at = (
+                _list_chunk_state(
+                    text,
+                    next_quote_at,
+                    next_q,
+                    next_run,
+                    q_unit,
+                    q_opened,
+                    stop,
+                    chunk_close_cache,
+                    first,
+                    first_run,
+                    opened,
+                    around,
+                    pair_memo,
+                    end_cache,
+                    next_flag_cache,
+                    next_key_cache,
+                    not is_flag_first,
+                )
             )
             is_empty_next = (
                 (after_em := _backslash_run_end(text, next_quote_at + 1, stop))
@@ -23693,7 +23854,7 @@ def _collect_list_flag_spans(
             q_unit = (
                 next_run + 1 if next_q == '"' else 1 << around.bit_length()
             )
-            chunk_closed, chunk_clean, _ = _list_chunk_state(
+            chunk_closed, chunk_clean, _, chunk_cut_at = _list_chunk_state(
                 text,
                 next_quote_at,
                 next_q,
@@ -23709,6 +23870,7 @@ def _collect_list_flag_spans(
                 pair_memo,
                 end_cache,
                 next_flag_cache,
+                next_key_cache,
             )
             if not chunk_clean or (
                 _AFTER_PUNCT_STRAY_RE.match(text, next_quote_at + 1, stop)
@@ -23730,10 +23892,38 @@ def _collect_list_flag_spans(
                 )
             ):
               is_stray_quote = True
+          elif next_q in ("'", '"') and _fits_list_quote(
+              next_q, next_run, first, first_run
+          ):
+            q_opened = (around & next_run) if next_q == '"' else around
+            q_unit = (
+                next_run + 1 if next_q == '"' else 1 << around.bit_length()
+            )
+            chunk_closed, _, chunk_collided, chunk_cut_at = _list_chunk_state(
+                text,
+                next_quote_at,
+                next_q,
+                next_run,
+                q_unit,
+                q_opened,
+                stop,
+                chunk_close_cache,
+                first,
+                first_run,
+                opened,
+                around,
+                pair_memo,
+                end_cache,
+                next_flag_cache,
+                next_key_cache,
+                True,
+            )
+            if chunk_cut_at != -1:
+              is_stray_quote = True
         elif not ends_json and is_flag_first and next_q in ("'", '"'):
           q_opened = (around & next_run) if next_q == '"' else around
           q_unit = next_run + 1 if next_q == '"' else 1 << around.bit_length()
-          _, chunk_clean, _ = _list_chunk_state(
+          _, chunk_clean, _, _ = _list_chunk_state(
               text,
               next_quote_at,
               next_q,
@@ -23749,8 +23939,57 @@ def _collect_list_flag_spans(
               pair_memo,
               end_cache,
               next_flag_cache,
+              next_key_cache,
           )
           if not chunk_clean:
+            is_stray_quote = True
+        if (
+            chunk_cut_at != -1
+            and not ends_json
+            and _fits_list_quote(next_q, next_run, first, first_run)
+        ):
+          prefix_start = next_quote_at + 1
+          prefix_end = chunk_cut_at
+          while prefix_end > prefix_start:
+            if text[prefix_end - 1] in " \t":
+              prefix_end -= 1
+            elif (
+                prefix_end - (1 + first_run) >= prefix_start
+                and text[prefix_end - 1] == first
+                and _leading_backslashes(text, prefix_end - 1) == first_run
+            ):
+              prefix_end -= 1 + first_run
+            else:
+              break
+          if (
+              not (
+                  is_flag_first
+                  and text[prefix_start : prefix_start + 1] in " \t"
+              )
+              and text[prefix_start:prefix_end].strip()
+          ):
+            if pending_flag is not None:
+              p_start, p_end = pending_flag
+              if not _is_already_redacted_val(text[p_start:p_end]):
+                spans.append((p_start, p_end, REDACTED, 1, 1))
+            if val_end > start and not _is_already_redacted_val(
+                text[start:val_end]
+            ):
+              spans.append((start, val_end, REDACTED, 1, 1))
+            if not _is_already_redacted_val(text[prefix_start:prefix_end]):
+              spans.append((prefix_start, prefix_end, REDACTED, 1, 1))
+            pos = chunk_cut_at
+            break
+          if not (
+              not is_flag_first
+              and next_start == end
+              and next_q == first
+              and next_run == first_run
+              and chunk_closed
+              and not chunk_collided
+              and chunk_cut_at == next_quote_at + 1
+              and _LIST_FLAG_RE.match(text, next_quote_at + 1, stop) is None
+          ):
             is_stray_quote = True
         has_continuation = (
             next_q in ("'", '"')
