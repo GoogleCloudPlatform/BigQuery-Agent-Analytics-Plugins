@@ -3785,12 +3785,13 @@ def _diag_list_chunk_state(
         ):
             has_delimited_key = True
             break
-        if _DIAG_AFTER_STRING_RE.match(text, end) is not None:
-            break
-        if content_end <= quote_at + 1 or not _diag_is_word_char(
-            text, content_end - 1
-        ):
-            has_delimited_key = True
+        if _DIAG_AFTER_STRING_RE.match(text, end) is None:
+            if content_end <= quote_at + 1 or not _diag_is_word_char(
+                text, content_end - 1
+            ):
+                has_delimited_key = True
+                break
+            continue
         break
     limit = end - 1 if closed else end
     if not has_delimited_key:

@@ -2810,6 +2810,85 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 ),
                 (),
             ),
+            (
+                json.dumps(
+                    {
+                        "outer": json.dumps(
+                            {
+                                "cmd": (
+                                    '["--api-key", "part1"""\'Zz9SecretToken42",'
+                                    ' "KeepSafeVal88"]'
+                                )
+                            }
+                        )
+                    }
+                ),
+                (),
+            ),
+            (
+                json.dumps(
+                    {
+                        "outer": json.dumps(
+                            {
+                                "cmd": (
+                                    '5" ["--api-key",'
+                                    ' "part1"""\'Zz9SecretToken42",'
+                                    ' "KeepSafeVal88"]'
+                                )
+                            }
+                        )
+                    }
+                ),
+                (),
+            ),
+            # Glued non-delimiter suffixes on short-flag continuations must not
+            # swallow subsequent sensitive list flags.
+            (
+                r'["--api-key", "-p"  " safe"\'\'\'\', "--clientSecret", "Zz9SecretToken42"]',
+                ('"-p"',),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            r'["--api-key", "-p"  " safe"\'\'\'\','
+                            r' "--clientSecret", "Zz9SecretToken42"]'
+                        )
+                    }
+                ),
+                (r'\"-p\"',),
+            ),
+            (
+                json.dumps(
+                    {
+                        "outer": json.dumps(
+                            {
+                                "cmd": (
+                                    r'["--api-key", "-p"  " safe"\'\'\'\','
+                                    r' "--clientSecret", "Zz9SecretToken42"]'
+                                )
+                            }
+                        )
+                    }
+                ),
+                (r'\\\"-p\\\"',),
+            ),
+            (
+                '["--api-key", "-p" " safe"x, "--clientSecret", "Zz9SecretToken42"]',
+                ('"-p"',),
+            ),
+            (
+                "['--api-key', '-p' ' safe'x, '--clientSecret', 'Zz9SecretToken42']",
+                ("'-p'",),
+            ),
+            (
+                '["--password", "-p" " safe"x, "--token", "Zz9SecretToken42"]',
+                ('"-p"',),
+            ),
+            (
+                r'["--api-key", "-p" " safe"\', "--clientSecret", "Zz9SecretToken42"]',
+                ('"-p"',),
+            ),
         ):
             for label, fn in self._surfaces():
                 with self.subTest(surface=label, reg=text[:72]):

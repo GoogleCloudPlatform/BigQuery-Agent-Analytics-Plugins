@@ -23164,12 +23164,13 @@ def _list_chunk_state(
     ):
       has_delimited_key = True
       break
-    if _AFTER_STRING_RE.match(text, end, stop) is not None:
-      break
-    if content_end <= quote_at + 1 or not _is_word_char(
-        text, content_end - 1, stop
-    ):
-      has_delimited_key = True
+    if _AFTER_STRING_RE.match(text, end, stop) is None:
+      if content_end <= quote_at + 1 or not _is_word_char(
+          text, content_end - 1, stop
+      ):
+        has_delimited_key = True
+        break
+      continue
     break
   limit = end - 1 if closed else end
   if not has_delimited_key:
