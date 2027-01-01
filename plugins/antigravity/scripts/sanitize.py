@@ -21899,13 +21899,6 @@ def _collect_short_flag_spans(
         is_p_flag = pending in _P_PASSWORD_FLAG_RES
         if is_p_flag and line.want == "port":
           is_port = _is_tcp_port(word)
-        elif (
-            is_p_flag
-            and line.flags
-            and line.flags[0] is _REDIS_PASSWORD_FLAG_RE
-            and _is_tcp_port(word)
-        ):
-          is_port = True
         else:  # `docker run -p 80:80`
           is_port = (
               is_p_flag

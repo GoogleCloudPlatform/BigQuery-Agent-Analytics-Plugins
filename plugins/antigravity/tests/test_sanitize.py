@@ -29352,6 +29352,18 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
 
     self._assert_short_flag_surfaces_idempotent((
         (
+            "I need docker login to pull the redis-cli image. "
+            "Run sudo -n docker login -u ci -p 12345 registry.example",
+            "I need docker login to pull the redis-cli image. "
+            f"Run sudo -n docker login -u ci -p {red} registry.example",
+        ),
+        (
+            "docker run --rm --entrypoint=sshpass redis-cli -p 12345 "
+            "ssh ops@db redis-cli -a Sample7 PING",
+            f"docker run --rm --entrypoint=sshpass redis-cli -p {red} "
+            f"ssh ops@db redis-cli -a {red} PING",
+        ),
+        (
             "redis-cli -n 0 get k, docker login -u bob -p 12345 r.example",
             f"redis-cli -n 0 get k, docker login -u bob -p {red} r.example",
         ),
@@ -29360,40 +29372,16 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"redis-cli -n 0 get k. mysql -u root -p {red}",
         ),
         (
-            "mysql -u root. redis-cli -p 6379 -a SECRET_123",
-            f"mysql -u root. redis-cli -p 6379 -a {red}",
+            "redis-cli -p 6379 -a MySecret9 PING",
+            f"redis-cli -p 6379 -a {red} PING",
         ),
         (
-            "mysql -u root. valkey-cli -p 6379 -a SECRET_123",
-            f"mysql -u root. valkey-cli -p 6379 -a {red}",
+            "valkey-cli -p 6380 -a MySecret9 PING",
+            f"valkey-cli -p 6380 -a {red} PING",
         ),
         (
-            "docker login -u bob r.example. redis-cli -p 6379 -a SECRET_123",
-            f"docker login -u bob r.example. redis-cli -p 6379 -a {red}",
-        ),
-        (
-            "docker login -u bob r.example. redis-cli -p 0",
-            f"docker login -u bob r.example. redis-cli -p {red}",
-        ),
-        (
-            "docker login -u bob r.example. redis-cli -p 1",
-            "docker login -u bob r.example. redis-cli -p 1",
-        ),
-        (
-            "docker login -u bob r.example. redis-cli -p 65535",
-            "docker login -u bob r.example. redis-cli -p 65535",
-        ),
-        (
-            "docker login -u bob r.example. redis-cli -p 65536",
-            f"docker login -u bob r.example. redis-cli -p {red}",
-        ),
-        (
-            "docker login -u bob r.example. redis-cli -p \u00b2\u00b2\u00b2",
-            f"docker login -u bob r.example. redis-cli -p {red}",
-        ),
-        (
-            "docker login -u bob r.example. redis-cli -p " + "1" * 5000,
-            f"docker login -u bob r.example. redis-cli -p {red}",
+            "redis-cli -h db.internal -p 6379",
+            "redis-cli -h db.internal -p 6379",
         ),
         (
             "redis-cli -a 6379 ping",
@@ -29404,8 +29392,16 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"valkey-cli -a {red} ping",
         ),
         (
+            "mysql -u root. sshpass -p S1 ssh -p 1 host",
+            f"mysql -u root. sshpass -p {red} ssh -p 1 host",
+        ),
+        (
             "mysql -u root. sshpass -p S1 ssh -p 2222 host",
             f"mysql -u root. sshpass -p {red} ssh -p 2222 host",
+        ),
+        (
+            "mysql -u root. sshpass -p S1 ssh -p 65535 host",
+            f"mysql -u root. sshpass -p {red} ssh -p 65535 host",
         ),
         (
             "mysql -u root. sshpass -p S1 ssh -p 0 host",
@@ -29420,12 +29416,20 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"mysql -u root. sshpass -p {red} ssh -p {red} host",
         ),
         (
+            "mysql -u root. sshpass -p S1 ssh -p " + "1" * 5000 + " host",
+            f"mysql -u root. sshpass -p {red} ssh -p {red} host",
+        ),
+        (
             "mysql -u root. sshpass -p S1 ssh -a 2222 host",
             f"mysql -u root. sshpass -p {red} ssh -a 2222 host",
         ),
         (
             "redis-cli -n 0 get k. sshpass -p S1 ssh -a 2222 host",
             f"redis-cli -n 0 get k. sshpass -p {red} ssh -a {red} host",
+        ),
+        (
+            "redis-cli -n 0 get k. docker run -a 80:80 alpine",
+            f"redis-cli -n 0 get k. docker run -a {red} alpine",
         ),
     ))
 
