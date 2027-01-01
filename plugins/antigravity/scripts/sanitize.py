@@ -21893,6 +21893,8 @@ def _collect_short_flag_spans(
       line.in_args = True
       line.add_flag(ep_flag_re)
       line.want = "entrypoint_target"
+    else:
+      line.want = "image"
 
   def _end_word(end: int) -> None:
     line = strings[-1]
@@ -22024,7 +22026,9 @@ def _collect_short_flag_spans(
         line.is_value = line.is_name_value = False
         line.saw_subcommand_v = True
         return
-      line.is_value = line.value_flag_re.fullmatch(word) is not None
+      line.is_value = (
+          not ends_phrase and line.value_flag_re.fullmatch(word) is not None
+      )
       line.is_name_value = (
           _NAME_VALUE_FLAG_RE.fullmatch(word) is not None
           or (
@@ -22064,7 +22068,6 @@ def _collect_short_flag_spans(
     if want == "target":
       return
     if want == "entrypoint":
-      line.want = "entrypoint_target" if line.flags else "image"
       _apply_entrypoint(line, word)
       return
     if want in ("image", "entrypoint_target"):
