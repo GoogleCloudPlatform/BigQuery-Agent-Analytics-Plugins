@@ -22002,13 +22002,20 @@ def _collect_short_flag_spans(
     if word == "--":
       line.args_only = line.is_value = line.is_name_value = False  # `kubectl exec x -- mysql`
       return
-    if line.want in ("image", "entrypoint_target") and word == "--entrypoint":
+    if (
+        not line.is_value
+        and line.want in ("image", "entrypoint_target")
+        and word == "--entrypoint"
+    ):
       line.args_only = line.saw_flag = True
       line.want = "entrypoint"
       return
-    if line.want in ("image", "entrypoint_target") and word.startswith(
-        "--entrypoint="
+    if (
+        not line.is_value
+        and line.want in ("image", "entrypoint_target")
+        and word.startswith("--entrypoint=")
     ):
+      line.args_only = line.saw_flag = True
       _apply_entrypoint(line, word[len("--entrypoint=") :])
       return
     if word.startswith("-"):
@@ -22049,7 +22056,10 @@ def _collect_short_flag_spans(
       sub_m = _CLI_NAME_RE.fullmatch(word)
       sub_name = sub_m.group("name").removesuffix(".exe") if sub_m else ""
       if sub_name not in _SHORT_PASSWORD_FLAGS:
-        line.take_args()
+        if ends_phrase and not line.flags:
+          line.new_command()
+        else:
+          line.take_args()
         return
     if want == "target":
       return

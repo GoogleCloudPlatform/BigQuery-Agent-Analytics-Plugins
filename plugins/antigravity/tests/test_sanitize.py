@@ -29521,6 +29521,58 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"podman --identity /k login -u bob -p {red} r.example",
         ),
         (
+            "podman --identity /k ps. mysql -u root -p S3cr3tPW9 db",
+            f"podman --identity /k ps. mysql -u root -p {red} db",
+        ),
+        (
+            "podman --authfile /a/auth.json images. curl -u bob:S3cr3tPW9 https://x",
+            f"podman --authfile /a/auth.json images. curl -u bob:{red} https://x",
+        ),
+        (
+            "docker --platform linux/amd64 build. mysql -u root -pS3cr3tPW9 db",
+            f"docker --platform linux/amd64 build. mysql -u root -p{red} db",
+        ),
+        (
+            "docker --log-driver json-file ps, redis-cli -a S3cr3tPW9 ping",
+            f"docker --log-driver json-file ps, redis-cli -a {red} ping",
+        ),
+        (
+            "docker -v , -c ctx pull. mysql -u root -pS3cr3tPW9 db",
+            f"docker -v , -c ctx pull. mysql -u root -p{red} db",
+        ),
+        (
+            "mysqldump -u root docker logs. -pS3cr3t1",
+            f"mysqldump -u root docker logs. -p{red}",
+        ),
+        (
+            "docker run --entrypoint=mysql alpine , -p S3cr3tPW9 db",
+            f"docker run --entrypoint=mysql alpine , -p {red} db",
+        ),
+        (
+            "docker run -e --entrypoint=sh mysql:8 -pS3cr3tPW9 db",
+            f"docker run -e --entrypoint=sh mysql:8 -p{red} db",
+        ),
+        (
+            "docker run -e --entrypoint mysql:8 -pS3cr3tPW9 db",
+            f"docker run -e --entrypoint mysql:8 -p{red} db",
+        ),
+        (
+            "docker run --entrypoint=mysql --entrypoint /bin/sh alpine --database redis-cli -p 6379",
+            f"docker run --entrypoint=mysql --entrypoint /bin/sh alpine --database redis-cli -p {red}",
+        ),
+        (
+            "docker run --entrypoint=mysql --entrypoint curl alpine -u bob:SECRET_1 https://x",
+            f"docker run --entrypoint=mysql --entrypoint curl alpine -u bob:{red} https://x",
+        ),
+        (
+            "docker run --entrypoint=mysql --entrypoint /bin/sh --rm curlimages/curl:8 -u bob:SECRET_1 https://x",
+            f"docker run --entrypoint=mysql --entrypoint /bin/sh --rm curlimages/curl:8 -u bob:{red} https://x",
+        ),
+        (
+            "docker run --entrypoint=mysql --entrypoint=curl alpine -u bob:SECRET_1 https://x",
+            f"docker run --entrypoint=mysql --entrypoint=curl alpine -u bob:{red} https://x",
+        ),
+        (
             "docker run --rm curlimages/curl:8 git -u bob:SECRET123 https://x",
             f"docker run --rm curlimages/curl:8 git -u bob:{red} https://x",
         ),
