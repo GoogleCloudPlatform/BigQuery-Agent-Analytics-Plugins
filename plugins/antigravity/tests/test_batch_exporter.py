@@ -28854,7 +28854,7 @@ class ChangedContentTest(_ExporterTestBase):
 
     def test_join_watermark_conflict_and_absent_after_job_fail_open(self) -> None:
         """Missing/evicted or conflicting projected_after_job_id fails open on replay."""
-        for variant in ("absent", "empty", "evicted"):
+        for variant in ("absent", "evicted"):
             with self.subTest(variant=variant):
                 self._fresh()
                 row_ok = _row(
@@ -28871,9 +28871,7 @@ class ChangedContentTest(_ExporterTestBase):
                     "projected_co_pending_ids": [rid],
                     "replayed_from": "dl-prior.json",
                 }
-                if variant == "empty":
-                    extra["projected_after_job_id"] = ""
-                elif variant == "evicted":
+                if variant == "evicted":
                     extra["projected_after_job_id"] = "job_evicted_999"
                 self._envelope("replay-wm-open.json", [row_ok], **extra)
                 self.stats.clear()
@@ -29334,6 +29332,53 @@ class ChangedContentTest(_ExporterTestBase):
                 [(r["status"], r.get("content")) for r in new_rows], [("ERROR", None)]
             )
 
+        row_mid = _row(
+            "ev-stale-dl",
+            status="ERROR",
+            content=json.dumps({"text": "body-mid"}),
+            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+        )
+        row_meta_canceled = _row(
+            "ev-stale-dl",
+            status="CANCELED",
+            content=None,
+            attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+        )
+        for mode in ("quarantined_between_batches_load_job", "quarantined_between_batches_stream"):
+            with self.subTest(mode=mode):
+                self._fresh()
+                self.server.reply_done = True
+                self._envelope("b0.json", [row_full])
+                self.assertEqual(self._run(force=True), _DONE)
+                t0 = self._record()["batches"][0]["completed_at"]
+                _quarantine_at(t0 + 5.0, row_full)
+                self.clock.advance(10.0)
+                self._envelope("b1.json", [row_mid])
+                self.assertEqual(self._run(force=True), _DONE)
+                t1 = self._record()["batches"][-1]["completed_at"]
+                _quarantine_at(t1 + 10.0, row_meta_canceled)
+                self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 2)
+                if mode == "quarantined_between_batches_stream":
+                    res = self._run(enabled=False)
+                    sent_rows = [
+                        (r["status"], r.get("content"))
+                        for p in res.delegate
+                        for r in json.loads(p.read_bytes()).get("rows", [])
+                    ]
+                    self.assertEqual(sent_rows, [("CANCELED", None)])
+                else:
+                    self._until_quiet(force=True)
+                    with self.server.lock:
+                        got = [(r["status"], r.get("content")) for r in self.server.table]
+                    self.assertEqual(
+                        got,
+                        [
+                            ("OK", {"text": "stale-full-secret"}),
+                            ("ERROR", {"text": "body-mid"}),
+                            ("CANCELED", None),
+                        ],
+                    )
+
     def test_insertall_rejection_and_dry_run_do_not_mutate_completed_or_duplicate_rows(self) -> None:
         """Delegated streaming rows neither mutate .load_completed.json on dry-run nor duplicate."""
         self._fresh()
@@ -29503,6 +29548,263 @@ class ChangedContentTest(_ExporterTestBase):
         self._until_quiet(force=True)
         with self.server.lock:
             self.assertEqual([r.get("content") for r in self.server.table], [None])
+
+    def test_overflow_split_defers_following_delegate_without_overtaking(self) -> None:
+        """Overflow splits update deferred_after_batch_ids so delegates wait for split siblings."""
+
+        def _drain_mixed() -> list[tuple[str, str, Any]]:
+            events: list[tuple[str, str, Any]] = []
+            for _ in range(8):
+                if not self._pending():
+                    break
+                with self.server.lock:
+                    before = len(self.server.table)
+                dec = self._run(force=True)
+                with self.server.lock:
+                    for row in self.server.table[before:]:
+                        events.append(("load", row["status"], row.get("content")))
+                for p in dec.delegate:
+                    if not p.exists():
+                        continue
+                    snap = batch_exporter.screen_envelope_for_streaming(
+                        p,
+                        self.dest,
+                        self.cfg,
+                        extract_destination=_extract,
+                        stats=self.stats,
+                        now=self.clock.now,
+                        monotonic=self.clock.monotonic,
+                    )
+                    if snap.action == "send":
+                        live = snap.path or p
+                        env = snap.envelope or json.loads(live.read_bytes())
+                        for row in env["rows"]:
+                            events.append(("stream", row["status"], row.get("content")))
+                        live.unlink()
+            return events
+
+        with self.subTest(case="privacy_downgrade_does_not_leak_before_split_meta"):
+            self._fresh()
+            self.server.reply_done = True
+            v1 = _row(
+                "ev-ov-priv",
+                status="OK",
+                content=json.dumps({"text": "pre"}),
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            v2 = _row(
+                "ev-ov-priv",
+                status="ERROR",
+                content=None,
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            v3 = _row(
+                "ev-ov-priv",
+                status="ERROR",
+                content=json.dumps({"text": "withheld-after-split"}),
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            self._envelope(f"20261231T190000Z-ob0-b000-{'1' * 16}.json", [v1, v2], attempts=0)
+            self._envelope(f"20261231T190001Z-ob1-b000-{'2' * 16}.json", [v3], attempts=1)
+            events = _drain_mixed()
+            self.assertNotIn("withheld-after-split", json.dumps(events))
+            self.assertEqual(
+                [(k, s) for k, s, _ in events], [("load", "OK"), ("load", "ERROR")]
+            )
+
+        with self.subTest(case="v1_v2_v1_revert_not_dropped_behind_split"):
+            self._fresh()
+            self.server.reply_done = True
+            v1 = _row("ev-ov-aba", status="OK", content=json.dumps({"text": "v1"}))
+            v2 = _row("ev-ov-aba", status="ERROR", content=json.dumps({"text": "v2"}))
+            self._envelope(f"20261231T190000Z-ob0-b000-{'1' * 16}.json", [v1, v2], attempts=0)
+            self._envelope(f"20261231T190001Z-ob1-b000-{'2' * 16}.json", [v1], attempts=1)
+            events = _drain_mixed()
+            self.assertEqual([s for _, s, _ in events], ["OK", "ERROR", "OK"])
+
+        for kind in ("retry_delegate", "content_parts_delegate"):
+            with self.subTest(case=kind):
+                self._fresh()
+                self.server.reply_done = True
+                v1 = _row("ev-ov-ord", status="PENDING", content=json.dumps({"text": "v1"}))
+                v2 = _row("ev-ov-ord", status="ERROR", content=json.dumps({"text": "v2"}))
+                if kind == "retry_delegate":
+                    v3 = _row("ev-ov-ord", status="OK", content=json.dumps({"text": "v3"}))
+                    extra: dict[str, Any] = {"attempts": 1}
+                else:
+                    v3 = _row(
+                        "ev-ov-ord",
+                        status="OK",
+                        content=json.dumps({"text": "v3"}),
+                        content_parts=[{"mime_type": "text/plain", "text": "v3"}],
+                    )
+                    extra = {}
+                self._envelope(
+                    f"20261231T190000Z-ob0-b000-{'1' * 16}.json", [v1, v2], attempts=0
+                )
+                self._envelope(
+                    f"20261231T190001Z-ob1-b000-{'2' * 16}.json", [v3], **extra
+                )
+                events = _drain_mixed()
+                self.assertEqual([s for _, s, _ in events], ["PENDING", "ERROR", "OK"])
+
+        with self.subTest(case="dataset_404_fallback_does_not_delegate_v3_ahead_of_split_v2"):
+            self._fresh()
+            v1 = _row("ev-ov-404", status="PENDING", content=json.dumps({"text": "v1"}))
+            v2 = _row("ev-ov-404", status="ERROR", content=json.dumps({"text": "v2"}))
+            v3 = _row("ev-ov-404", status="OK", content=json.dumps({"text": "v3"}))
+            f1 = self._envelope(
+                f"20261231T190000Z-ob0-b000-{'1' * 16}.json", [v1, v2], attempts=0
+            )
+            f3 = self._envelope(
+                f"20261231T190001Z-ob1-b000-{'2' * 16}.json", [v3], attempts=1
+            )
+            self.server.dataset_exists = False
+            dec = self._run(force=True)
+            self.assertEqual(dec.delegate, (f1,))
+            self.assertTrue(f3.exists())
+            self.assertNotIn(f3, dec.delegate)
+
+    def test_legacy_prefix_privacy_preserved_after_sibling_dead_letter_or_uncertain(self) -> None:
+        """Upgraded legacy v2 loaded entries still protect full recoveries after sibling failures."""
+        for aside_kind in ("dead_letter", "uncertain"):
+            with self.subTest(aside_kind=aside_kind):
+                self._fresh()
+                self.server.reply_done = True
+                ev = f"ev-leg-priv-{aside_kind}"
+                r0 = _row(
+                    ev,
+                    status="OK",
+                    content=None,
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                )
+                r1 = _row(
+                    ev,
+                    status="ERROR",
+                    content=None,
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                )
+                r2 = _row(
+                    ev,
+                    status="OK",
+                    content=json.dumps({"text": "legacy-secret-payload"}),
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                )
+                dest_key = (_PROJECT, _DATASET, _TABLE)
+                l0 = batch_exporter._try_ndjson_line(r0)
+                l1 = batch_exporter._try_ndjson_line(r1)
+                assert l0 is not None and l1 is not None
+                rid = batch_exporter._row_ids(dest_key, [r0], [l0])[0]
+                aside_batch: dict[str, Any] = {
+                    "job_id": "bqaa_agy_" + "2" * 32 + "_a0",
+                    "outcome": aside_kind,
+                    "completed_at": self.clock.wall,
+                    "files": [
+                        {
+                            "name": f"20261231T190000Z-ob0-b001-{'2' * 16}.json",
+                            "rows_sha256": "b" * 64,
+                            "rows": 1,
+                            "row_ids": rid,
+                            "row_digests": batch_exporter._row_digest(l1),
+                            "metadata_only_ids": "",
+                        }
+                    ],
+                }
+                if aside_kind == "uncertain":
+                    aside_batch["job_project"] = _PROJECT
+                    aside_batch["location"] = "EU"
+                completed = {
+                    "version": 2,
+                    "batches": [
+                        {
+                            "job_id": "bqaa_agy_" + "1" * 32 + "_a0",
+                            "outcome": "loaded",
+                            "completed_at": self.clock.wall - 10.0,
+                            "files": [
+                                {
+                                    "name": f"20261231T190000Z-ob0-b000-{'1' * 16}.json",
+                                    "rows_sha256": "a" * 64,
+                                    "rows": 1,
+                                    "row_ids": rid,
+                                    "row_digests": batch_exporter._row_digest(l0),
+                                }
+                            ],
+                        },
+                        aside_batch,
+                    ],
+                }
+                (self.dest / batch_exporter.COMPLETED_FILENAME).write_text(
+                    json.dumps(completed), encoding="utf-8"
+                )
+                self._envelope(f"20261231T190000Z-ob0-b002-{'3' * 16}.json", [r2])
+                self._until_quiet(force=True)
+                with self.server.lock:
+                    self.assertNotIn("legacy-secret-payload", json.dumps(self.server.table))
+                self.assertNotIn("legacy-secret-payload", json.dumps(self._uncertain()))
+
+    def test_projected_after_job_empty_string_deduplicates_and_join_clears_stale_markers(
+        self,
+    ) -> None:
+        """Explicit '' watermark deduplicates after batch 0 and _join clears unrelated markers."""
+        with self.subTest(case="empty_after_job_deduplicates_after_batch_0"):
+            self._fresh()
+            self.server.reply_done = True
+            r_meta = _row(
+                "ev-empty-after",
+                status="OK",
+                content=None,
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            dest_key = (_PROJECT, _DATASET, _TABLE)
+            rid = batch_exporter._row_ids(
+                dest_key, [r_meta], [batch_exporter._try_ndjson_line(r_meta)]
+            )[0]
+            self._envelope("f0.json", [r_meta])
+            self.assertEqual(self._run(force=True), _DONE)
+            # Stamped "" before batch_seq 0 loaded -> must deduplicate without a second upload.
+            self._envelope(
+                "f1.json", [r_meta], projected_co_pending_ids=[rid], projected_after_job_id=""
+            )
+            res = self._run(force=True)
+            self.assertEqual(res.rows_already_loaded, 1)
+            with self.server.lock:
+                self.assertEqual(len(self.server.table), 1)
+            # Unknown non-empty job id remains fail-open.
+            self._envelope(
+                "f2.json",
+                [r_meta],
+                projected_co_pending_ids=[rid],
+                projected_after_job_id="evicted_job_id",
+            )
+            self.assertEqual(self._run(force=True), _DONE)
+            with self.server.lock:
+                self.assertEqual(len(self.server.table), 2)
+
+        with self.subTest(case="join_clears_stale_projected_markers_when_merged_empty"):
+            self._fresh()
+            ra = _row("ev-join-a", status="OK", content=json.dumps({"text": "a"}))
+            rb = _row("ev-join-b", status="OK", content=json.dumps({"text": "b"}))
+            dest_key = (_PROJECT, _DATASET, _TABLE)
+            rid_a = batch_exporter._row_ids(
+                dest_key, [ra], [batch_exporter._try_ndjson_line(ra)]
+            )[0]
+            fb = self._envelope("fb.json", [rb])
+            self.server.reply_done = False
+            self.server.faults["upload"].append(_UNAVAILABLE)
+            self.server.faults["job"].extend([_UNAVAILABLE] * 20)
+            self._run(max_retry_age_s=1500)
+            self.clock.advance(1600)
+            fb.unlink()
+            self._envelope(
+                "fab.json",
+                [ra, rb],
+                projected_co_pending_ids=[rid_a],
+                projected_after_job_id="job_old",
+            )
+            self._run(max_retry_age_s=1500)
+            (unc_env,) = self._uncertain()
+            self.assertNotIn("projected_co_pending_ids", unc_env)
+            self.assertNotIn("projected_after_job_id", unc_env)
 
 
 if __name__ == "__main__":

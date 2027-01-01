@@ -3350,7 +3350,7 @@ class _Run:
         self.same_event_deferred_names: set[str] = set()
         self._dry_run_pending: bool | None = None
         self._following_digest_cache: dict[
-            tuple[str, int, int],
+            tuple[str, int, int, int],
             tuple[
                 tuple[str, str, str],
                 bool,
@@ -3893,6 +3893,7 @@ class _Run:
         self.afloat = None
         self.replays = None
         self.resent = None
+        self._following_digest_cache.clear()
 
     def _get_token(self, fetch: Callable[..., Any] | None = None, **kwargs: Any) -> Any:
         """One token fetch of the client's provider, inside the deadline.
@@ -4702,9 +4703,6 @@ class _Run:
                 prefixes = loaded_prefixes.get(row_id)
                 if prefixes:
                     prefixes.difference_update(blocked)
-                legacy_row_prefixes = loaded_legacy_prefixes.get(row_id)
-                if legacy_row_prefixes:
-                    legacy_row_prefixes.difference_update(blocked)
             loaded_metadata_only_at = {
                 row_id: pos[0] for row_id, pos in loaded_metadata_only_pos.items()
             }
@@ -5308,7 +5306,10 @@ class _Run:
                 (
                     row_digest is not None
                     and row_digest in listed.loaded_digests.get(row_id, ())
-                    and _predates_ref(digest_ref_pos)
+                    and (
+                        _predates_ref(digest_ref_pos)
+                        or _predates_ref(listed.loaded_latest_pos.get(row_id))
+                    )
                 )
                 or (
                     row_id in listed.loaded_any
@@ -5353,13 +5354,17 @@ class _Run:
                         if isinstance(envelope, Mapping)
                         else None
                     )
-                    proj_cut = (
-                        listed.ended_job_seq.get(after_job, -1)
-                        if isinstance(after_job, str) and after_job
-                        else -1
-                    )
+                    if after_job == "":
+                        has_cut = True
+                        proj_cut = -1
+                    elif isinstance(after_job, str) and after_job in listed.ended_job_seq:
+                        has_cut = True
+                        proj_cut = listed.ended_job_seq[after_job]
+                    else:
+                        has_cut = False
+                        proj_cut = -1
                     loaded_after_proj = (
-                        proj_cut >= 0
+                        has_cut
                         and row_digest in listed.loaded_latest_digests.get(row_id, ())
                         and (
                             listed.loaded_prefix_digest_max_seq.get(
@@ -5475,9 +5480,17 @@ class _Run:
             and pending_prefix in listed.loaded_legacy_prefixes.get(row_id, ())
         )
         if legacy_prefix_loaded:
-            if not co_pending and not projected_co_pending:
+            if outbox_allowed and not co_pending and not projected_co_pending:
                 return "loaded"
             if pm != "metadata_only":
+                if row_digest is not None and any(
+                    found.batch["outcome"] == "uncertain"
+                    and not found.metadata_only
+                    and found.digests is not None
+                    and row_digest in found.digests
+                    for found in listed.aside.get(row_id, ())
+                ):
+                    return "keep"
                 return "project_metadata_only"
         env_upper_seq = _Run._envelope_copy_upper_seq(envelope, listed, filename=filename)
         meta_at = listed.loaded_metadata_only_at.get(row_id)
@@ -5944,7 +5957,7 @@ class _Run:
             st = os.lstat(path)
         except OSError:
             return None
-        cache_key = (path.name, st.st_mtime_ns, st.st_size)
+        cache_key = (path.name, st.st_ino, st.st_mtime_ns, st.st_size)
         if cache_key in self._following_digest_cache:
             return self._following_digest_cache[cache_key]
         try:
@@ -6116,6 +6129,7 @@ class _Run:
         taken: set[str] | None = None,
         blocked_ids: set[str] | None = None,
         deferred_ids: set[str] | None = None,
+        deferred_after_batch_ids: set[str] | None = None,
         remaining_bytes: int | None = None,
         delegated_texts: Mapping[tuple[tuple[str, str, str], str], bytes] | None = None,
         following: Sequence[Path] | None = None,
@@ -6792,6 +6806,8 @@ class _Run:
                 self.same_event_deferred_names.add(split_written[0].name)
                 if deferred_ids is not None:
                     deferred_ids.update(ids[at] for at in overflow if ids[at])
+                if deferred_after_batch_ids is not None:
+                    deferred_after_batch_ids.update(ids[at] for at in overflow if ids[at])
             if published is None:
                 return self._changed()
             self._last_screened_env = rewritten_env
@@ -8177,7 +8193,7 @@ class _Run:
             return todo
 
         priorities = [_priority(idx) for idx in range(n)]
-        heap: list[tuple[tuple[int, float, int, float, int, int], int]] = [
+        heap: list[tuple[tuple[int, float, int, int, float, int, int], int]] = [
             (priorities[idx], idx) for idx in range(n) if in_deg[idx] == 0
         ]
         heapq.heapify(heap)
@@ -9189,6 +9205,7 @@ class _Run:
             taken=taken,
             blocked_ids=blocked_ids,
             deferred_ids=deferred_ids,
+            deferred_after_batch_ids=deferred_after_batch_ids,
             remaining_bytes=remaining_bytes,
             delegated_texts=active_delegated,
             following=following,
@@ -10476,6 +10493,12 @@ class _Run:
         placed: list[str] = []
         added_ids: list[str] = []
         ended_job_seq = {b["job_id"]: seq for seq, b in enumerate(self.ended)}
+
+        def _after_seq(job_id: str) -> int | None:
+            if job_id == "":
+                return -1
+            return ended_job_seq.get(job_id)
+
         merged_proj_ids: set[str] = set()
         merged_proj_after: str | None = None
         proj_after_conflict = False
@@ -10486,7 +10509,7 @@ class _Run:
                 if base_proj:
                     merged_proj_ids.update(base_proj)
                     raw_ba = base.get("projected_after_job_id")
-                    if isinstance(raw_ba, str) and raw_ba:
+                    if isinstance(raw_ba, str):
                         merged_proj_after = raw_ba
                     else:
                         proj_after_conflict = True
@@ -10513,16 +10536,16 @@ class _Run:
                 if isinstance(raw_sp, list) and row_id in raw_sp:
                     merged_proj_ids.add(row_id)
                     raw_sa = source.get("projected_after_job_id")
-                    if not (isinstance(raw_sa, str) and raw_sa):
+                    if not isinstance(raw_sa, str):
                         proj_after_conflict = True
                         merged_proj_after = None
                     elif not proj_after_conflict:
                         if merged_proj_after is None:
                             merged_proj_after = raw_sa
                         elif raw_sa != merged_proj_after:
-                            seq_a = ended_job_seq.get(merged_proj_after, -1)
-                            seq_b = ended_job_seq.get(raw_sa, -1)
-                            if seq_a >= 0 and seq_b >= 0:
+                            seq_a = _after_seq(merged_proj_after)
+                            seq_b = _after_seq(raw_sa)
+                            if seq_a is not None and seq_b is not None:
                                 if seq_b > seq_a:
                                     merged_proj_after = raw_sa
                             else:
@@ -10544,6 +10567,9 @@ class _Run:
                 parked_env["projected_after_job_id"] = merged_proj_after
             else:
                 parked_env.pop("projected_after_job_id", None)
+        else:
+            parked_env.pop("projected_co_pending_ids", None)
+            parked_env.pop("projected_after_job_id", None)
         wrote = self._park(m, entry, parked_env, reason, moved)
         if wrote and added_out is not None:
             added_out.extend(added_ids)
