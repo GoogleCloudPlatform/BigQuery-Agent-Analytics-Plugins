@@ -21869,6 +21869,7 @@ class _CliString:
 
   def take_args(self) -> None:
     self.in_args = True
+    self.after_phrase = False
     self.value_flag_re = _ANY_FLAG_RE
 
   def add_flag(self, flag_re: re.Pattern[str]) -> None:
@@ -21928,6 +21929,7 @@ def _collect_short_flag_spans(
       line.ep_base = (line.flags, line.in_args)
     else:
       line.flags, line.in_args = line.ep_base
+    line.after_phrase = False
     raw_clean = raw.strip("\\\"'")
     ep_m = _CLI_NAME_RE.fullmatch(raw_clean)
     ep_name = ep_m.group("name").removesuffix(".exe") if ep_m else ""
@@ -21964,19 +21966,44 @@ def _collect_short_flag_spans(
     raw = text[start:end]
     word = raw.strip("\\\"'")
     stem_end = end
-    if raw.endswith("..."):
-      stem_end -= 3
-    elif raw[-1:] in (",", ".", ":"):
-      stem_end -= 1
-    else:
-      while stem_end > start and text[stem_end - 1] in ("!", "?"):
+    extra_sq = raw.count("]") - raw.count("[")
+    extra_br = raw.count("}") - raw.count("{")
+    stripped_punct = False
+    while stem_end > start:
+      ch = text[stem_end - 1]
+      if ch == "]" and extra_sq > 0:
         stem_end -= 1
-    if stem_end > start:
-      seg = text[start:stem_end]
-      if (seg.endswith("]") and seg.count("]") > seg.count("[")) or (
-          seg.endswith("}") and seg.count("}") > seg.count("{")
-      ):
+        extra_sq -= 1
+        continue
+      if ch == "}" and extra_br > 0:
         stem_end -= 1
+        extra_br -= 1
+        continue
+      if not stripped_punct:
+        if text.endswith("...", start, stem_end):
+          stem_end -= 3
+          stripped_punct = True
+          continue
+        if ch in (",", ".", ":"):
+          stem_end -= 1
+          stripped_punct = True
+          continue
+        if ch in ("!", "?"):
+          while stem_end > start and text[stem_end - 1] in ("!", "?"):
+            stem_end -= 1
+          stripped_punct = True
+          continue
+      break
+    if stem_end == end and parts and parts[-1][1] == end:
+      inner_end = end - len(parts[-1][2])
+      if text.endswith("...", start, inner_end):
+        stem_end = inner_end - 3
+      elif inner_end > start and text[inner_end - 1] == ".":
+        stem_end = inner_end - 1
+      elif inner_end > start and text[inner_end - 1] in ("!", "?"):
+        stem_end = inner_end
+        while stem_end > start and text[stem_end - 1] in ("!", "?"):
+          stem_end -= 1
     if stem_end < end:
       stem = text[start:stem_end].rstrip("\\\"'")
       is_url_slash = (
@@ -22092,13 +22119,19 @@ def _collect_short_flag_spans(
       line.is_value = (
           not ends_phrase and line.value_flag_re.fullmatch(word) is not None
       )
-      line.blocks_cmd = line.is_value and (
-          not line.after_phrase
-          or line.value_flag_re is not _ANY_FLAG_RE
-          or _NAME_VALUE_FLAG_RE.fullmatch(word) is not None
-      )
+      if line.value_flag_re is _SSH_PASS_VALUE_FLAG_RE:
+        line.blocks_cmd = line.is_value and (
+            _SSH_VALUE_FLAG_RE.fullmatch(word) is not None
+            or _NAME_VALUE_FLAG_RE.fullmatch(word) is not None
+        )
+      else:
+        line.blocks_cmd = line.is_value and (
+            not line.after_phrase
+            or line.value_flag_re is not _ANY_FLAG_RE
+            or _NAME_VALUE_FLAG_RE.fullmatch(word) is not None
+        )
       return
-    line.is_value = False
+    was_value, line.is_value = line.is_value, False
     blocks_cmd, line.blocks_cmd = line.blocks_cmd, False
     if blocks_cmd:
       return
@@ -22148,6 +22181,12 @@ def _collect_short_flag_spans(
       line.ep_base = None
       if want == "entrypoint_target":
         line.take_args()
+        if (
+            flag_re is _MYSQL_PASSWORD_FLAG_RE
+            and line.flags
+            and line.flags[0] is _MYSQL_PASSWORD_FLAG_RE
+        ):
+          line.after_phrase = True
       elif want == "image" and flag_re is not None:
         line.take_args()
       elif flag_re is not None:
@@ -22168,29 +22207,42 @@ def _collect_short_flag_spans(
       line.flags = ()  # The command that sshpass runs starts here.
     if name_m is None:
       return
-    if line.in_args:
+    if line.in_args or line.in_wrapper:
       # Only prose has a command here (`Use ssh to run mysql -pPW`).
+      prefix = name_m.group(1) or ""
       if (
-          name_m.group(1)
-          and not name_m.group(1).endswith(("bin/", "bin\\"))
-          and not (line.after_phrase and name_m.group(1) in ("./", ".\\"))
+          prefix
+          and not (
+              prefix.endswith("bin/")
+              or (prefix.endswith("\\") and prefix.rstrip("\\").endswith("bin"))
+          )
+          and not (
+              line.after_phrase
+              and (
+                  prefix == "./"
+                  or (len(prefix) >= 2 and prefix.rstrip("\\") == ".")
+              )
+          )
       ):
         return
-      line.after_phrase = False
-      if line.args_only:
-        # An argument is no new command. In prose it may be one, so its flags
-        # count as well.
-        if line.flags and flag_re is _LOGIN_PASSWORD_FLAG_RE:
-          line.want = "subcommand"
-          line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
-        elif line.flags and flag_re is not None:
-          line.add_flag(flag_re)
-          line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
-        elif name == "ssh" and _SHORT_PASSWORD_FLAGS["sshpass"] in line.flags:
-          line.want = "port"
-          line.value_flag_re = _SSH_PASS_VALUE_FLAG_RE
+      if line.in_args:
+        line.after_phrase = False
+        if line.args_only:
+          # An argument is no new command. In prose it may be one, so its flags
+          # count as well.
+          if line.flags and flag_re is _LOGIN_PASSWORD_FLAG_RE:
+            line.want = "subcommand"
+            line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
+          elif line.flags and flag_re is not None:
+            line.add_flag(flag_re)
+            line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
+          elif name == "ssh" and _SHORT_PASSWORD_FLAGS["sshpass"] in line.flags:
+            line.want = "port"
+            line.value_flag_re = _SSH_PASS_VALUE_FLAG_RE
+          return
+      elif flag_re is None and was_value:
         return
-    flags = line.flags
+    flags = () if line.in_wrapper else line.flags
     line.new_command()
     line.value_flag_re = _VALUE_FLAG_RES.get(name, _ANY_FLAG_RE)
     if name == "ssh":
