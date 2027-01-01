@@ -13150,22 +13150,33 @@ def handle_hook(
                       and not isinstance(raw_old_ec_o, bool)
                       else None
                   )
-                  if old_ec_o is not None:
-                    old_tool_o = str(old_c.get("tool_name") or "") or tool_name
-                    cand_ec_o = transcript_mod.extract_tool_exit_code(
-                        cand_step_o, tool_name=old_tool_o
-                    )
-                    cand_err_o = str(cand_step_o.get("error") or "")
-                    cand_status_o = str(cand_step_o.get("status") or "").upper()
-                    cand_failed_o = (
-                        cand_status_o in ("ERROR", "INVALID")
-                        or bool(cand_err_o)
-                        or (cand_ec_o is not None and cand_ec_o != 0)
-                    )
-                    if _exit_code_contradicts_step(
-                        old_ec_o, cand_ec_o, cand_failed_o
+                  old_failed_o = old_c.get("failed")
+                  old_tool_o = str(old_c.get("tool_name") or "") or tool_name
+                  cand_ec_o = transcript_mod.extract_tool_exit_code(
+                      cand_step_o, tool_name=old_tool_o
+                  )
+                  cand_err_o = str(cand_step_o.get("error") or "")
+                  cand_status_o = str(cand_step_o.get("status") or "").upper()
+                  cand_failed_o = (
+                      cand_status_o in ("ERROR", "INVALID")
+                      or bool(cand_err_o)
+                      or (cand_ec_o is not None and cand_ec_o != 0)
+                  )
+                  old_contradicts_o = _exit_code_contradicts_step(
+                      old_ec_o, cand_ec_o, cand_failed_o
+                  )
+                  if not old_contradicts_o:
+                    if old_failed_o is True and not cand_failed_o:
+                      old_contradicts_o = True
+                    elif (
+                        old_failed_o is False
+                        and cand_failed_o
+                        and old_tool_o.lower()
+                        not in transcript_mod._COMMAND_TOOL_NAMES
                     ):
-                      continue
+                      old_contradicts_o = True
+                  if old_contradicts_o:
+                    continue
                   older_competing_for_cand.add(cand_pos)
                   break
 
