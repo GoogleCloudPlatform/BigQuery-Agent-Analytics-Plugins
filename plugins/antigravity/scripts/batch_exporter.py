@@ -3384,6 +3384,7 @@ class _Run:
         self.visited: set[str] = set()
         self.relocated_from: dict[str, str] = {}
         self.stop_sealing = False
+        self.saw_dry_run = False
         self.dropped = False  # a manifest was dropped: its files are sealed again
         self.unread = False  # a pending file could not be read: see _cannot_read
         self.stepped = False  # and this call made the back-off of such files longer
@@ -3714,6 +3715,7 @@ class _Run:
                     and _safe_name(path.name)
                     and _outbox_batch_prefix(path.name) is not None
                 ):
+                    self.saw_dry_run = False
                     self._dry_run_pending = False
                     destination = self._destination(env)
                     if destination is not None:
@@ -3742,6 +3744,7 @@ class _Run:
                 return StreamingSnapshot(
                     "send", raw=raw, envelope=envelope, did_work=self.did_work, path=path
                 )
+            self.saw_dry_run = False
             self._dry_run_pending = False
             destination = self._destination(envelope)
             if destination is None:
@@ -7528,6 +7531,7 @@ class _Run:
             self.delegated_digests[path.name] = hashlib.sha256(raw).hexdigest()
             return path, None
         if envelope.get("dry_run"):
+            self.saw_dry_run = True
             self.delegated_digests[path.name] = hashlib.sha256(raw).hexdigest()
             return path, None
         destination = self._destination(envelope)
@@ -7564,17 +7568,17 @@ class _Run:
         if any(row_id in in_flight for row_id in kept_ids):
             in_flight.update(non_empty_kept)
             return None, actual_path.name
-        self._record_streamed_metadata_only(path, envelope, kept_rows, kept_ids)
-        final_raw = (
-            _envelope_bytes(screened_env)
-            if screened_env is not None
-            else (
-                _envelope_bytes(_with_filename_origin(envelope, path.name, kept_rows))
-                if (kept_rows != rows or _needs_filename_origin(envelope, path.name))
-                else raw
+        if self._record_streamed_metadata_only(path, envelope, kept_rows, kept_ids):
+            final_raw = (
+                _envelope_bytes(screened_env)
+                if screened_env is not None
+                else (
+                    _envelope_bytes(_with_filename_origin(envelope, path.name, kept_rows))
+                    if (kept_rows != rows or _needs_filename_origin(envelope, path.name))
+                    else raw
+                )
             )
-        )
-        self.delegated_digests[actual_path.name] = hashlib.sha256(final_raw).hexdigest()
+            self.delegated_digests[actual_path.name] = hashlib.sha256(final_raw).hexdigest()
         return actual_path, None
 
     def _destination(self, envelope: dict[str, Any]) -> Any:
@@ -7787,15 +7791,17 @@ class _Run:
         envelope: Mapping[str, Any],
         rows: Sequence[Any],
         ids: Sequence[str],
-    ) -> None:
-        """Record ``metadata_only`` outbox prefixes before delegating them to streaming."""
-        if self.stop_sealing or self._has_dry_run_pending():
-            return
+    ) -> bool:
+        """Record ``metadata_only`` outbox prefixes before delegating them to streaming.
+
+        Returns ``False`` when persistence is deferred because a ``dry_run``
+        envelope is pending in this pass, else ``True``.
+        """
         if "replayed_from" in envelope or "quarantined_at" in envelope:
-            return
+            return True
         pending_prefix = _outbox_batch_prefix(path.name)
         if pending_prefix is None:
-            return
+            return True
         listed = self._listed_rows() if (self.ended or self.privacy_prefixes) else None
         to_record: list[tuple[str, str, str | None, bool]] = []
         for row, row_id in zip(rows, ids):
@@ -7812,8 +7818,12 @@ class _Run:
                 )
             ):
                 to_record.append((row_id, pending_prefix, None, False))
-        if to_record:
-            self._record_metadata_only_prefixes(to_record)
+        if not to_record:
+            return True
+        if self.saw_dry_run or self._has_dry_run_pending():
+            return False
+        self._record_metadata_only_prefixes(to_record)
+        return True
 
     # -- sealing a batch ---------------------------------------------------
 
@@ -9032,6 +9042,7 @@ class _Run:
             # The caller's dry-run guard ends the drain: seal nothing now.
             self._delegate(path)
             self.stop_sealing = True
+            self.saw_dry_run = True
             return None
         rows = envelope.get("rows")
         if not isinstance(rows, list) or not rows:

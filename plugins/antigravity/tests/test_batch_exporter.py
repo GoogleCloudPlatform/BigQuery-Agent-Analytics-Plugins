@@ -29833,6 +29833,172 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertNotIn("projected_co_pending_ids", unc_env)
             self.assertNotIn("projected_after_job_id", unc_env)
 
+    def test_streamed_metadata_only_persisted_across_manifest_drop_and_trailing_dry_run(
+        self,
+    ) -> None:
+        """Delegated metadata_only prefixes persist across manifest drops and trailing dry_run."""
+        with self.subTest(case="non_dry_run_manifest_drop"):
+            self._fresh()
+            self.server.reply_done = True
+            prefix = "20261231T200000Z-drop1"
+            row_meta = _row(
+                "ev-stream-drop",
+                status="OK",
+                content=None,
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            row_other = _row(
+                "ev-stream-drop-other",
+                status="OK",
+                content=json.dumps({"text": "other"}),
+            )
+            f1 = self._envelope(f"{prefix}-b000-{'1' * 16}.json", [row_meta], attempts=1)
+            f2 = self._envelope("f2-drop.json", [row_other], attempts=0)
+            orig_save = batch_exporter._save_manifest
+
+            def _unlink_after_save(*args: Any, **kwargs: Any) -> Any:
+                res = orig_save(*args, **kwargs)
+                if f2.exists():
+                    f2.unlink()
+                return res
+
+            with mock.patch.object(batch_exporter, "_save_manifest", side_effect=_unlink_after_save):
+                dec = self._run(force=True)
+            self.assertIn(f1.name, dec.delegated_digests)
+            completed = self._record()
+            self.assertIsNotNone(completed)
+            assert completed is not None
+            self.assertTrue(completed.get("metadata_only_prefixes"))
+            snap = batch_exporter.screen_envelope_for_streaming(
+                f1,
+                self.dest,
+                self.cfg,
+                extract_destination=_extract,
+                stats=self.stats,
+                expected_digest=dec.delegated_digests.get(f1.name),
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+            )
+            self.assertEqual(snap.action, "send")
+            f1.unlink()
+            row_full = _row(
+                "ev-stream-drop",
+                status="OK",
+                content=json.dumps({"text": "withheld-drop-payload"}),
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            self._envelope(f"{prefix}-b001-{'2' * 16}.json", [row_full])
+            self._until_quiet(force=True)
+            with self.server.lock:
+                self.assertEqual(len(self.server.table), 1)
+                self.assertEqual(self.server.table[0].get("content"), {"text_bytes": 21})
+
+        for enabled, remove_dry_first, seed_ended in (
+            (True, False, False),
+            (False, False, False),
+            (True, True, True),
+            (False, False, True),
+        ):
+            with self.subTest(
+                case="trailing_dry_run",
+                enabled=enabled,
+                remove_dry_first=remove_dry_first,
+                seed_ended=seed_ended,
+            ):
+                self._fresh()
+                self.server.reply_done = True
+                if seed_ended:
+                    seed_row = _row("ev-seed-dry", status="OK", content=json.dumps({"text": "seed"}))
+                    self._envelope("seed-dry.json", [seed_row])
+                    self.assertEqual(self._run(force=True), _DONE)
+                completed_path = self.dest / batch_exporter.COMPLETED_FILENAME
+                before_completed = completed_path.read_bytes() if completed_path.exists() else None
+                prefix = f"20261231T200100Z-dry{int(enabled)}{int(remove_dry_first)}{int(seed_ended)}"
+                ev_id = f"ev-stream-dry-{int(enabled)}-{int(remove_dry_first)}-{int(seed_ended)}"
+                row_meta = _row(
+                    ev_id,
+                    status="OK",
+                    content=None,
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                )
+                row_dry = _row("ev-dry-tail", status="OK", content=json.dumps({"text": "dry"}))
+                f1 = self._envelope(f"{prefix}-b000-{'1' * 16}.json", [row_meta], attempts=1)
+                f2 = self._envelope("f2-dry.json", [row_dry], dry_run=True)
+                dec = self._run(force=True, enabled=enabled)
+                # process_pending must not mutate .load_completed.json while dry_run is pending,
+                # and must omit f1 from delegated_digests so streaming takes the slow path.
+                after_completed = completed_path.read_bytes() if completed_path.exists() else None
+                self.assertEqual(after_completed, before_completed)
+                self.assertNotIn(f1.name, dec.delegated_digests)
+                if remove_dry_first:
+                    f2.unlink()
+                snap = batch_exporter.screen_envelope_for_streaming(
+                    f1,
+                    self.dest,
+                    self.cfg,
+                    extract_destination=_extract,
+                    stats=self.stats,
+                    expected_digest=dec.delegated_digests.get(f1.name),
+                    now=self.clock.now,
+                    monotonic=self.clock.monotonic,
+                )
+                self.assertEqual(snap.action, "send")
+                completed_after_stream = self._record()
+                self.assertIsNotNone(completed_after_stream)
+                assert completed_after_stream is not None
+                self.assertTrue(completed_after_stream.get("metadata_only_prefixes"))
+                f1.unlink()
+                if f2.exists():
+                    f2.unlink()
+                row_full = _row(
+                    ev_id,
+                    status="OK",
+                    content=json.dumps({"text": "withheld-dry-payload"}),
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                )
+                self._envelope(f"{prefix}-b001-{'2' * 16}.json", [row_full])
+                self._until_quiet(force=True)
+                with self.server.lock:
+                    matching = [r for r in self.server.table if r["event_id"] == ev_id]
+                    self.assertEqual(len(matching), 1)
+                    self.assertEqual(matching[0].get("content"), {"text_bytes": 20})
+
+        with self.subTest(case="same_runner_resets_saw_dry_run_in_screen_for_streaming"):
+            self._fresh()
+            prefix = "20261231T200200Z-reuse1"
+            row_meta = _row(
+                "ev-reuse-dry",
+                status="OK",
+                content=None,
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            f1 = self._envelope(f"{prefix}-b000-{'1' * 16}.json", [row_meta], attempts=1)
+            runner = batch_exporter._Run(
+                [f1],
+                self.dest,
+                self.cfg,
+                None,
+                enabled=False,
+                extract_destination=_extract,
+                deadline=self.clock.monotonic() + 60.0,
+                max_retry_age_s=0.0,
+                stats=self.stats,
+                force=False,
+                ignore_backoff=False,
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+                sleep=self.clock.sleep,
+                new_seal_id=self._new_seal,
+            )
+            runner.saw_dry_run = True
+            runner._dry_run_pending = True
+            snap = runner.screen_for_streaming(f1, raw=None, expected_digest=None)
+            self.assertEqual(snap.action, "send")
+            completed = self._record()
+            self.assertIsNotNone(completed)
+            assert completed is not None
+            self.assertTrue(completed.get("metadata_only_prefixes"))
+
 
 if __name__ == "__main__":
     unittest.main()
