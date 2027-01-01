@@ -21911,8 +21911,11 @@ def _collect_short_flag_spans(
     if parts and parts[0][0] == start:
       _, first_end, quote = parts[0]
     word = text[start:end].strip("\\\"'")
+    stem = word[:-1].rstrip("\\\"'")
     ends_phrase = word[-1:] in (",", ".", ":") and (
-        word[-2:-1].isalnum() or word[:-1].endswith(REDACTED)
+        stem[-1:].isalnum()
+        or stem.endswith(REDACTED)
+        or (bool(quote) and text[end - 1] == word[-1])
     )
     pending, line.pending = line.pending, None
     if pending is not None:
@@ -22061,6 +22064,8 @@ def _collect_short_flag_spans(
         if want != "overridden_image":
           line.take_args()
         line.add_flag(flag_re)
+      if ends_phrase:
+        _note_phrase_end(line)
       return
     if not line.in_args:
       line.flags = ()  # The command that sshpass runs starts here.

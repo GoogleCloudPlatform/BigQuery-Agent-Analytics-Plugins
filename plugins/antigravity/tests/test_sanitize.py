@@ -29676,6 +29676,66 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"Check docker run --rm --platform linux/amd64 mysql:8 -p {red} Next run sudo -E curl -u bob:{red} https://api.example",
         ),
         (
+            "Check docker run --rm --platform linux/amd64 mysql:8. Next run sudo -E curl -u bob:S3cr3tPW9 https://api.example",
+            f"Check docker run --rm --platform linux/amd64 mysql:8. Next run sudo -E curl -u bob:{red} https://api.example",
+        ),
+        (
+            "Check docker run --rm --platform linux/amd64 curlimages/curl:8, sudo -E redis-cli -a S3cr3tPW9 PING",
+            f"Check docker run --rm --platform linux/amd64 curlimages/curl:8, sudo -E redis-cli -a {red} PING",
+        ),
+        (
+            "Check docker run --rm --platform linux/amd64 mariadb:11: sudo -n curl -u bob:S3cr3tPW9 https://api.example",
+            f"Check docker run --rm --platform linux/amd64 mariadb:11: sudo -n curl -u bob:{red} https://api.example",
+        ),
+        (
+            "Check docker run --rm --platform linux/amd64 mysql:8. Next run ./redis-cli -a S3cr3tPW9 PING",
+            f"Check docker run --rm --platform linux/amd64 mysql:8. Next run ./redis-cli -a {red} PING",
+        ),
+        (
+            "Check docker run --rm --entrypoint=mysql alpine. Next run sudo -E curl -u bob:S3cr3tPW9 https://api.example",
+            f"Check docker run --rm --entrypoint=mysql alpine. Next run sudo -E curl -u bob:{red} https://api.example",
+        ),
+        (
+            'Check docker run --rm --platform linux/amd64 "mysql:8". Next run sudo -E curl -u bob:S3cr3tPW9 https://api.example',
+            f'Check docker run --rm --platform linux/amd64 "mysql:8". Next run sudo -E curl -u bob:{red} https://api.example',
+        ),
+        (
+            'Check docker run --rm --platform linux/amd64 mysql:8 -p"S3cr3t1". Next run sudo -E curl -u bob:S3cr3t2 https://api.example',
+            f"Check docker run --rm --platform linux/amd64 mysql:8 -p{red} Next run sudo -E curl -u bob:{red} https://api.example",
+        ),
+        (
+            "Check docker run --rm --platform linux/amd64 mysql:8 -p'S3cr3t1'. Next run sudo -E curl -u bob:S3cr3t2 https://api.example",
+            f"Check docker run --rm --platform linux/amd64 mysql:8 -p{red} Next run sudo -E curl -u bob:{red} https://api.example",
+        ),
+        (
+            'Check docker run --rm --platform linux/amd64 mysql:8 -p "S3cr3t1". Next run sudo -E curl -u bob:S3cr3t2 https://api.example',
+            f"Check docker run --rm --platform linux/amd64 mysql:8 -p {red} Next run sudo -E curl -u bob:{red} https://api.example",
+        ),
+        (
+            'Check docker run --rm --platform linux/amd64 mysql:8 "--version", Next run sudo -E curl -u bob:S3cr3t2 https://api.example',
+            f'Check docker run --rm --platform linux/amd64 mysql:8 "--version", Next run sudo -E curl -u bob:{red} https://api.example',
+        ),
+        (
+            'Check docker run --rm --platform linux/amd64 mysql:8 "--version": Next run sudo -E curl -u bob:S3cr3t2 https://api.example',
+            f'Check docker run --rm --platform linux/amd64 mysql:8 "--version": Next run sudo -E curl -u bob:{red} https://api.example',
+        ),
+        (
+            'Check docker run --rm --platform linux/amd64 mysql:8 "". Next run sudo -E curl -u bob:S3cr3t2 https://api.example',
+            f'Check docker run --rm --platform linux/amd64 mysql:8 "". Next run sudo -E curl -u bob:{red} https://api.example',
+        ),
+        (
+            "docker run --rm --platform linux/amd64 mysql:8.0 -u root -pS3cr3t1 db",
+            f"docker run --rm --platform linux/amd64 mysql:8.0 -u root -p{red} db",
+        ),
+        (
+            "docker run --rm --platform linux/amd64 mysql:8.0 --init-file /tmp/redis-cli -a public_arg",
+            "docker run --rm --platform linux/amd64 mysql:8.0 --init-file /tmp/redis-cli -a public_arg",
+        ),
+        (
+            'docker run --rm --platform linux/amd64 mysql:8 "." --init-file /tmp/redis-cli -a public_arg',
+            'docker run --rm --platform linux/amd64 mysql:8 "." --init-file /tmp/redis-cli -a public_arg',
+        ),
+        (
             "curl -s https://api.example/x. ls /var/lib/mysql -p /a",
             "curl -s https://api.example/x. ls /var/lib/mysql -p /a",
         ),
