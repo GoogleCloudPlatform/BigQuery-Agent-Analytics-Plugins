@@ -828,14 +828,18 @@ def _diag_string_end(
 # Empty strings that touch, up to the last one of them. This is
 # sanitize._EMPTY_STRINGS_RE.
 _DIAG_EMPTY_STRINGS_RE = {
-    unit: re.compile(rf"(?:''|{quote}{quote})+(?=''|{quote}{quote})")
+    unit: re.compile(rf"(?:{quote}{quote})+(?={quote}{quote})")
     for unit, quote in ((1, '"'), (2, r'\\"'), (4, r'\\{3}"'), (8, r'\\{7}"'))
 }
+_DIAG_EMPTY_SQ_STRINGS_RE = re.compile(r"(?:'')+(?='')")
 
 
 def _diag_last_empty_string(text: str, pos: int, opened: int) -> int:
     """Returns where the last one of the empty strings that touch at `pos` starts, or
     `pos`. A long run of them is so read once. This is sanitize._last_empty_string."""
+    if pos < len(text) and text[pos] == "'":
+        found = _DIAG_EMPTY_SQ_STRINGS_RE.match(text, pos)
+        return pos if found is None else found.end()
     run = _DIAG_EMPTY_STRINGS_RE.get(1 << opened.bit_length())
     found = None if run is None else run.match(text, pos)
     return pos if found is None else found.end()
@@ -3568,7 +3572,7 @@ def _diag_is_adj_empty_continuation(
         em_re = _DIAG_EMPTY_STRINGS_RE.get(run + 1)
         if em_re is not None:
             em_m = em_re.match(text, quote_at - run)
-            if em_m is not None and "''" not in text[quote_at - run : em_m.end()]:
+            if em_m is not None:
                 count = 1
                 pos_after = em_m.end()
                 next_open = _diag_backslashes_end(text, pos_after)
@@ -3801,6 +3805,32 @@ def _diag_glue_delim_collides(text: str, scan_from: int, scan_end: int) -> bool:
     return False
 
 
+def _diag_next_sensitive_list_flag(
+    text: str, start: int, state: list[int]
+) -> int:
+    """Returns the first sensitive `_DIAG_LIST_FLAG_RE` match index at or after
+    `start`, or `len(text)` if none exists, memoized monotonically in `state`.
+    This is sanitize._next_sensitive_list_flag."""
+    if state[0] != -1 and state[0] <= start <= state[1]:
+        return state[1]
+    pos = start
+    found = len(text)
+    while (m := _DIAG_LIST_FLAG_RE.search(text, pos)) is not None:
+        f_q, f_run = m[2], len(m[1])
+        if (
+            f_run in ((0, 1, 3, 7) if f_q == '"' else (0, 1, 2, 4, 8))
+            and _diag_fits_list_quote(m[5], len(m[4]), f_q, f_run)
+            and _diag_is_sensitive_list_flag(m[3])
+        ):
+            found = m.start()
+            break
+        next_pos = text.rfind(",", m.end(3), m.start(4))
+        pos = next_pos if next_pos > m.start() else m.end()
+    state[0] = start
+    state[1] = found
+    return found
+
+
 def _diag_list_chunk_state(
     text: str,
     quote_at: int,
@@ -3818,6 +3848,7 @@ def _diag_list_chunk_state(
     around: int,
     pair_memo: dict[tuple[int, int, int, bool], bool],
     end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]],
+    next_flag_cache: list[int],
 ) -> tuple[bool, bool, bool]:
     """Returns `(closed, clean, collided)` for a quoted continuation chunk at
     `quote_at`: whether a matching quote closes it before a valid post-string
@@ -3845,6 +3876,8 @@ def _diag_list_chunk_state(
     quoted_glue_start = -1
     quoted_scan_from = -1
     quoted_delim_from = -1
+    first_iter = True
+    empty_prefix_end = quote_at + 1
     while closed:
         if quote == "'" and run:
             end, closed = _diag_escaped_quote_end(
@@ -3906,6 +3939,10 @@ def _diag_list_chunk_state(
         glued_at, is_unquoted_glue, empty_end = _diag_adj_empty_glued_end(
             text, end, quote, run
         )
+        if first_iter:
+            if content_end == quote_at + 1 and empty_end > end:
+                empty_prefix_end = empty_end
+            first_iter = False
         if glued_at != -1:
             if is_unquoted_glue:
                 if unquoted_scan_from == -1:
@@ -3980,6 +4017,15 @@ def _diag_list_chunk_state(
                     limit = key_info[0]
                 break
             red_at = text.find("[REDACTED]", red_at + 10, scan_end)
+        if not has_delimited_key and quote != first and (closed or unquoted_scan_from == -1):
+            flag_at = _diag_next_sensitive_list_flag(
+                text, quote_at + 1, next_flag_cache
+            )
+            if flag_at < scan_end:
+                has_delimited_key = True
+                limit = min(limit, flag_at)
+    if unquoted_scan_from != -1 or quoted_scan_from != -1:
+        limit = min(limit, empty_prefix_end)
     clean = not (has_delimited_key or collided)
     chunk_close_cache[cache_key] = (quote_at, limit, closed, clean, collided)
     return closed, clean, collided
@@ -4003,7 +4049,9 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
         tuple[int, int, bool, bool, bool],
     ] = {}
     empty_cache: dict[tuple[str, int], tuple[int, int, bool]] = {}
+    esc_empty_cache: dict[int, tuple[int, int, bool]] = {}
     cont_cache: dict[int, tuple[int, int, bool]] = {}
+    next_flag_cache = [-1, -1]
     pos = 0
     while (m := _DIAG_LIST_FLAG_RE.search(text, pos)) is not None:
         # The next item may be a flag too.
@@ -4108,6 +4156,7 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                                         around,
                                         pair_memo,
                                         end_cache,
+                                        next_flag_cache,
                                     )
                                 )
                                 is_stray_quote = not chunk_clean or (
@@ -4158,6 +4207,7 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                                 around,
                                 pair_memo,
                                 end_cache,
+                                next_flag_cache,
                             )
                         )
                         is_empty_next = (
@@ -4188,28 +4238,43 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                             and next_q == "'"
                             and next_run > 0
                         ):
-                            em_cur = after_em + 1
-                            n_text = len(text)
-                            while True:
-                                em_o = _diag_backslashes_end(text, em_cur)
-                                if (
-                                    em_o >= n_text
-                                    or text[em_o] != "'"
-                                    or em_o - em_cur != next_run
-                                ):
-                                    break
-                                em_c = _diag_backslashes_end(text, em_o + 1)
-                                if (
-                                    em_c >= n_text
-                                    or text[em_c] != "'"
-                                    or em_c - (em_o + 1) != next_run
-                                ):
-                                    break
-                                em_cur = em_c + 1
-                            esc_empty_stray = (
-                                _DIAG_AFTER_PUNCT_STRAY_RE.match(text, em_cur)
-                                is not None
-                            )
+                            em_start = after_em + 1
+                            em_cached = esc_empty_cache.get(next_run)
+                            if (
+                                em_cached is not None
+                                and em_cached[0] <= em_start <= em_cached[1]
+                                and (em_start - em_cached[0]) % (2 * (next_run + 1))
+                                == 0
+                            ):
+                                esc_empty_stray = em_cached[2]
+                            else:
+                                em_cur = em_start
+                                n_text = len(text)
+                                while True:
+                                    em_o = _diag_backslashes_end(text, em_cur)
+                                    if (
+                                        em_o >= n_text
+                                        or text[em_o] != "'"
+                                        or em_o - em_cur != next_run
+                                    ):
+                                        break
+                                    em_c = _diag_backslashes_end(text, em_o + 1)
+                                    if (
+                                        em_c >= n_text
+                                        or text[em_c] != "'"
+                                        or em_c - (em_o + 1) != next_run
+                                    ):
+                                        break
+                                    em_cur = em_c + 1
+                                esc_empty_stray = (
+                                    _DIAG_AFTER_PUNCT_STRAY_RE.match(text, em_cur)
+                                    is not None
+                                )
+                                esc_empty_cache[next_run] = (
+                                    em_start,
+                                    em_cur,
+                                    esc_empty_stray,
+                                )
                         if chunk_closed and (
                             (is_flag_first and not chunk_clean)
                             or (
@@ -4261,6 +4326,7 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                             around,
                             pair_memo,
                             end_cache,
+                            next_flag_cache,
                         )
                         if not chunk_clean or (
                             _DIAG_AFTER_PUNCT_STRAY_RE.match(
@@ -4304,6 +4370,7 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                         around,
                         pair_memo,
                         end_cache,
+                        next_flag_cache,
                     )
                     if not chunk_clean:
                         is_stray_quote = True

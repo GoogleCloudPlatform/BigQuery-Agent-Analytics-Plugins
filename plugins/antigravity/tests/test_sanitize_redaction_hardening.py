@@ -3735,6 +3735,109 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 row = sanitize.sanitize_value({"cmd": control})
                 self.assertEqual(row["cmd"], control)
 
+    def test_cross_quote_flag_swallow_cache_cap_and_linear_empty_runs(self) -> None:
+        secret = "Zz9SecretToken42"
+        other_secret = "SecretOne99"
+
+        # Cross-quote short-flag continuations must stop before a subsequent
+        # sensitive list flag instead of swallowing it across all four surfaces.
+        cross_quote_cases = (
+            f'["--password", "-p" \'x, "--token", "users\' {secret}"]',
+            f"['--password', '-p' \"x, '--token', 'a\" {secret}']",
+            f'["--password", "-p" \'x, "--token", "part1"\', {secret}\']',
+            f'["--password", "-p" \'x, "--host", "h", "--token", "users\' {secret}"]',
+            f'["--password", "-p" \'x, "--host", "--token", "users\' {secret}"]',
+            f'["--password", "-p" \'{other_secret}\', "--token", "{secret}"]',
+            json.dumps(
+                {"cmd": f'["--password", "-p" \'x, "--token", "users\' {secret}"]'}
+            ),
+            json.dumps(
+                {"cmd": f"['--password', '-p' \"x, '--token', 'a\" {secret}']"}
+            ),
+            json.dumps(
+                {"cmd": f'["--password", "-p" \'x, "--token", "part1"\', {secret}\']'}
+            ),
+            json.dumps(
+                {
+                    "outer": json.dumps(
+                        {
+                            "cmd": (
+                                f'["--password", "-p" \'x, "--token", "users\' {secret}"]'
+                            )
+                        }
+                    )
+                }
+            ),
+            # Cache-limit isolation: an earlier list flag scanning glued empty
+            # chunks must not poison chunk_close_cache for a subsequent flag.
+            f'["--token", "-x" \'\'\'{secret},x\']',
+            f'["--password", "-p" \'foo, "--token", "-x" \'\'\'{secret},x\']',
+            f'["--password", "-p" \'foo, "--host", "h", "--token", "-x" \'\'\'{secret},x\']',
+            json.dumps(
+                {
+                    "cmd": (
+                        f'["--password", "-p" \'foo, "--token", "-x" \'\'\'{secret},x\']'
+                    )
+                }
+            ),
+        )
+        for text in cross_quote_cases:
+            for label, fn in self._surfaces():
+                with self.subTest(surface=label, text=text[:64]):
+                    got = fn(text)
+                    self.assertNotIn(secret, got)
+                    self.assertNotIn(other_secret, got)
+                    self.assertEqual(fn(got), got)
+                    if label == "RT" and text.startswith("{"):
+                        json.loads(got)
+            row = sanitize.sanitize_value({"cmd": text})
+            self.assertNotIn(secret, row["cmd"])
+            self.assertNotIn(other_secret, row["cmd"])
+
+        # Glued semicolon without a following space after a single-quoted key
+        # inside JSON strings must still fail closed across compact, indent=2,
+        # and nested JSON payloads.
+        glued_semi_obj = {
+            "before": "it's ok",
+            "cmd": f'grep \'token=\' f;echo "{secret}"',
+            "after": "can't drop KeepSafeVal88",
+        }
+        for payload in (
+            json.dumps(glued_semi_obj),
+            json.dumps(glued_semi_obj, indent=2),
+            json.dumps({"outer": json.dumps(glued_semi_obj)}),
+        ):
+            for label, fn in (
+                ("RT", sanitize.redact_text),
+                ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+            ):
+                with self.subTest(surface=label, glued_semi=payload[:64]):
+                    got = fn(payload)
+                    self.assertNotIn(secret, got)
+                    self.assertIn("KeepSafeVal88", got)
+                    self.assertEqual(fn(got), got)
+                    if label == "RT":
+                        json.loads(got)
+            row = sanitize.sanitize_value({"cmd": payload})
+            self.assertNotIn(secret, row["cmd"])
+            self.assertIn("KeepSafeVal88", row["cmd"])
+
+        # Long escaped empty single-quote runs and alternating/repeated empty
+        # quote runs must stay functional and idempotent across all surfaces.
+        n_pairs = 250
+        long_empty_cases = (
+            r"'[\'--password\', \'-p\'" + (r"\'\'" * n_pairs) + r" \'x\']'",
+            '["--password", "-p"' + ('""\'\'' * n_pairs) + ' "x"]',
+            "['--password', '-p'" + ('\'\'""' * n_pairs) + " 'x']",
+            '["--password", "-p"' + ('""\'\'""' * n_pairs) + ' "x"]',
+            '["--password", "-p"' + ('""' * n_pairs) + 'x]',
+        )
+        for text in long_empty_cases:
+            for label, fn in self._surfaces():
+                with self.subTest(surface=label, empty_run=text[:48]):
+                    got = fn(text)
+                    self.assertEqual(fn(got), got)
+
 
 if __name__ == "__main__":
     unittest.main()
