@@ -673,7 +673,6 @@ class _ListedRows:
     loaded_non_metadata_only_at: dict[str, float] = dataclasses.field(default_factory=dict)
     loaded_metadata_only_seq: dict[str, int] = dataclasses.field(default_factory=dict)
     loaded_non_metadata_only_seq: dict[str, int] = dataclasses.field(default_factory=dict)
-    loaded_non_metadata_only_outbox_ids: set[str] = dataclasses.field(default_factory=set)
     ended_uncertain_pos: dict[str, dict[str, tuple[float, int, bool, int]]] = dataclasses.field(
         default_factory=dict
     )
@@ -700,6 +699,7 @@ class _ListedRows:
         default_factory=dict
     )
     loaded_latest_digests: dict[str, set[str]] = dataclasses.field(default_factory=dict)
+    loaded_latest_pos: dict[str, tuple[float, int]] = dataclasses.field(default_factory=dict)
     loaded_prefix_digests: dict[tuple[str, str], set[str]] = dataclasses.field(
         default_factory=dict
     )
@@ -4017,6 +4017,7 @@ class _Run:
             loaded_uncertain_privacy_exec_pos: dict[str, tuple[float, int]] = {}
             loaded_latest_seq: dict[str, int] = {}
             loaded_latest_digests: dict[str, set[str]] = {}
+            loaded_latest_pos: dict[str, tuple[float, int]] = {}
             loaded_prefix_digests: dict[tuple[str, str], set[str]] = {}
             loaded_meta_latest_seq: dict[str, int] = {}
             loaded_non_meta_latest_seq: dict[str, int] = {}
@@ -4156,12 +4157,22 @@ class _Run:
                             else:
                                 digest = entry_digests[idx]
                                 loaded_digests.setdefault(row_id, set()).add(digest)
+                                effective_seq = (
+                                    _lookup_aside_seq(row_id, digest, origin_at_keys)
+                                    if has_origin
+                                    else batch_seq
+                                )
+                                pos = (effective_at, effective_seq)
                                 prev_lseq = loaded_latest_seq.get(row_id, -1)
                                 if batch_seq > prev_lseq:
                                     loaded_latest_seq[row_id] = batch_seq
                                     loaded_latest_digests[row_id] = {digest}
+                                    loaded_latest_pos[row_id] = pos
                                 elif batch_seq == prev_lseq:
                                     loaded_latest_digests.setdefault(row_id, set()).add(digest)
+                                    prev_lpos = loaded_latest_pos.get(row_id)
+                                    if prev_lpos is None or _pos_gt_prefer_seq(pos, prev_lpos):
+                                        loaded_latest_pos[row_id] = pos
                                 entry_row_prefixes: set[str] = set()
                                 if entry_prefix is not None:
                                     entry_row_prefixes.add(entry_prefix)
@@ -4177,12 +4188,6 @@ class _Run:
                                         loaded_prefix_digests.setdefault((row_id, pfx), set()).add(
                                             digest
                                         )
-                                effective_seq = (
-                                    _lookup_aside_seq(row_id, digest, origin_at_keys)
-                                    if has_origin
-                                    else batch_seq
-                                )
-                                pos = (effective_at, effective_seq)
                                 if row_id in entry_meta_ids:
                                     prev_pos = loaded_metadata_only_pos.get(row_id)
                                     if prev_pos is None or _pos_gt_prefer_seq(pos, prev_pos):
@@ -4463,7 +4468,6 @@ class _Run:
                 if prefixes
             }
             loaded_metadata_only_outbox_ids = set(all_loaded_meta_prefixes)
-            loaded_non_metadata_only_outbox_ids = set(all_loaded_non_meta_prefixes)
             for row_id, blocked in blocked_prefixes.items():
                 prefixes = loaded_prefixes.get(row_id)
                 if prefixes:
@@ -4497,7 +4501,6 @@ class _Run:
                 loaded_non_metadata_only_at=loaded_non_metadata_only_at,
                 loaded_metadata_only_seq=loaded_metadata_only_seq,
                 loaded_non_metadata_only_seq=loaded_non_metadata_only_seq,
-                loaded_non_metadata_only_outbox_ids=loaded_non_metadata_only_outbox_ids,
                 ended_uncertain_pos=ended_uncertain_pos,
                 ended_copy_origins=ended_copy_origins,
                 ended_copy_upper_seq=ended_copy_upper_seq,
@@ -4516,6 +4519,7 @@ class _Run:
                 loaded_uncertain_privacy_without_struct=loaded_uncertain_privacy_without_struct,
                 loaded_uncertain_privacy_exec_pos=loaded_uncertain_privacy_exec_pos,
                 loaded_latest_digests=loaded_latest_digests,
+                loaded_latest_pos=loaded_latest_pos,
                 loaded_prefix_digests=loaded_prefix_digests,
                 loaded_meta_prefix_struct_digests=loaded_meta_prefix_struct_digests,
                 loaded_meta_all_struct_digests=loaded_meta_all_struct_digests,
@@ -4971,21 +4975,65 @@ class _Run:
             return "keep"
         if not co_pending and row_id in listed.loaded_any:
             return "loaded"
+        pm = _row_privacy_mode(row)
+        projected_co_pending = (
+            isinstance(envelope, Mapping)
+            and isinstance(envelope.get("projected_co_pending_ids"), list)
+            and row_id in envelope["projected_co_pending_ids"]
+        )
+        quarantined_at = (
+            origin_at
+            if origin_at is not None
+            else _envelope_quarantined_at(envelope, filename=filename)
+        )
+        quarantined_seq = origin_seq if origin_at is not None else -1
         if not co_pending and line is not None:
             row_digest = _row_digest(line)
             has_scoped = row_id in listed.loaded_latest_digests or (
                 pending_prefix is not None
                 and (row_id, pending_prefix) in listed.loaded_prefix_digests
             )
-            if has_scoped and not on_purpose:
+            latest_pos = listed.loaded_latest_pos.get(row_id)
+            stale_on_purpose = (
+                on_purpose
+                and not projected_co_pending
+                and quarantined_at is not None
+                and latest_pos is not None
+                and _pos_cmp((quarantined_at, quarantined_seq), latest_pos) < 0
+            )
+            if has_scoped and not stale_on_purpose:
                 if row_digest in listed.loaded_latest_digests.get(row_id, ()) or (
                     pending_prefix is not None
                     and row_digest in listed.loaded_prefix_digests.get((row_id, pending_prefix), ())
                 ):
-                    return "loaded"
+                    if projected_co_pending:
+                        row_struct = _row_meta_digest(row) if isinstance(row, Mapping) else None
+                        if pm == "metadata_only":
+                            exec_pos = _matching_struct_exec_pos(
+                                row_struct,
+                                listed.loaded_meta_struct_exec_pos.get(row_id),
+                                listed.loaded_meta_exec_pos.get(row_id),
+                            )
+                        else:
+                            exec_pos = _matching_struct_exec_pos(
+                                row_struct,
+                                listed.loaded_non_meta_struct_exec_pos.get(row_id),
+                                listed.loaded_non_meta_exec_pos.get(row_id),
+                            )
+                        if exec_pos is None:
+                            exec_pos = _matching_struct_exec_pos(
+                                row_struct,
+                                listed.loaded_uncertain_privacy_struct_exec_pos.get(row_id),
+                                listed.loaded_uncertain_privacy_exec_pos.get(row_id),
+                            )
+                        if not _Run._has_blocking_uncertain_aside(
+                            row_id, pending_prefix, listed, exec_pos
+                        ):
+                            return "loaded"
+                    else:
+                        return "loaded"
             elif row_digest in listed.loaded_digests.get(row_id, ()):
                 return "loaded"
-        pm = _row_privacy_mode(row)
         outbox_allowed = (
             pending_prefix is not None
             and pending_prefix not in listed.blocked_prefixes.get(row_id, ())
@@ -5044,12 +5092,6 @@ class _Run:
             and pending_prefix in listed.loaded_legacy_prefixes.get(row_id, ())
         ):
             return "loaded"
-        quarantined_at = (
-            origin_at
-            if origin_at is not None
-            else _envelope_quarantined_at(envelope, filename=filename)
-        )
-        quarantined_seq = origin_seq if origin_at is not None else -1
         env_upper_seq = _Run._envelope_copy_upper_seq(envelope, listed, filename=filename)
         meta_at = listed.loaded_metadata_only_at.get(row_id)
         meta_seq = listed.loaded_metadata_only_seq.get(row_id, -1)
@@ -5154,7 +5196,7 @@ class _Run:
         if (
             pm == "metadata_only"
             and non_meta_at is not None
-            and (latest_is_non_meta or on_purpose or same_prefix_non_meta)
+            and (on_purpose or same_prefix_non_meta)
         ):
             use_same_non_meta = (
                 same_prefix_non_meta
@@ -5220,17 +5262,7 @@ class _Run:
                 and not post_load_quarantined
                 and (latest_is_non_meta or quarantined_at is not None or matched_pre_switch_dl)
             )
-            outbox_non_meta_applies = (
-                not on_purpose
-                and pending_prefix is not None
-                and (
-                    same_prefix_non_meta
-                    or (
-                        latest_is_non_meta
-                        and row_id in listed.loaded_non_metadata_only_outbox_ids
-                    )
-                )
-            )
+            outbox_non_meta_applies = same_prefix_non_meta
             if on_purpose_allowed or outbox_non_meta_applies:
                 non_meta_exec_pos = _matching_struct_exec_pos(
                     row_struct,
@@ -5567,6 +5599,12 @@ class _Run:
         eff_rows = list(rows)
         eff_lines = list(lines)
         projected_any = False
+        prior_projected = envelope.get("projected_co_pending_ids")
+        co_pending_projected_ids: set[str] = (
+            {rid for rid in prior_projected if isinstance(rid, str) and rid}
+            if isinstance(prior_projected, list)
+            else set()
+        )
         seen_co_pending: set[str] = set()
         for at, row_id in enumerate(ids):
             orig_row = rows[at]
@@ -5605,6 +5643,8 @@ class _Run:
                 eff_lines[at] = eff_line
                 projected_any = True
                 projected_this = True
+                if row_co_pending and row_id:
+                    co_pending_projected_ids.add(row_id)
             if deferred_in_loop:
                 if row_id:
                     seen_co_pending.add(row_id)
@@ -5930,10 +5970,17 @@ class _Run:
             except OSError:
                 src_st = None
             overflow_rows = [eff_rows[at] for at in overflow]
+            split_proj_ids = {
+                ids[at] for at in overflow if ids[at] and ids[at] in co_pending_projected_ids
+            }
 
             def _create_split() -> tuple[Path, bool]:
                 split_path, created = self._write_split_pending(
-                    path, envelope, overflow_rows, src_st
+                    path,
+                    envelope,
+                    overflow_rows,
+                    src_st,
+                    projected_co_pending_ids=split_proj_ids,
                 )
                 split_written.append(split_path)
                 return split_path, created
@@ -5944,6 +5991,14 @@ class _Run:
         published_path = path
         if keep or stays:
             rewritten_env = _with_filename_origin(envelope, path.name, left)
+            if sealing and defer_after_rewrite is not None:
+                kept_proj_ids = {
+                    ids[at] for at in keep if ids[at] and ids[at] in co_pending_projected_ids
+                }
+                if kept_proj_ids:
+                    rewritten_env["projected_co_pending_ids"] = sorted(kept_proj_ids)
+                elif "projected_co_pending_ids" in rewritten_env:
+                    rewritten_env.pop("projected_co_pending_ids", None)
             if create_split is not None:
                 published = _rewrite_pending(
                     self.dest,
@@ -6025,6 +6080,8 @@ class _Run:
         envelope: Mapping[str, Any],
         overflow_rows: list[Any],
         st: os.stat_result | None,
+        *,
+        projected_co_pending_ids: Collection[str] | None = None,
     ) -> tuple[Path, bool]:
         """Write distinct-digest overflow rows into a deterministic pending sibling file.
 
@@ -6035,6 +6092,10 @@ class _Run:
         split_env = _with_filename_origin(
             envelope, path.name, overflow_rows, strip_pending_dead_letters=True
         )
+        if projected_co_pending_ids:
+            split_env["projected_co_pending_ids"] = sorted(projected_co_pending_ids)
+        elif "projected_co_pending_ids" in split_env:
+            split_env.pop("projected_co_pending_ids", None)
         payload = _envelope_bytes(split_env)
         digest = hashlib.sha256(payload).hexdigest()
         outbox_prefix = _outbox_batch_prefix(path.name)
