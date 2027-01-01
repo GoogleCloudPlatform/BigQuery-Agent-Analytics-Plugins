@@ -76259,6 +76259,292 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
     self.assertTrue(tcs_c2)
     self.assertNotEqual(tcs_c2[0]["invocation_id"], inv1_c)
 
+  def test_half_numbered_mid_tool_cancel_closes_on_prior_turn_without_cross_turn_reuse(
+      self,
+  ) -> None:
+    """Half-numbered mid-tool cancels close on inv-1 while preserving cross-turn ID reuse guards."""
+    # (a) PreToolUse numbered (stepIdx=2), late PostToolUse unnumbered (no stepIdx).
+    env_a, tfile_a, _ = self._make_env("half_num_pre_only")
+    ca = {
+        "conversationId": "conv-half-num-pre",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_a),
+    }
+
+    def fire_a(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**ca, **kw}, env=env_a, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    inv1_a = fire_a("PreInvocation", lastUserInput="t1")[0]["invocation_id"]
+    fire_a("PreToolUse", stepIdx=2, toolCall={"id": "cid-1", "name": "run_command"})
+    fire_a("Stop", executionNum=1, terminationReason="CANCELLED", fullyIdle=True)
+    inv2_a = fire_a("PreInvocation", lastUserInput="t2", initialNumSteps=4)[0][
+        "invocation_id"
+    ]
+    self.assertNotEqual(inv1_a, inv2_a)
+    self._append(
+        tfile_a,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "content": "Command exited with code 0.\nturn2 ok",
+        },
+    )
+    r_late_a = fire_a(
+        "PostToolUse",
+        toolCall={"id": "cid-1", "name": "run_command"},
+        error="Cancelled",
+    )
+    with state.locked_conversation_state(
+        Path(env_a["BQAA_STATE_DIR"]), ca["conversationId"]
+    ) as st_a:
+      self.assertNotIn("cid-1", st_a.get("open_tool_spans") or {})
+    err_a = [
+        r
+        for r in r_late_a
+        if r["event_type"] == "TOOL_COMPLETED" and r["status"] == "ERROR"
+    ]
+    ok_a = [
+        r
+        for r in r_late_a
+        if r["event_type"] == "TOOL_COMPLETED" and r["status"] == "OK"
+    ]
+    self.assertEqual(len(err_a), 1)
+    self.assertEqual(err_a[0]["invocation_id"], inv1_a)
+    self.assertEqual(len(ok_a), 1)
+    self.assertEqual(ok_a[0]["invocation_id"], inv2_a)
+
+    # (b) PreToolUse unnumbered (no stepIdx), late PostToolUse numbered (stepIdx=2 < 4).
+    env_b, tfile_b, _ = self._make_env("half_num_post_only")
+    cb = {
+        "conversationId": "conv-half-num-post",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_b),
+    }
+
+    def fire_b(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**cb, **kw}, env=env_b, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    inv1_b = fire_b("PreInvocation", lastUserInput="t1")[0]["invocation_id"]
+    fire_b("PreToolUse", toolCall={"id": "cid-1", "name": "run_command"})
+    fire_b("Stop", executionNum=1, terminationReason="CANCELLED", fullyIdle=True)
+    fire_b("PreInvocation", lastUserInput="t2", initialNumSteps=4)
+    r_late_b = fire_b(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"id": "cid-1", "name": "run_command"},
+        error="Cancelled",
+    )
+    with state.locked_conversation_state(
+        Path(env_b["BQAA_STATE_DIR"]), cb["conversationId"]
+    ) as st_b:
+      self.assertNotIn("cid-1", st_b.get("open_tool_spans") or {})
+    tcs_b = [r for r in r_late_b if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs_b), 1)
+    self.assertEqual(tcs_b[0]["invocation_id"], inv1_b)
+
+    # (c) Negative controls: cross-turn ID reuse at/above ceiling, flag off, or stale completed_ms.
+    spans_ceil = {
+        "cid-1": {
+            "span_id": "sp1",
+            "trace_id": "t1",
+            "step_idx": None,
+            "name": "run_command",
+        }
+    }
+    self.assertIsNone(
+        hook_entrypoint._pop_tool_span_entry(
+            spans_ceil,
+            "cid-1",
+            True,
+            4,
+            tool_name="run_command",
+            trace_id="t2",
+            prior_turn_step_ceiling=4,
+            allow_unnumbered_prior_close=True,
+        )
+    )
+    self.assertIn("cid-1", spans_ceil)
+    spans_off = {
+        "cid-1": {
+            "span_id": "sp1",
+            "trace_id": "t1",
+            "step_idx": 2,
+            "name": "run_command",
+        }
+    }
+    self.assertIsNone(
+        hook_entrypoint._pop_tool_span_entry(
+            spans_off,
+            "cid-1",
+            False,
+            None,
+            tool_name="run_command",
+            trace_id="t2",
+            prior_turn_step_ceiling=4,
+            allow_unnumbered_prior_close=False,
+        )
+    )
+    spans_comp = {
+        "cid-1": {
+            "span_id": "sp1",
+            "trace_id": "t1",
+            "step_idx": 2,
+            "name": "run_command",
+            "completed_ms": 100,
+        }
+    }
+    self.assertIsNone(
+        hook_entrypoint._pop_tool_span_entry(
+            spans_comp,
+            "cid-1",
+            False,
+            None,
+            tool_name="run_command",
+            trace_id="t2",
+            now_ms=200,
+            prior_turn_step_ceiling=4,
+            allow_unnumbered_prior_close=True,
+        )
+    )
+
+  def test_late_turn1_post_tool_use_before_unread_turn2_prompt_stays_on_turn1(
+      self,
+  ) -> None:
+    """Late Turn-1 PostToolUse before Turn 2 USER_INPUT stays on inv-1 and preserves Turn 2 prompt."""
+    for late_err, tag in (("", "ok"), ("Command timed out", "fail")):
+      env, tfile, _ = self._make_env(f"late_t1_before_t2_prompt_{tag}")
+      common = {
+          "conversationId": f"conv-late-t1-prompt-{tag}",
+          "workspacePaths": [str(self.ws)],
+          "transcriptPath": str(tfile),
+      }
+
+      def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev, {**common, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+        return out
+
+      self._append(
+          tfile,
+          {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "turn 1"},
+          {
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "tool_calls": [{"id": "call-abc", "name": "run_command"}],
+          },
+          {
+              "step_index": 2,
+              "type": "RUN_COMMAND",
+              "status": "DONE",
+              "tool_call_id": "call-abc",
+              "exit_code": 0,
+              "content": "Command exited with code 0.\nok1",
+          },
+          {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "done1"},
+      )
+      inv1 = fire("PreInvocation", lastUserInput="turn 1")[0]["invocation_id"]
+      fire("PreToolUse", stepIdx=2, toolCall={"id": "call-abc", "name": "run_command"})
+      fire(
+          "PostToolUse",
+          stepIdx=2,
+          toolCall={"id": "call-abc", "name": "run_command"},
+          result="ok1",
+      )
+      fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+      self._append(
+          tfile,
+          {"step_index": 4, "type": "USER_INPUT", "status": "DONE", "content": "turn 2"},
+      )
+      late_kw: dict[str, object] = (
+          {"error": late_err} if late_err else {"result": "ok1"}
+      )
+      r_late = fire(
+          "PostToolUse",
+          stepIdx=2,
+          toolCall={"id": "call-abc", "name": "run_command"},
+          **late_kw,
+      )
+      if late_err:
+        self.assertEqual(len(r_late), 1)
+        self.assertEqual(r_late[0]["invocation_id"], inv1)
+        self.assertEqual(r_late[0]["status"], "ERROR")
+        self.assertTrue(
+            json.loads(str(r_late[0]["attributes"])).get("hook_failure_override")
+        )
+      else:
+        self.assertEqual(r_late, [])
+
+      # Turn 2 PreInvocation still gets prompt + INVOCATION_STARTING together in inv-2.
+      r_t2 = fire("PreInvocation", lastUserInput="turn 2", initialNumSteps=4)
+      inv2_ids = {r["invocation_id"] for r in r_t2}
+      self.assertEqual(len(inv2_ids), 1)
+      self.assertNotIn(inv1, inv2_ids)
+      t2_types = {r["event_type"] for r in r_t2}
+      self.assertIn("USER_MESSAGE_RECEIVED", t2_types)
+      self.assertIn("INVOCATION_STARTING", t2_types)
+
+    # Negative control: Turn 2 PostToolUse with stepIdx >= USER_INPUT(4) opens Turn 2.
+    env_n, tfile_n, _ = self._make_env("late_t1_before_t2_prompt_neg")
+    cn = {
+        "conversationId": "conv-late-t1-prompt-neg",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_n),
+    }
+
+    def fire_n(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**cn, **kw}, env=env_n, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    self._append(
+        tfile_n,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "turn 1"},
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "tool_call_id": "call-abc",
+            "exit_code": 0,
+            "content": "ok1",
+        },
+    )
+    inv1_n = fire_n("PreInvocation", lastUserInput="turn 1")[0]["invocation_id"]
+    fire_n(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"id": "call-abc", "name": "run_command"},
+        result="ok1",
+    )
+    fire_n("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    self._append(
+        tfile_n,
+        {"step_index": 4, "type": "USER_INPUT", "status": "DONE", "content": "turn 2"},
+    )
+    r_t2_new = fire_n(
+        "PostToolUse",
+        stepIdx=6,
+        toolCall={"id": "call-abc", "name": "run_command"},
+        result="ok2",
+    )
+    tcs_n = [r for r in r_t2_new if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertTrue(tcs_n)
+    self.assertNotEqual(tcs_n[-1]["invocation_id"], inv1_n)
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -2543,8 +2543,24 @@ def _pop_tool_span_entry(
               )
               or (
                   allow_unnumbered_prior_close
-                  and not has_step_idx
-                  and not entry_has_step
+                  and (
+                      (
+                          not has_step_idx
+                          and (
+                              not entry_has_step
+                              or (
+                                  prior_turn_step_ceiling > 0
+                                  and entry_step < prior_turn_step_ceiling
+                              )
+                          )
+                      )
+                      or (
+                          has_step_idx
+                          and not entry_has_step
+                          and prior_turn_step_ceiling > 0
+                          and step_idx < prior_turn_step_ceiling
+                      )
+                  )
               )
           )
           if not is_late_prior_close:
@@ -3050,6 +3066,7 @@ def _peek_new_unread_tool_step(
   )
   min_stopped_step = min(stopped_steps_set) if stopped_steps_set else None
   skipped_own_uh = False
+  seen_later_user_input = False
   for s in peek_steps:
     if not isinstance(s, Mapping):
       continue
@@ -3079,6 +3096,14 @@ def _peek_new_unread_tool_step(
       ):
         skipped_own_uh = True
         continue
+      if (
+          not rotated
+          and has_int_step
+          and s_u_has_int
+          and step_idx < s_u_idx
+      ):
+        seen_later_user_input = True
+        continue
       return True
     if not transcript_mod.step_is_tool_step(s):
       continue
@@ -3086,7 +3111,7 @@ def _peek_new_unread_tool_step(
     s_has_int = isinstance(s_idx, int) and not isinstance(s_idx, bool)
     if has_int_step:
       if s_has_int and s_idx == step_idx:
-        if rotated:
+        if rotated or seen_later_user_input:
           return True
         if prev_sig is not None:
           if not transcript_mod._tool_sig_matches(
