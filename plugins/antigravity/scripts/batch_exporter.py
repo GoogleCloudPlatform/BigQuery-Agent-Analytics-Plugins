@@ -387,6 +387,7 @@ _FILTERED_ERROR_RE = re.compile(
 )
 # metadata_only rows that fit_row_bytes() shrank keep this in their preview.
 _META_MARKER_RE = re.compile(r'"privacy_mode"\s*:\s*"metadata_only"')
+_FULL_MARKER_RE = re.compile(r'(?<!\\)"privacy_mode"\s*:\s*"full"')
 _LINK_UNSUPPORTED_ERRNOS = frozenset(
     code
     for code in (
@@ -521,6 +522,7 @@ class _Item:
     metadata_only_ids: str = ""  # row ids sealed with attributes.privacy_mode == "metadata_only"
     origin_at: float | None = None  # earliest quarantine/failure wall time for on_purpose replays
     row_meta_digests: str = ""  # privacy-safe structural metadata digest per row
+    uncertain_privacy_ids: str = ""  # truncated row ids whose privacy_mode could not be recovered
 
 
 @dataclasses.dataclass(frozen=True)
@@ -561,7 +563,13 @@ class _Aside:
     meta_digests: frozenset[str] | None = None  # structural digests when row_meta_digests exists
 
     def lists(
-        self, line: bytes | None, pending_prefix: str | None, *, row: Any = None
+        self,
+        line: bytes | None,
+        pending_prefix: str | None,
+        *,
+        row: Any = None,
+        row_metadata_only: bool | None = None,
+        source_line: bytes | None = None,
     ) -> bool:
         """Whether a pending row with this id is the one the file was sealed with.
 
@@ -581,12 +589,15 @@ class _Aside:
             return self.prefix is None
         if line is not None and _row_digest(line) in self.digests:
             return True
+        if source_line is not None and _row_digest(source_line) in self.digests:
+            return True
         if self.shares_batch(pending_prefix):
-            if (
-                line is None
-                or not self.privacy_known
-                or self.metadata_only != (_row_privacy_mode(row) == "metadata_only")
-            ):
+            incoming_meta = (
+                (_row_privacy_mode(row) == "metadata_only")
+                if row_metadata_only is None
+                else row_metadata_only
+            )
+            if line is None or not self.privacy_known or self.metadata_only != incoming_meta:
                 if (
                     self.meta_digests is not None
                     and isinstance(row, Mapping)
@@ -598,7 +609,13 @@ class _Aside:
         return False
 
     def has_place_for(
-        self, line: bytes | None, pending_prefix: str | None, *, row: Any = None
+        self,
+        line: bytes | None,
+        pending_prefix: str | None,
+        *,
+        row: Any = None,
+        row_metadata_only: bool | None = None,
+        source_line: bytes | None = None,
     ) -> bool:
         """Whether a pending row with this id may take the place of the sealed one in its copy.
 
@@ -609,9 +626,13 @@ class _Aside:
         again in files of the same batch, and an outbox row must not steal a
         non-outbox sealed slot (nor vice versa).
         """
-        return self.lists(line, pending_prefix, row=row) or (
-            line is None and self.prefix is None and pending_prefix is None
-        )
+        return self.lists(
+            line,
+            pending_prefix,
+            row=row,
+            row_metadata_only=row_metadata_only,
+            source_line=source_line,
+        ) or (line is None and self.prefix is None and pending_prefix is None)
 
     def shares_batch(self, pending_prefix: str | None) -> bool:
         """Whether a pending file of this outbox batch prefix is of the same outbox batch."""
@@ -664,6 +685,49 @@ class _ListedRows:
     loaded_non_meta_prefixes: dict[str, set[str]] = dataclasses.field(default_factory=dict)
     loaded_meta_exec_pos: dict[str, tuple[float, int]] = dataclasses.field(default_factory=dict)
     loaded_non_meta_exec_pos: dict[str, tuple[float, int]] = dataclasses.field(default_factory=dict)
+    loaded_uncertain_privacy_prefixes: dict[str, set[str]] = dataclasses.field(
+        default_factory=dict
+    )
+    loaded_uncertain_privacy_struct_digests: dict[str, set[str]] = dataclasses.field(
+        default_factory=dict
+    )
+    loaded_uncertain_privacy_without_struct: set[str] = dataclasses.field(default_factory=set)
+    loaded_uncertain_privacy_exec_pos: dict[str, tuple[float, int]] = dataclasses.field(
+        default_factory=dict
+    )
+    loaded_latest_digests: dict[str, set[str]] = dataclasses.field(default_factory=dict)
+    loaded_prefix_digests: dict[tuple[str, str], set[str]] = dataclasses.field(
+        default_factory=dict
+    )
+    loaded_meta_prefix_struct_digests: dict[tuple[str, str], set[str]] = dataclasses.field(
+        default_factory=dict
+    )
+    loaded_meta_all_struct_digests: dict[str, set[str]] = dataclasses.field(default_factory=dict)
+    loaded_meta_prefix_without_struct: set[tuple[str, str]] = dataclasses.field(default_factory=set)
+    loaded_non_meta_prefix_struct_digests: dict[tuple[str, str], set[str]] = dataclasses.field(
+        default_factory=dict
+    )
+    loaded_non_meta_all_struct_digests: dict[str, set[str]] = dataclasses.field(
+        default_factory=dict
+    )
+    loaded_non_meta_prefix_without_struct: set[tuple[str, str]] = dataclasses.field(
+        default_factory=set
+    )
+    loaded_meta_struct_exec_pos: dict[str, dict[str, tuple[float, int]]] = dataclasses.field(
+        default_factory=dict
+    )
+    loaded_non_meta_struct_exec_pos: dict[str, dict[str, tuple[float, int]]] = dataclasses.field(
+        default_factory=dict
+    )
+    loaded_uncertain_privacy_prefix_struct_digests: dict[tuple[str, str], set[str]] = (
+        dataclasses.field(default_factory=dict)
+    )
+    loaded_uncertain_privacy_prefix_without_struct: set[tuple[str, str]] = dataclasses.field(
+        default_factory=set
+    )
+    loaded_uncertain_privacy_struct_exec_pos: dict[str, dict[str, tuple[float, int]]] = (
+        dataclasses.field(default_factory=dict)
+    )
 
 
 def _is_int(value: Any) -> bool:
@@ -1135,6 +1199,29 @@ def _row_attrs_truncated(row: Mapping[str, Any]) -> bool:
     return row.get("is_truncated") is True and (not isinstance(parsed, Mapping) or not parsed)
 
 
+def _exec_pos_gt(cand: tuple[float, int], prev: tuple[float, int]) -> bool:
+    """Order BigQuery load execution positions by monotonic ``batch_seq`` when available."""
+    if cand[1] >= 0 and prev[1] >= 0:
+        return cand[1] > prev[1]
+    return cand > prev
+
+
+def _matching_struct_exec_pos(
+    struct_digest: str | None,
+    by_struct: Mapping[str, tuple[float, int]] | None,
+    fallback: tuple[float, int] | None,
+) -> tuple[float, int] | None:
+    """Return the latest execution position bound to a structural digest matching ``struct_digest``."""
+    if not by_struct or struct_digest is None:
+        return fallback
+    best: tuple[float, int] | None = None
+    for known_digest, pos in by_struct.items():
+        if _meta_digest_matches(struct_digest, (known_digest,)):
+            if best is None or _exec_pos_gt(pos, best):
+                best = pos
+    return best
+
+
 def _meta_digest_matches(digest: str, known: Collection[str]) -> bool:
     """Whether split ``BBBBAAAA`` structural digest ``digest`` matches any entry in ``known``.
 
@@ -1239,13 +1326,17 @@ def _row_privacy_mode(row: Any) -> str | None:
         return "metadata_only"
     if isinstance(attrs, dict):
         preview = attrs.get("preview")
-        if (
-            attrs.get("truncated") is True
-            and isinstance(preview, str)
-            and _META_MARKER_RE.search(preview) is not None
-        ):
-            return "metadata_only"
+        if attrs.get("truncated") is True and isinstance(preview, str):
+            if _META_MARKER_RE.search(preview) is not None:
+                return "metadata_only"
+            if _FULL_MARKER_RE.search(preview) is not None:
+                return "full"
     return None
+
+
+def _row_privacy_uncertain(row: Any) -> bool:
+    """Whether byte-cap truncation erased ``privacy_mode`` so mode is unknown."""
+    return isinstance(row, Mapping) and _row_privacy_mode(row) is None and _row_attrs_truncated(row)
 
 
 def _asides(
@@ -1273,6 +1364,11 @@ def _asides(
             meta_digests.setdefault(row_id, set()).add(meta_digest)
     privacy_known = "metadata_only_ids" in entry
     meta_ids = set(_split_ids(entry["metadata_only_ids"])) if privacy_known else set()
+    uncertain_privacy_ids = (
+        set(_split_ids(entry["uncertain_privacy_ids"]))
+        if "uncertain_privacy_ids" in entry
+        else set()
+    )
     prefix = _outbox_batch_prefix(entry["name"])
     fallback_origin_seq = batch_seq if default_origin_seq is None else default_origin_seq
     return {
@@ -1284,7 +1380,7 @@ def _asides(
             prefix,
             metadata_only=row_id in meta_ids,
             batch_seq=batch_seq,
-            privacy_known=privacy_known,
+            privacy_known=privacy_known and row_id not in uncertain_privacy_ids,
             origin_seq=(
                 origin_seqs.get(row_id, fallback_origin_seq)
                 if origin_seqs is not None
@@ -2175,20 +2271,21 @@ def _rows_listed(entry: Mapping[str, Any]) -> bool:
             and _HEX_RE.match(row_meta_digests) is not None
         ):
             return False
-    if "metadata_only_ids" in entry:
-        meta_ids = entry["metadata_only_ids"]
-        if not (
-            isinstance(meta_ids, str)
-            and (
-                meta_ids == ""
-                or (
-                    len(meta_ids) % ROW_ID_HEX == 0
-                    and _HEX_RE.match(meta_ids) is not None
-                    and _holds(entry, {"row_ids": meta_ids})
+    for ids_key in ("metadata_only_ids", "uncertain_privacy_ids"):
+        if ids_key in entry:
+            listed_ids = entry[ids_key]
+            if not (
+                isinstance(listed_ids, str)
+                and (
+                    listed_ids == ""
+                    or (
+                        len(listed_ids) % ROW_ID_HEX == 0
+                        and _HEX_RE.match(listed_ids) is not None
+                        and _holds(entry, {"row_ids": listed_ids})
+                    )
                 )
-            )
-        ):
-            return False
+            ):
+                return False
     if "origin_at" in entry and not _is_finite(entry["origin_at"]):
         return False
     return True
@@ -2639,6 +2736,70 @@ def _taken_again(claim: Path, final: Path) -> bool:
     return True  # gone once more: both are the claimed file now, as _give_back finds out
 
 
+def _parent_name_before_split(
+    parent_name: str, split_name: str, content: bytes, dest_dir: Path
+) -> str:
+    """Pick a parent pending filename guaranteed to sort strictly before ``split_name``.
+
+    When ``ENAMETOOLONG`` causes :meth:`_Run._write_split_pending` to clip a
+    long parent stem to 160 UTF-8 bytes (or a compact fallback), ``split_name``
+    can sort before ``parent_name`` because ``'.'`` precedes alphanumeric and
+    non-ASCII characters. Returning ``<split_base>.json`` (or an earlier
+    sequence sibling when that slot is occupied) keeps ``parent < split`` on
+    disk across crashes and restarts.
+    """
+    if parent_name < split_name:
+        return parent_name
+    digest = hashlib.sha256(content).hexdigest()
+    split_stem = split_name[:-5] if split_name.endswith(".json") else split_name
+    candidates: list[str] = []
+    match = _SPLIT_SEQ_SUFFIX_RE.match(split_stem)
+    if match is not None:
+        split_base = match.group(1)
+        seq = int(match.group(2).lstrip("z"))
+        if seq <= 1:
+            candidates.append(f"{split_base}.json")
+        prev_seq = max(0, seq - 1)
+        prev_tag = f"{prev_seq:04d}" if prev_seq < 10000 else f"z{prev_seq:08d}"
+        candidates.extend(
+            (
+                f"{split_base}.s-{prev_tag}-{digest[:8]}.json",
+                f"{split_base}.s-{prev_tag}-{digest[:4]}.json",
+            )
+        )
+    else:
+        replay_compact = _REPLAY_COMPACT_SPLIT_RE.match(split_stem)
+        if replay_compact is not None:
+            seq = int(replay_compact.group(1).lstrip("z"))
+            prev_seq = max(0, seq - 1)
+            prev_tag = f"{prev_seq:04d}" if prev_seq < 10000 else f"z{prev_seq:08d}"
+            candidates.extend(
+                (
+                    f"{_REPLAY_PREFIX}s-{prev_tag}-{digest[:8]}.json",
+                    f"{_REPLAY_PREFIX}s-{prev_tag}-{digest[:4]}.json",
+                )
+            )
+        elif split_name.startswith(_REPLAY_PREFIX):
+            candidates.extend(
+                (
+                    f"{_REPLAY_PREFIX}s-0000-{digest[:8]}.json",
+                    f"{_REPLAY_PREFIX}s-0000-{digest[:4]}.json",
+                )
+            )
+        else:
+            candidates.extend(
+                (
+                    f"s-0000-{digest[:8]}.json",
+                    f"s-0000-{digest[:4]}.json",
+                )
+            )
+    ordered = [cand for cand in candidates if cand < split_name and _safe_name(cand)]
+    for cand in ordered:
+        if not os.path.lexists(dest_dir / cand):
+            return cand
+    return ordered[0] if ordered else parent_name
+
+
 def _rewrite_pending(
     dest_dir: Path,
     filename: str,
@@ -2654,9 +2815,10 @@ def _rewrite_pending(
     existing file is moved aside with :func:`_move_aside`, its claimed bytes
     are compared with ``seen``, and only on an exact match does the staged
     file take the place of the claim, which :func:`_give_back` then publishes
-    at ``filename`` (or a fresh pending name when that one is taken again, or
-    on POSIX filesystems without hard links). So the remaining rows are in one
-    file at any moment, and a call that is stopped leaves no second one.
+    at ``filename`` (or a companion name before a clipped split sibling, or a
+    fresh pending name when that one is taken again, or on POSIX filesystems
+    without hard links). So the remaining rows are in one file at any moment,
+    and a call that is stopped leaves no second one.
     Returns the published ``Path``, or ``None`` when the file changed or is
     gone, or when a file that took its name holds some of the rows as well:
     then the next call reads what is there.
@@ -2667,6 +2829,7 @@ def _rewrite_pending(
     stem = hashlib.sha256(filename.encode("utf-8", "surrogatepass")).hexdigest()[:16]
     content = _envelope_bytes(envelope)
     staged: Path | None = _spool._stage_bytes_temp(dest_dir, stem, content)
+    publish_name = filename
     try:
         try:
             claim = _move_aside(dest_dir, filename)
@@ -2692,6 +2855,10 @@ def _rewrite_pending(
                 split_path, created = before_replace()
                 if created:
                     split_created = split_path
+                if split_path.name < filename:
+                    publish_name = _parent_name_before_split(
+                        filename, split_path.name, content, dest_dir
+                    )
             except BaseException:
                 _try_give_back(claim, filename)
                 raise
@@ -2713,7 +2880,7 @@ def _rewrite_pending(
                 os.unlink(str(staged))
             except OSError:
                 pass
-    published = _give_back(claim, filename)
+    published = _give_back(claim, publish_name)
     try:
         if _spool._open_regular_nofollow_read(published) != content:
             return None
@@ -3665,6 +3832,27 @@ class _Run:
             loaded_non_metadata_only_pos: dict[str, tuple[float, int]] = {}
             loaded_meta_exec_pos: dict[str, tuple[float, int]] = {}
             loaded_non_meta_exec_pos: dict[str, tuple[float, int]] = {}
+            loaded_uncertain_privacy_prefixes: dict[str, set[str]] = {}
+            loaded_uncertain_privacy_struct_digests: dict[str, set[str]] = {}
+            loaded_uncertain_privacy_without_struct: set[str] = set()
+            loaded_uncertain_privacy_exec_pos: dict[str, tuple[float, int]] = {}
+            loaded_latest_seq: dict[str, int] = {}
+            loaded_latest_digests: dict[str, set[str]] = {}
+            loaded_prefix_digests: dict[tuple[str, str], set[str]] = {}
+            loaded_meta_latest_seq: dict[str, int] = {}
+            loaded_non_meta_latest_seq: dict[str, int] = {}
+            loaded_unc_latest_seq: dict[str, int] = {}
+            loaded_meta_prefix_struct_digests: dict[tuple[str, str], set[str]] = {}
+            loaded_meta_all_struct_digests: dict[str, set[str]] = {}
+            loaded_meta_prefix_without_struct: set[tuple[str, str]] = set()
+            loaded_non_meta_prefix_struct_digests: dict[tuple[str, str], set[str]] = {}
+            loaded_non_meta_all_struct_digests: dict[str, set[str]] = {}
+            loaded_non_meta_prefix_without_struct: set[tuple[str, str]] = set()
+            loaded_meta_struct_exec_pos: dict[str, dict[str, tuple[float, int]]] = {}
+            loaded_non_meta_struct_exec_pos: dict[str, dict[str, tuple[float, int]]] = {}
+            loaded_uncertain_privacy_prefix_struct_digests: dict[tuple[str, str], set[str]] = {}
+            loaded_uncertain_privacy_prefix_without_struct: set[tuple[str, str]] = set()
+            loaded_uncertain_privacy_struct_exec_pos: dict[str, dict[str, tuple[float, int]]] = {}
             aside_origin_seq: dict[tuple[str, str, float], int] = {}
             ended_uncertain_pos: dict[str, dict[str, tuple[float, int, bool]]] = {}
             ended_copy_origins: dict[str, tuple[float, int]] = {}
@@ -3715,6 +3903,11 @@ class _Run:
                             if has_privacy
                             else set()
                         )
+                        entry_uncertain_privacy_ids = (
+                            set(_split_ids(entry["uncertain_privacy_ids"]))
+                            if "uncertain_privacy_ids" in entry
+                            else set()
+                        )
                         if entry_meta_ids:
                             loaded_metadata_only.update(entry_meta_ids)
                             if entry_digests is None:
@@ -3731,7 +3924,7 @@ class _Run:
                                             loaded_metadata_only_from_replay.discard(mid)
                                     if exec_pos is not None:
                                         prev_exec = loaded_meta_exec_pos.get(mid)
-                                        if prev_exec is None or exec_pos > prev_exec:
+                                        if prev_exec is None or _exec_pos_gt(exec_pos, prev_exec):
                                             loaded_meta_exec_pos[mid] = exec_pos
                         for idx, row_id in enumerate(ids):
                             if entry_digests is None:
@@ -3739,14 +3932,27 @@ class _Run:
                             else:
                                 digest = entry_digests[idx]
                                 loaded_digests.setdefault(row_id, set()).add(digest)
-                                row_prefixes = loaded_prefixes.setdefault(row_id, set())
+                                prev_lseq = loaded_latest_seq.get(row_id, -1)
+                                if batch_seq > prev_lseq:
+                                    loaded_latest_seq[row_id] = batch_seq
+                                    loaded_latest_digests[row_id] = {digest}
+                                elif batch_seq == prev_lseq:
+                                    loaded_latest_digests.setdefault(row_id, set()).add(digest)
+                                entry_row_prefixes: set[str] = set()
                                 if entry_prefix is not None:
-                                    row_prefixes.add(entry_prefix)
+                                    entry_row_prefixes.add(entry_prefix)
                                 prior = seen_digest_prefixes.get((row_id, digest))
                                 if prior:
-                                    row_prefixes.update(prior)
+                                    entry_row_prefixes.update(prior)
                                 if legacy_prefixes:
-                                    row_prefixes.update(legacy_prefixes)
+                                    entry_row_prefixes.update(legacy_prefixes)
+                                row_prefixes = loaded_prefixes.setdefault(row_id, set())
+                                if entry_row_prefixes:
+                                    row_prefixes.update(entry_row_prefixes)
+                                    for pfx in entry_row_prefixes:
+                                        loaded_prefix_digests.setdefault((row_id, pfx), set()).add(
+                                            digest
+                                        )
                                 effective_seq = (
                                     aside_origin_seq.get(
                                         (row_id, digest, effective_at),
@@ -3766,54 +3972,153 @@ class _Run:
                                             loaded_metadata_only_from_replay.discard(row_id)
                                     if exec_pos is not None:
                                         prev_exec = loaded_meta_exec_pos.get(row_id)
-                                        if prev_exec is None or exec_pos > prev_exec:
+                                        if prev_exec is None or _exec_pos_gt(exec_pos, prev_exec):
                                             loaded_meta_exec_pos[row_id] = exec_pos
+                                    prev_mseq = loaded_meta_latest_seq.get(row_id, -1)
+                                    if batch_seq > prev_mseq:
+                                        loaded_meta_latest_seq[row_id] = batch_seq
+                                        if entry_meta_digests is not None:
+                                            loaded_meta_struct_digests[row_id] = {
+                                                entry_meta_digests[idx]
+                                            }
+                                        else:
+                                            loaded_meta_struct_digests.pop(row_id, None)
+                                            loaded_meta_without_struct.add(row_id)
+                                    elif batch_seq == prev_mseq:
+                                        if entry_meta_digests is not None:
+                                            loaded_meta_struct_digests.setdefault(
+                                                row_id, set()
+                                            ).add(entry_meta_digests[idx])
+                                        else:
+                                            loaded_meta_without_struct.add(row_id)
                                     if entry_meta_digests is not None:
-                                        loaded_meta_struct_digests.setdefault(
+                                        m_dig = entry_meta_digests[idx]
+                                        loaded_meta_all_struct_digests.setdefault(
                                             row_id, set()
-                                        ).add(entry_meta_digests[idx])
+                                        ).add(m_dig)
+                                        if exec_pos is not None:
+                                            by_dig = loaded_meta_struct_exec_pos.setdefault(
+                                                row_id, {}
+                                            )
+                                            prev_d = by_dig.get(m_dig)
+                                            if prev_d is None or _exec_pos_gt(exec_pos, prev_d):
+                                                by_dig[m_dig] = exec_pos
+                                        for pfx in entry_row_prefixes:
+                                            loaded_meta_prefix_struct_digests.setdefault(
+                                                (row_id, pfx), set()
+                                            ).add(m_dig)
                                     else:
-                                        loaded_meta_without_struct.add(row_id)
+                                        for pfx in entry_row_prefixes:
+                                            loaded_meta_prefix_without_struct.add((row_id, pfx))
                                     meta_prefixes = loaded_meta_prefixes.setdefault(row_id, set())
-                                    if entry_prefix is not None:
-                                        meta_prefixes.add(entry_prefix)
-                                    if prior:
-                                        meta_prefixes.update(prior)
-                                    if legacy_prefixes:
-                                        meta_prefixes.update(legacy_prefixes)
+                                    if entry_row_prefixes:
+                                        meta_prefixes.update(entry_row_prefixes)
+                                elif row_id in entry_uncertain_privacy_ids:
+                                    if exec_pos is not None:
+                                        prev_exec = loaded_uncertain_privacy_exec_pos.get(row_id)
+                                        if prev_exec is None or _exec_pos_gt(exec_pos, prev_exec):
+                                            loaded_uncertain_privacy_exec_pos[row_id] = exec_pos
+                                    prev_useq = loaded_unc_latest_seq.get(row_id, -1)
+                                    if batch_seq > prev_useq:
+                                        loaded_unc_latest_seq[row_id] = batch_seq
+                                        if entry_meta_digests is not None:
+                                            loaded_uncertain_privacy_struct_digests[row_id] = {
+                                                entry_meta_digests[idx]
+                                            }
+                                        else:
+                                            loaded_uncertain_privacy_struct_digests.pop(
+                                                row_id, None
+                                            )
+                                            loaded_uncertain_privacy_without_struct.add(row_id)
+                                    elif batch_seq == prev_useq:
+                                        if entry_meta_digests is not None:
+                                            loaded_uncertain_privacy_struct_digests.setdefault(
+                                                row_id, set()
+                                            ).add(entry_meta_digests[idx])
+                                        else:
+                                            loaded_uncertain_privacy_without_struct.add(row_id)
+                                    if entry_meta_digests is not None:
+                                        m_dig = entry_meta_digests[idx]
+                                        if exec_pos is not None:
+                                            by_dig = (
+                                                loaded_uncertain_privacy_struct_exec_pos.setdefault(
+                                                    row_id, {}
+                                                )
+                                            )
+                                            prev_d = by_dig.get(m_dig)
+                                            if prev_d is None or _exec_pos_gt(exec_pos, prev_d):
+                                                by_dig[m_dig] = exec_pos
+                                        for pfx in entry_row_prefixes:
+                                            loaded_uncertain_privacy_prefix_struct_digests.setdefault(
+                                                (row_id, pfx), set()
+                                            ).add(m_dig)
+                                    else:
+                                        for pfx in entry_row_prefixes:
+                                            loaded_uncertain_privacy_prefix_without_struct.add(
+                                                (row_id, pfx)
+                                            )
+                                    unc_prefixes = loaded_uncertain_privacy_prefixes.setdefault(
+                                        row_id, set()
+                                    )
+                                    if entry_row_prefixes:
+                                        unc_prefixes.update(entry_row_prefixes)
                                 elif has_privacy:
                                     prev_pos = loaded_non_metadata_only_pos.get(row_id)
                                     if prev_pos is None or pos > prev_pos:
                                         loaded_non_metadata_only_pos[row_id] = pos
                                     if exec_pos is not None:
                                         prev_exec = loaded_non_meta_exec_pos.get(row_id)
-                                        if prev_exec is None or exec_pos > prev_exec:
+                                        if prev_exec is None or _exec_pos_gt(exec_pos, prev_exec):
                                             loaded_non_meta_exec_pos[row_id] = exec_pos
+                                    prev_nseq = loaded_non_meta_latest_seq.get(row_id, -1)
+                                    if batch_seq > prev_nseq:
+                                        loaded_non_meta_latest_seq[row_id] = batch_seq
+                                        if entry_meta_digests is not None:
+                                            loaded_non_meta_struct_digests[row_id] = {
+                                                entry_meta_digests[idx]
+                                            }
+                                        else:
+                                            loaded_non_meta_struct_digests.pop(row_id, None)
+                                            loaded_non_meta_without_struct.add(row_id)
+                                    elif batch_seq == prev_nseq:
+                                        if entry_meta_digests is not None:
+                                            loaded_non_meta_struct_digests.setdefault(
+                                                row_id, set()
+                                            ).add(entry_meta_digests[idx])
+                                        else:
+                                            loaded_non_meta_without_struct.add(row_id)
                                     if entry_meta_digests is not None:
-                                        loaded_non_meta_struct_digests.setdefault(
+                                        m_dig = entry_meta_digests[idx]
+                                        loaded_non_meta_all_struct_digests.setdefault(
                                             row_id, set()
-                                        ).add(entry_meta_digests[idx])
+                                        ).add(m_dig)
+                                        if exec_pos is not None:
+                                            by_dig = loaded_non_meta_struct_exec_pos.setdefault(
+                                                row_id, {}
+                                            )
+                                            prev_d = by_dig.get(m_dig)
+                                            if prev_d is None or _exec_pos_gt(exec_pos, prev_d):
+                                                by_dig[m_dig] = exec_pos
+                                        for pfx in entry_row_prefixes:
+                                            loaded_non_meta_prefix_struct_digests.setdefault(
+                                                (row_id, pfx), set()
+                                            ).add(m_dig)
                                     else:
-                                        loaded_non_meta_without_struct.add(row_id)
+                                        for pfx in entry_row_prefixes:
+                                            loaded_non_meta_prefix_without_struct.add(
+                                                (row_id, pfx)
+                                            )
                                     non_meta_prefixes = loaded_non_meta_prefixes.setdefault(
                                         row_id, set()
                                     )
-                                    if entry_prefix is not None:
-                                        non_meta_prefixes.add(entry_prefix)
-                                    if prior:
-                                        non_meta_prefixes.update(prior)
-                                    if legacy_prefixes:
-                                        non_meta_prefixes.update(legacy_prefixes)
+                                    if entry_row_prefixes:
+                                        non_meta_prefixes.update(entry_row_prefixes)
                                 else:
                                     legacy_row_prefixes = loaded_legacy_prefixes.setdefault(
                                         row_id, set()
                                     )
-                                    if entry_prefix is not None:
-                                        legacy_row_prefixes.add(entry_prefix)
-                                    if prior:
-                                        legacy_row_prefixes.update(prior)
-                                    if legacy_prefixes:
-                                        legacy_row_prefixes.update(legacy_prefixes)
+                                    if entry_row_prefixes:
+                                        legacy_row_prefixes.update(entry_row_prefixes)
                         continue
                     row_origin_seqs: dict[str, int] = {}
                     if entry_digests is not None:
@@ -3953,6 +4258,27 @@ class _Run:
                 loaded_non_meta_prefixes=all_loaded_non_meta_prefixes,
                 loaded_meta_exec_pos=loaded_meta_exec_pos,
                 loaded_non_meta_exec_pos=loaded_non_meta_exec_pos,
+                loaded_uncertain_privacy_prefixes=loaded_uncertain_privacy_prefixes,
+                loaded_uncertain_privacy_struct_digests=loaded_uncertain_privacy_struct_digests,
+                loaded_uncertain_privacy_without_struct=loaded_uncertain_privacy_without_struct,
+                loaded_uncertain_privacy_exec_pos=loaded_uncertain_privacy_exec_pos,
+                loaded_latest_digests=loaded_latest_digests,
+                loaded_prefix_digests=loaded_prefix_digests,
+                loaded_meta_prefix_struct_digests=loaded_meta_prefix_struct_digests,
+                loaded_meta_all_struct_digests=loaded_meta_all_struct_digests,
+                loaded_meta_prefix_without_struct=loaded_meta_prefix_without_struct,
+                loaded_non_meta_prefix_struct_digests=loaded_non_meta_prefix_struct_digests,
+                loaded_non_meta_all_struct_digests=loaded_non_meta_all_struct_digests,
+                loaded_non_meta_prefix_without_struct=loaded_non_meta_prefix_without_struct,
+                loaded_meta_struct_exec_pos=loaded_meta_struct_exec_pos,
+                loaded_non_meta_struct_exec_pos=loaded_non_meta_struct_exec_pos,
+                loaded_uncertain_privacy_prefix_struct_digests=(
+                    loaded_uncertain_privacy_prefix_struct_digests
+                ),
+                loaded_uncertain_privacy_prefix_without_struct=(
+                    loaded_uncertain_privacy_prefix_without_struct
+                ),
+                loaded_uncertain_privacy_struct_exec_pos=loaded_uncertain_privacy_struct_exec_pos,
             )
         return self.ended_rows
 
@@ -4224,6 +4550,8 @@ class _Run:
         if load_exec_pos is None:
             return False
         load_exec_at, load_exec_seq = load_exec_pos
+        if found.batch_seq >= 0 and load_exec_seq >= 0:
+            return found.batch_seq > load_exec_seq
         raw_completed = found.batch.get("completed_at")
         if not _is_finite(raw_completed) or not _is_finite(load_exec_at):
             return True
@@ -4259,21 +4587,117 @@ class _Run:
         on_purpose: bool = False,
     ) -> bool:
         """Whether a projected row converges to an already-loaded metadata_only row."""
-        if eff_line is not None and _row_digest(eff_line) in listed.loaded_digests.get(row_id, ()):
-            return True
-        if not isinstance(eff_row, Mapping) or row_id in listed.loaded_meta_without_struct:
+        eff_struct = _row_meta_digest(eff_row) if isinstance(eff_row, Mapping) else None
+        same_meta_prefix = (
+            not on_purpose
+            and pending_prefix is not None
+            and pending_prefix in listed.loaded_meta_prefixes.get(row_id, ())
+        )
+        same_unc_prefix = (
+            not on_purpose
+            and pending_prefix is not None
+            and pending_prefix in listed.loaded_uncertain_privacy_prefixes.get(row_id, ())
+        )
+        if eff_line is not None:
+            eff_digest = _row_digest(eff_line)
+            has_scoped = row_id in listed.loaded_latest_digests or (
+                pending_prefix is not None
+                and (row_id, pending_prefix) in listed.loaded_prefix_digests
+            )
+            if has_scoped:
+                matched_latest = eff_digest in listed.loaded_latest_digests.get(row_id, ())
+                matched_prefix = (
+                    (same_meta_prefix or same_unc_prefix)
+                    and pending_prefix is not None
+                    and eff_digest in listed.loaded_prefix_digests.get((row_id, pending_prefix), ())
+                )
+                if matched_latest or matched_prefix:
+                    exec_pos = _matching_struct_exec_pos(
+                        eff_struct,
+                        listed.loaded_meta_struct_exec_pos.get(row_id),
+                        listed.loaded_meta_exec_pos.get(row_id),
+                    )
+                    if exec_pos is None and same_unc_prefix:
+                        exec_pos = _matching_struct_exec_pos(
+                            eff_struct,
+                            listed.loaded_uncertain_privacy_struct_exec_pos.get(row_id),
+                            listed.loaded_uncertain_privacy_exec_pos.get(row_id),
+                        )
+                    if on_purpose or not _Run._has_blocking_uncertain_aside(
+                        row_id, pending_prefix, listed, exec_pos
+                    ):
+                        return True
+            elif eff_digest in listed.loaded_digests.get(row_id, ()):
+                return True
+        if eff_struct is None:
             return False
-        known_meta_struct = listed.loaded_meta_struct_digests.get(row_id)
-        if not known_meta_struct:
-            return False
-        if not on_purpose and _Run._has_blocking_uncertain_aside(
-            row_id,
-            pending_prefix,
-            listed,
-            listed.loaded_meta_exec_pos.get(row_id),
-        ):
-            return False
-        return _meta_digest_matches(_row_meta_digest(eff_row), known_meta_struct)
+        use_same_meta = (
+            same_meta_prefix
+            and pending_prefix is not None
+            and (
+                (row_id, pending_prefix) in listed.loaded_meta_prefix_struct_digests
+                or (row_id, pending_prefix) in listed.loaded_meta_prefix_without_struct
+            )
+        )
+        without_meta = (
+            (row_id, pending_prefix) in listed.loaded_meta_prefix_without_struct
+            if use_same_meta
+            else row_id in listed.loaded_meta_without_struct
+        )
+        if not without_meta:
+            known_meta_struct = (
+                listed.loaded_meta_prefix_struct_digests.get((row_id, pending_prefix))
+                if use_same_meta
+                else listed.loaded_meta_struct_digests.get(row_id)
+            )
+            meta_exec_pos = _matching_struct_exec_pos(
+                eff_struct,
+                listed.loaded_meta_struct_exec_pos.get(row_id),
+                listed.loaded_meta_exec_pos.get(row_id),
+            )
+            if (
+                known_meta_struct
+                and not (
+                    not on_purpose
+                    and _Run._has_blocking_uncertain_aside(
+                        row_id, pending_prefix, listed, meta_exec_pos
+                    )
+                )
+                and _meta_digest_matches(eff_struct, known_meta_struct)
+            ):
+                return True
+        if same_unc_prefix and pending_prefix is not None:
+            use_same_unc = (
+                (row_id, pending_prefix) in listed.loaded_uncertain_privacy_prefix_struct_digests
+                or (row_id, pending_prefix) in listed.loaded_uncertain_privacy_prefix_without_struct
+            )
+            without_unc = (
+                (row_id, pending_prefix) in listed.loaded_uncertain_privacy_prefix_without_struct
+                if use_same_unc
+                else row_id in listed.loaded_uncertain_privacy_without_struct
+            )
+            if not without_unc:
+                known_unc_struct = (
+                    listed.loaded_uncertain_privacy_prefix_struct_digests.get(
+                        (row_id, pending_prefix)
+                    )
+                    if use_same_unc
+                    else listed.loaded_uncertain_privacy_struct_digests.get(row_id)
+                )
+                unc_exec_pos = _matching_struct_exec_pos(
+                    eff_struct,
+                    listed.loaded_uncertain_privacy_struct_exec_pos.get(row_id),
+                    listed.loaded_uncertain_privacy_exec_pos.get(row_id),
+                )
+                if (
+                    known_unc_struct
+                    and not _Run._has_blocking_uncertain_aside(
+                        row_id, pending_prefix, listed, unc_exec_pos
+                    )
+                    and _meta_digest_matches(eff_struct, known_unc_struct)
+                ):
+                    return True
+        return False
 
     def _project_metadata_only_row(self, row: Any) -> Any:
         raw_cap = getattr(self.cfg, "max_row_bytes", 512 * 1024)
@@ -4322,10 +4746,16 @@ class _Run:
         ):
             cross_prefix_loaded = (
                 pm != "metadata_only"
-                and pending_prefix in listed.loaded_meta_prefixes.get(row_id, ())
+                and (
+                    pending_prefix in listed.loaded_meta_prefixes.get(row_id, ())
+                    or pending_prefix in listed.loaded_uncertain_privacy_prefixes.get(row_id, ())
+                )
             ) or (
                 pm == "metadata_only"
-                and pending_prefix in listed.loaded_non_meta_prefixes.get(row_id, ())
+                and (
+                    pending_prefix in listed.loaded_non_meta_prefixes.get(row_id, ())
+                    or pending_prefix in listed.loaded_uncertain_privacy_prefixes.get(row_id, ())
+                )
             )
             if not cross_prefix_loaded:
                 known_same_struct = (
@@ -4405,16 +4835,44 @@ class _Run:
                 )
             )
             if on_purpose_allowed or outbox_meta_applies:
-                known_meta_struct = listed.loaded_meta_struct_digests.get(row_id)
+                use_same_meta = (
+                    same_prefix_meta
+                    and pending_prefix is not None
+                    and (
+                        (row_id, pending_prefix) in listed.loaded_meta_prefix_struct_digests
+                        or (row_id, pending_prefix) in listed.loaded_meta_prefix_without_struct
+                    )
+                )
+                known_meta_struct = (
+                    listed.loaded_meta_prefix_struct_digests.get((row_id, pending_prefix))
+                    if use_same_meta
+                    else (
+                        listed.loaded_meta_all_struct_digests.get(row_id)
+                        or listed.loaded_meta_struct_digests.get(row_id)
+                        if on_purpose
+                        else listed.loaded_meta_struct_digests.get(row_id)
+                    )
+                )
+                without_meta_struct = (
+                    (row_id, pending_prefix) in listed.loaded_meta_prefix_without_struct
+                    if use_same_meta
+                    else row_id in listed.loaded_meta_without_struct
+                )
+                row_struct = _row_meta_digest(row) if isinstance(row, Mapping) else None
                 if (
-                    isinstance(row, Mapping)
-                    and row_id not in listed.loaded_meta_without_struct
+                    row_struct is not None
+                    and not without_meta_struct
                     and known_meta_struct
-                    and not _meta_digest_matches(_row_meta_digest(row), known_meta_struct)
+                    and not _meta_digest_matches(row_struct, known_meta_struct)
                 ):
                     return "project_metadata_only"
+                meta_exec_pos = _matching_struct_exec_pos(
+                    row_struct,
+                    listed.loaded_meta_struct_exec_pos.get(row_id),
+                    listed.loaded_meta_exec_pos.get(row_id),
+                )
                 if outbox_meta_applies and _Run._has_blocking_uncertain_aside(
-                    row_id, pending_prefix, listed, listed.loaded_meta_exec_pos.get(row_id)
+                    row_id, pending_prefix, listed, meta_exec_pos
                 ):
                     return "project_metadata_only"
                 return "loaded"
@@ -4423,11 +4881,35 @@ class _Run:
             and non_meta_at is not None
             and (latest_is_non_meta or on_purpose or same_prefix_non_meta)
         ):
-            known_struct = listed.loaded_non_meta_struct_digests.get(row_id)
+            use_same_non_meta = (
+                same_prefix_non_meta
+                and pending_prefix is not None
+                and (
+                    (row_id, pending_prefix) in listed.loaded_non_meta_prefix_struct_digests
+                    or (row_id, pending_prefix) in listed.loaded_non_meta_prefix_without_struct
+                )
+            )
+            known_struct = (
+                listed.loaded_non_meta_prefix_struct_digests.get((row_id, pending_prefix))
+                if use_same_non_meta
+                else (
+                    listed.loaded_non_meta_all_struct_digests.get(row_id)
+                    or listed.loaded_non_meta_struct_digests.get(row_id)
+                    if on_purpose
+                    else listed.loaded_non_meta_struct_digests.get(row_id)
+                )
+            )
+            without_non_meta_struct = (
+                (row_id, pending_prefix) in listed.loaded_non_meta_prefix_without_struct
+                if use_same_non_meta
+                else row_id in listed.loaded_non_meta_without_struct
+            )
+            row_struct = _row_meta_digest(row) if isinstance(row, Mapping) else None
             if (
-                row_id not in listed.loaded_non_meta_without_struct
+                row_struct is not None
+                and not without_non_meta_struct
                 and known_struct
-                and not _meta_digest_matches(_row_meta_digest(row), known_struct)
+                and not _meta_digest_matches(row_struct, known_struct)
             ):
                 return "keep"
             exempt, matched_pre_switch_dl = _Run._matches_cross_privacy_aside(
@@ -4466,11 +4948,56 @@ class _Run:
                 )
             )
             if on_purpose_allowed or outbox_non_meta_applies:
+                non_meta_exec_pos = _matching_struct_exec_pos(
+                    row_struct,
+                    listed.loaded_non_meta_struct_exec_pos.get(row_id),
+                    listed.loaded_non_meta_exec_pos.get(row_id),
+                )
                 if outbox_non_meta_applies and _Run._has_blocking_uncertain_aside(
-                    row_id, pending_prefix, listed, listed.loaded_non_meta_exec_pos.get(row_id)
+                    row_id, pending_prefix, listed, non_meta_exec_pos
                 ):
                     return "keep"
                 return "loaded"
+        if (
+            not on_purpose
+            and pending_prefix is not None
+            and pending_prefix in listed.loaded_uncertain_privacy_prefixes.get(row_id, ())
+        ):
+            use_same_unc = (
+                (row_id, pending_prefix) in listed.loaded_uncertain_privacy_prefix_struct_digests
+                or (row_id, pending_prefix) in listed.loaded_uncertain_privacy_prefix_without_struct
+            )
+            known_unc_struct = (
+                listed.loaded_uncertain_privacy_prefix_struct_digests.get((row_id, pending_prefix))
+                if use_same_unc
+                else listed.loaded_uncertain_privacy_struct_digests.get(row_id)
+            )
+            without_unc_struct = (
+                (row_id, pending_prefix) in listed.loaded_uncertain_privacy_prefix_without_struct
+                if use_same_unc
+                else row_id in listed.loaded_uncertain_privacy_without_struct
+            )
+            row_struct = _row_meta_digest(row) if isinstance(row, Mapping) else None
+            struct_changed = (
+                row_struct is not None
+                and not without_unc_struct
+                and bool(known_unc_struct)
+                and not _meta_digest_matches(row_struct, known_unc_struct)
+            )
+            unc_exec_pos = _matching_struct_exec_pos(
+                row_struct,
+                listed.loaded_uncertain_privacy_struct_exec_pos.get(row_id),
+                listed.loaded_uncertain_privacy_exec_pos.get(row_id),
+            )
+            blocked_uncertain = _Run._has_blocking_uncertain_aside(
+                row_id,
+                pending_prefix,
+                listed,
+                unc_exec_pos,
+            )
+            if struct_changed or blocked_uncertain:
+                return "keep" if pm == "metadata_only" else "project_metadata_only"
+            return "loaded"
         return "keep"
 
     @staticmethod
@@ -4509,6 +5036,8 @@ class _Run:
         pending_prefix: str | None,
         *,
         row: Any = None,
+        row_metadata_only: bool | None = None,
+        source_line: bytes | None = None,
     ) -> tuple[_Aside, bool] | None:
         """The listed file that has a pending row, and whether it lists this very content.
 
@@ -4518,7 +5047,13 @@ class _Run:
         """
         other: _Aside | None = None
         for found in reversed(self._listed_rows().aside.get(row_id, ())):
-            if found.lists(line, pending_prefix, row=row):
+            if found.lists(
+                line,
+                pending_prefix,
+                row=row,
+                row_metadata_only=row_metadata_only,
+                source_line=source_line,
+            ):
                 return found, True
             if other is None and found.batch["outcome"] == "uncertain":
                 other = found
@@ -4734,17 +5269,21 @@ class _Run:
         follow: list[_Turned] = []  # rows for a copy of their batch
         places: dict[tuple[int, bool, bool], dict[str, dict[bytes, float | None]]] = {}  # see _places
         skipped_loaded = 0
+        skipped_indices: set[int] = set()
         shed_delegated = False
+        deferred_in_loop = False
         eff_rows = list(rows)
         eff_lines = list(lines)
         projected_any = False
         for at, row_id in enumerate(ids):
+            orig_row = rows[at]
+            orig_line = lines[at]
             disp = self._loaded_disposition(
                 row_id,
-                lines[at],
+                orig_line,
                 pending_prefix,
                 listed,
-                row=rows[at],
+                row=orig_row,
                 on_purpose=on_purpose,
                 envelope=envelope,
                 origin_at=origin_at,
@@ -4752,21 +5291,38 @@ class _Run:
             )
             if disp == "loaded":
                 skipped_loaded += 1
+                skipped_indices.add(at)
                 continue
+            projected_this = False
             if disp == "project_metadata_only":
-                eff_row = self._project_metadata_only_row(rows[at])
+                eff_row = self._project_metadata_only_row(orig_row)
                 eff_line = _try_ndjson_line(eff_row)
                 if self._should_skip_projected_row(
                     row_id, eff_row, eff_line, pending_prefix, listed, on_purpose=on_purpose
                 ):
                     skipped_loaded += 1
+                    skipped_indices.add(at)
                     continue
                 eff_rows[at] = eff_row
                 eff_lines[at] = eff_line
                 projected_any = True
+                projected_this = True
+            if deferred_in_loop:
+                continue
             row = eff_rows[at]
             line = eff_lines[at]
-            by = self._set_aside_by(row_id, line, pending_prefix, row=row)
+            orig_meta_flag = (
+                (_row_privacy_mode(orig_row) == "metadata_only") if projected_this else None
+            )
+            orig_src_line = orig_line if projected_this else None
+            by = self._set_aside_by(
+                row_id,
+                line,
+                pending_prefix,
+                row=row,
+                row_metadata_only=orig_meta_flag,
+                source_line=orig_src_line,
+            )
             if by is None:
                 if (
                     delegated_texts
@@ -4853,7 +5409,8 @@ class _Run:
                     if blocking is not None:
                         if _defer_instead_of_park(blocking):
                             taken.update(r_id for r_id in ids if r_id)
-                            return _DEFERRED
+                            deferred_in_loop = True
+                            continue
                         follow.append(_Turned(row_id, row, line, blocking, joins=False))
                         continue
                     if (
@@ -4878,7 +5435,8 @@ class _Run:
                 if blocking is not None:
                     if _defer_instead_of_park(blocking):
                         taken.update(r_id for r_id in ids if r_id)
-                        return _DEFERRED
+                        deferred_in_loop = True
+                        continue
                     follow.append(_Turned(row_id, row, line, blocking, joins=False))
                     continue
                 if (
@@ -4891,7 +5449,13 @@ class _Run:
                 keep.append(at)
                 continue
             turned = _Turned(row_id, row, line, found)
-            if found.late and found.has_place_for(line, pending_prefix, row=row):
+            if found.late and found.has_place_for(
+                line,
+                pending_prefix,
+                row=row,
+                row_metadata_only=orig_meta_flag,
+                source_line=orig_src_line,
+            ):
                 follow.append(turned)
                 continue
             # A row the hook wrote again is not looked for in the pending files.
@@ -4965,7 +5529,8 @@ class _Run:
                 if blocking_cand is not None:
                     if _defer_instead_of_park(blocking_cand):
                         taken.update(r_id for r_id in ids if r_id)
-                        return _DEFERRED
+                        deferred_in_loop = True
+                        continue
                     follow.append(dataclasses.replace(turned, found=blocking_cand, joins=False))
                 else:
                     if (
@@ -4976,42 +5541,52 @@ class _Run:
                         shed_delegated = True
                         continue
                     keep.append(at)  # every uncertain row was dealt with: this version is a new row
-        overflow: list[int] = []
-        if sealing and _loadable([eff_lines[at] for at in keep]):
-            seen_ids: set[str] = set()  # the ids of the rows kept so far
-            seen_keys: set[tuple[str, str]] = set()
-            once: list[int] = []
-            for at in keep:
-                row_id = ids[at]
-                line = eff_lines[at]
-                assert line is not None
-                key = (row_id, _row_digest(line))
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                if not row_id or row_id not in seen_ids:
-                    if row_id:
-                        seen_ids.add(row_id)
-                    once.append(at)
-                else:
-                    overflow.append(at)
-            keep = once
-        defer_after_rewrite: Any = None
-        if sealing and keep and _loadable([eff_lines[at] for at in keep]):
-            if taken and any(ids[at] and ids[at] in taken for at in keep):
-                taken.update(ids[at] for at in keep if ids[at])
-                if not shed_delegated and not projected_any:
-                    return _DEFERRED
-                defer_after_rewrite = _DEFERRED
-            elif remaining_bytes is not None:
-                part_bytes = sum(len(eff_lines[at]) for at in keep if eff_lines[at] is not None)
-                if part_bytes > remaining_bytes:
-                    if not shed_delegated and not projected_any:
-                        return _BATCH_FULL
-                    defer_after_rewrite = _BATCH_FULL
-        if defer_after_rewrite is not None and overflow:
-            keep = sorted(keep + overflow)
+        if deferred_in_loop:
+            if not projected_any and not skipped_indices:
+                return _DEFERRED
+            follow = []
+            keep = [at for at in range(len(rows)) if at not in skipped_indices]
+            overflow: list[int] = []
+            defer_after_rewrite: Any = _DEFERRED
+        else:
             overflow = []
+            if sealing and _loadable([eff_lines[at] for at in keep]):
+                seen_ids: set[str] = set()  # the ids of the rows kept so far
+                seen_keys: set[tuple[str, str]] = set()
+                once: list[int] = []
+                for at in keep:
+                    row_id = ids[at]
+                    line = eff_lines[at]
+                    assert line is not None
+                    key = (row_id, _row_digest(line))
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    if not row_id or row_id not in seen_ids:
+                        if row_id:
+                            seen_ids.add(row_id)
+                        once.append(at)
+                    else:
+                        overflow.append(at)
+                keep = once
+            defer_after_rewrite = None
+            if sealing and keep and _loadable([eff_lines[at] for at in keep]):
+                if taken and any(ids[at] and ids[at] in taken for at in keep):
+                    taken.update(ids[at] for at in keep if ids[at])
+                    if not shed_delegated and not projected_any:
+                        return _DEFERRED
+                    defer_after_rewrite = _DEFERRED
+                elif remaining_bytes is not None:
+                    part_bytes = sum(
+                        len(eff_lines[at]) for at in keep if eff_lines[at] is not None
+                    )
+                    if part_bytes > remaining_bytes:
+                        if not shed_delegated and not projected_any:
+                            return _BATCH_FULL
+                        defer_after_rewrite = _BATCH_FULL
+            if defer_after_rewrite is not None and overflow:
+                keep = sorted(keep + overflow)
+                overflow = []
         if len(keep) == len(rows) and not needs_origin and not projected_any:
             return path, rows, lines, ids
         followed = 0
@@ -5835,6 +6410,8 @@ class _Run:
                 listed["row_meta_digests"] = e["row_meta_digests"]
             if "metadata_only_ids" in e:
                 listed["metadata_only_ids"] = e["metadata_only_ids"]
+            if "uncertain_privacy_ids" in e:
+                listed["uncertain_privacy_ids"] = e["uncertain_privacy_ids"]
             if "origin_at" in e:
                 listed["origin_at"] = e["origin_at"]
             if "copied" in e:
@@ -6910,6 +7487,11 @@ class _Run:
             for row, row_id in zip(rows, ids)
             if row_id and _row_privacy_mode(row) == "metadata_only"
         )
+        uncertain_privacy_ids = "".join(
+            row_id
+            for row, row_id in zip(rows, ids)
+            if row_id and _row_privacy_uncertain(row)
+        )
         on_purpose = "replayed_from" in envelope or "quarantined_at" in envelope
         origin_at = self._envelope_origin(envelope, filename=path.name)[0] if on_purpose else None
         return _Item(
@@ -6923,6 +7505,7 @@ class _Run:
             meta_ids,
             origin_at,
             row_meta_digests,
+            uncertain_privacy_ids,
         )
 
     def _write_seal(self, batch: list[_Item]) -> Any:
@@ -6970,6 +7553,11 @@ class _Run:
                     "row_digests": item.row_digests,
                     "row_meta_digests": item.row_meta_digests,
                     "metadata_only_ids": item.metadata_only_ids,
+                    **(
+                        {"uncertain_privacy_ids": item.uncertain_privacy_ids}
+                        if item.uncertain_privacy_ids
+                        else {}
+                    ),
                     **({"origin_at": item.origin_at} if item.origin_at is not None else {}),
                 }
                 for item in batch

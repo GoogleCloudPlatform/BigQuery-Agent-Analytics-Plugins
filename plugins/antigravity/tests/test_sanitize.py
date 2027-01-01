@@ -7068,6 +7068,59 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertEqual(scrubbed_attrs.get("privacy_mode"), "metadata_only")
     self.assertNotIn("preview", scrubbed_attrs)
 
+  def test_sanitize_outbox_rows_for_privacy_preserves_marker_under_tight_byte_cap(
+      self,
+  ) -> None:
+    """Byte-fitting metadata_only outbox rows keeps privacy_mode inside attributes JSON."""
+    import state as state_mod  # noqa: PLC0415
+
+    big_attrs = {f"metric_{i:03d}": i for i in range(80)}
+    base_row = {
+        "timestamp": "2026-12-31T00:00:00.000000Z",
+        "event_id": "evt-fit-meta-1",
+        "event_type": "TOOL_COMPLETED",
+        "agent": "demo",
+        "session_id": "sess-fit",
+        "invocation_id": "inv-1",
+        "user_id": "u1",
+        "trace_id": "0" * 32,
+        "span_id": "1" * 16,
+        "parent_span_id": None,
+        "content": json.dumps({"prompt": "TOP_SECRET_PROMPT_BODY"}),
+        "content_parts": [],
+        "attributes": json.dumps(big_attrs),
+        "latency_ms": None,
+        "status": "OK",
+        "error_message": None,
+        "is_truncated": False,
+    }
+    expected_keys = set(base_row.keys())
+    for limit in (700, 550, 480, 420, 180):
+      with self.subTest(max_row_bytes=limit):
+        rows = state_mod.sanitize_outbox_rows_for_privacy(
+            [dict(base_row)],
+            source_privacy_mode="full",
+            active_privacy_mode="metadata_only",
+            max_row_bytes=limit,
+        )
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(set(row.keys()), expected_keys)
+        self.assertTrue(row["is_truncated"])
+        self.assertNotIn("TOP_SECRET_PROMPT_BODY", json.dumps(row))
+        attrs = json.loads(str(row["attributes"]))
+        self.assertEqual(attrs.get("privacy_mode"), "metadata_only")
+        self.assertTrue(attrs.get("truncated"))
+        encoded_len = len(
+            json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+        if limit >= 480:
+          self.assertLessEqual(encoded_len, limit)
+        if limit == 700:
+          self.assertIn("preview", attrs)
+        if limit == 180:
+          self.assertIsNone(row["content"])
+
   def test_nul_arg_boundaries_preserve_flags_and_safe_fields_across_passes(
       self,
   ) -> None:

@@ -932,12 +932,14 @@ warning.
   in their text and `--json` output. Within a single load-job file, identical
   same-`event_id` repeats are deduplicated while distinct-digest versions of the
   same `event_id` are split into a sibling pending file so each version loads in
-  order across consecutive batches. Once an `event_id` has been loaded in
-  `metadata_only` mode, subsequent non-`metadata_only` repeats with unchanged
+  order across consecutive batches. During outbox recovery after an outbox
+  `metadata_only` load (or pre-downgrade replay of an `event_id` whose recent
+  load was `metadata_only`), non-`metadata_only` repeats with unchanged
   structural metadata are skipped, while structural corrections (such as status,
   error presence, latency, model, or token-usage updates) are projected into
   privacy-safe `metadata_only` form before loading, parking, or deferring so
-  withheld payload text is never uploaded. The record keeps recent batches only:
+  withheld payload text is never uploaded; fresh non-outbox imports and
+  post-upgrade replays are not suppressed. The record keeps recent batches only:
   rows written again after their batch has left it are sent as new rows.
   To load listed rows again on purpose, for example into a table that was
   emptied, delete `.load_completed.json` while `status` shows no load job in
