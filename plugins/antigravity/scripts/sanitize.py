@@ -23428,21 +23428,32 @@ def _list_chunk_state(
           text, quote_at + 1, stop, next_key_cache
       )
       hit_at = flag_at if flag_at < content_end else content_end
-      if emb_start < content_end and (
-          text[emb_end:content_end].strip()
-          or not _continues_list_chunk(
-              text,
-              end,
-              first,
-              first_run,
-              list_opened,
-              around,
-              stop,
-              pair_memo,
-              end_cache,
-          )
+      if (
+          emb_start < content_end
+          and not (established and quote == first and run == first_run)
+          and text[emb_end:content_end].strip()
       ):
         hit_at = min(hit_at, emb_start)
+      elif (
+          emb_start < content_end
+          or (
+              not established
+              and _starts_sensitive_flag_or_key(text, quote_at + 1, content_end)
+          )
+      ) and not _continues_list_chunk(
+          text,
+          end,
+          first,
+          first_run,
+          list_opened,
+          around,
+          stop,
+          pair_memo,
+          end_cache,
+      ):
+        hit_at = min(
+            hit_at, emb_start if emb_start < content_end else quote_at + 1
+        )
       if hit_at < content_end:
         has_delimited_key = True
         cut_at = hit_at
@@ -23487,9 +23498,13 @@ def _list_chunk_state(
           and unquoted_scan_from == -1
       ):
         break
-      if content_end == quote_at + 1 and _starts_sensitive_flag_or_key(
-          text, glued_at, stop
-      ):
+      if (
+          content_end == quote_at + 1
+          or (
+              not established
+              and not text[quote_at + 1 : content_end].strip("'\"\\ \t")
+          )
+      ) and _starts_sensitive_flag_or_key(text, glued_at, stop):
         collided = True
         break
       if is_unquoted_glue:
@@ -23596,6 +23611,10 @@ def _list_chunk_state(
         )
         if emb_start < scan_end and text[emb_end:scan_end].strip():
           hit_at = min(hit_at, emb_start)
+        if not established and _starts_sensitive_flag_or_key(
+            text, quote_at + 1, scan_end
+        ):
+          hit_at = quote_at + 1
       if hit_at < scan_end:
         has_delimited_key = True
         if unquoted_scan_from == -1 and quoted_scan_from == -1:
@@ -23708,6 +23727,7 @@ def _collect_list_flag_spans(
         same_dq = first == '"' and next_q == '"' and next_run == first_run
         ends_json = raw_ends_json and not (same_dq and next_start > end)
         is_stray_quote = False
+        check_unclosed = False
         chunk_closed = False
         chunk_collided = False
         chunk_cut_at = -1
@@ -23875,6 +23895,8 @@ def _collect_list_flag_spans(
               is_stray_quote = True
             elif not chunk_closed and is_flag_first and not is_empty_next:
               is_stray_quote = True
+            elif not chunk_closed and is_flag_first and next_start > end:
+              check_unclosed = True
           elif is_flag_first and next_q in ("'", '"'):
             q_opened = (around & next_run) if next_q == '"' else around
             q_unit = (
@@ -23918,6 +23940,8 @@ def _collect_list_flag_spans(
                 )
             ):
               is_stray_quote = True
+            elif not chunk_closed and next_start > end:
+              check_unclosed = True
           elif next_q in ("'", '"') and _fits_list_quote(
               next_q, next_run, first, first_run
           ):
@@ -23946,6 +23970,16 @@ def _collect_list_flag_spans(
             )
             if chunk_cut_at != -1:
               is_stray_quote = True
+          if check_unclosed and (
+              _next_sensitive_list_flag(
+                  text, next_quote_at + 1, stop, next_flag_cache
+              )
+              < stop
+              or _glue_delim_collides(
+                  text, next_quote_at + 1, stop, stop, next_key_cache
+              )
+          ):
+            is_stray_quote = True
         elif not ends_json and is_flag_first and next_q in ("'", '"'):
           q_opened = (around & next_run) if next_q == '"' else around
           q_unit = next_run + 1 if next_q == '"' else 1 << around.bit_length()

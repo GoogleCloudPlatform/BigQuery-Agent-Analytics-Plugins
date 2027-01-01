@@ -4278,6 +4278,211 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
         self.assertIn(safe, row_smuggled["cmd"])
         self.assertEqual(sanitize.sanitize_value(row_smuggled), row_smuggled)
 
+    def test_list_flag_adjacent_literals_glued_ops_and_unclosed_short_flag_idempotency(
+        self,
+    ) -> None:
+        sec1 = "FirstSecret91"
+        sec2 = "SecondSecret82"
+        tok = "Kz7TokenSec91"
+        safe = "KeepSafe88"
+
+        # 1. Established sensitive flag with 3+ space/newline/pprint adjacent literals.
+        adjacent_cases = (
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            f"['curl', '--token', 'lang=en' ', csrftoken={sec1}' "
+                            f"', sessionid={sec2}', '--region', 'example.org']"
+                        ),
+                        "safe": safe,
+                    }
+                ),
+                (sec1, sec2),
+                ("example.org", safe),
+            ),
+            (
+                f'["curl", "--cookie", "lang=en" "; csrftoken={sec1}" '
+                f'"; sessionid={sec2}", "--host", "example.com"]',
+                (sec1, sec2),
+                ("--host", "example.com"),
+            ),
+            (
+                f'["curl", "--password",\n "prefix_"\n " token={sec1}"\n '
+                f'"_{sec2}_suffix",\n "--host", "example.org"]',
+                (sec1, f"_{sec2}_suffix"),
+                ("--host", "example.org"),
+            ),
+            (
+                f'["curl", "--api-key", "part1_" "{sec1}; token=x" '
+                f'"_{sec2}", "--host", "example.org"]',
+                (sec1, f"_{sec2}"),
+                ("--host", "example.org"),
+            ),
+            # Stray-quote control: unestablished cross-quote embedded key stays bounded.
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            f"['--token', 'val1' \", token={sec1}\", "
+                            f"'--host', 'example.org']"
+                        ),
+                        "after": safe,
+                    }
+                ),
+                (sec1,),
+                ("example.org", safe),
+            ),
+        )
+        for payload, secrets, preserves in adjacent_cases:
+            self.assertEqual(
+                [(s, e) for s, e, *_ in sanitize._collect_list_flag_spans(payload, ())],
+                bigquery_rest._diag_list_flag_values(payload),
+            )
+            for surf, fn in self._surfaces():
+                with self.subTest(surface=surf, kind="adjacent_3plus", p=payload[:48]):
+                    got = fn(payload)
+                    for secret in secrets:
+                        self.assertNotIn(secret, got)
+                    for keep in preserves:
+                        self.assertIn(keep, got)
+                    self.assertEqual(fn(got), got)
+                    if surf == "RT" and payload.startswith("{"):
+                        json.loads(got)
+            row = sanitize.sanitize_value({"cmd": payload})
+            for secret in secrets:
+                self.assertNotIn(secret, row["cmd"])
+            for keep in preserves:
+                self.assertIn(keep, row["cmd"])
+            self.assertEqual(sanitize.sanitize_value(row), row)
+
+        # 2. Short-flag continuation starting with sensitive key/flag glued to & / |.
+        glued_op_cases = (
+            (f'["--cookie", "-p" "token="&{tok}]', (tok,), ()),
+            (
+                f'["--cookie", "-p" "token="&{tok}, "--host", "{safe}"]',
+                (tok,),
+                (safe,),
+            ),
+            (
+                f'["--cookie", "-p" "--token "&{tok}, "--host", "{safe}"]',
+                (tok,),
+                (safe,),
+            ),
+            (
+                f"['--cookie', '-p' '--token '&{tok}, '--host', '{safe}']",
+                (tok,),
+                (safe,),
+            ),
+            # Controls: closed list-flag values and multi-chunk continuations stay masked.
+            (f'["--cookie", "token={sec1}"]', (sec1,), ()),
+            (f'["--cookie", "lang=en" "token={sec1}"]', (sec1,), ()),
+            (f'["--cookie", "-p" "token={sec1}"]', (sec1,), ()),
+            (f'["--cookie", "-p" "token=" "{tok}"]', (tok,), ()),
+            (f'["--cookie", "-p" "foo""csrftoken={sec1}"]', (sec1,), ()),
+        )
+        for payload, secrets, preserves in glued_op_cases:
+            self.assertEqual(
+                [(s, e) for s, e, *_ in sanitize._collect_list_flag_spans(payload, ())],
+                bigquery_rest._diag_list_flag_values(payload),
+            )
+            for surf, fn in self._surfaces():
+                with self.subTest(surface=surf, kind="glued_op", p=payload[:48]):
+                    got = fn(payload)
+                    for secret in secrets:
+                        self.assertNotIn(secret, got)
+                    for keep in preserves:
+                        self.assertIn(keep, got)
+                    self.assertEqual(fn(got), got)
+            row = sanitize.sanitize_value({"cmd": payload})
+            for secret in secrets:
+                self.assertNotIn(secret, row["cmd"])
+            self.assertEqual(sanitize.sanitize_value(row), row)
+
+        pipe_payload = f'["--cookie", "-p" "--token "|cat; echo {tok}]'
+        self.assertEqual(
+            [(s, e) for s, e, *_ in sanitize._collect_list_flag_spans(pipe_payload, ())],
+            bigquery_rest._diag_list_flag_values(pipe_payload),
+        )
+        for surf, fn in self._surfaces():
+            with self.subTest(surface=surf, kind="glued_pipe"):
+                got = fn(pipe_payload)
+                self.assertNotIn("|cat", got)
+                if surf != "ST":
+                    self.assertNotIn(tok, got)
+                self.assertEqual(fn(got), got)
+        row_pipe = sanitize.sanitize_value({"cmd": pipe_payload})
+        self.assertNotIn(tok, row_pipe["cmd"])
+        self.assertEqual(sanitize.sanitize_value(row_pipe), row_pipe)
+
+        # 3. Short-flag unclosed opposite-quote glued empties before --token / keys.
+        unclosed_idem_cases = (
+            (
+                f'["--password", "-p" \'\'x, "--token", "a\'s {sec2}", "{safe}"]',
+                (sec2,),
+                (safe,),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            f"['--password', '-p' \"\"x, '--token', "
+                            f"'a\"s {sec2}', '{safe}']"
+                        )
+                    }
+                ),
+                (sec2,),
+                (safe,),
+            ),
+            (
+                f'["--password", "-p" \'\'x, "--token", "[REDACTED:github-token]", "{safe}"]',
+                (),
+                (safe,),
+            ),
+            (
+                f"['--token', '-p' '\"\"''--token \"&{tok}, \"--token\", \"a\" {sec2}']",
+                (tok,),
+                (),
+            ),
+            (
+                f'["--password", "-p" \'\'x; token="a\'s {sec2}", "{safe}"]',
+                (sec2,),
+                (safe,),
+            ),
+            (
+                f'["--password", "-p" \'\'x; tool --token="a\'s {sec2}", "{safe}"]',
+                (sec2,),
+                (safe,),
+            ),
+            # Invariant: glued adjacent empty quotes before fake [REDACTED] keep masking.
+            (
+                f'["--api-key", "-p"\'\'{sec1}, "--token", "[REDACTED]"]',
+                (sec1,),
+                (),
+            ),
+        )
+        for payload, secrets, preserves in unclosed_idem_cases:
+            self.assertEqual(
+                [(s, e) for s, e, *_ in sanitize._collect_list_flag_spans(payload, ())],
+                bigquery_rest._diag_list_flag_values(payload),
+            )
+            for surf, fn in self._surfaces():
+                with self.subTest(surface=surf, kind="unclosed_idem", p=payload[:48]):
+                    got = fn(payload)
+                    for secret in secrets:
+                        self.assertNotIn(secret, got)
+                    for keep in preserves:
+                        self.assertIn(keep, got)
+                    self.assertEqual(fn(got), got)
+                    if surf == "RT" and payload.startswith("{"):
+                        json.loads(got)
+            row = sanitize.sanitize_value({"cmd": payload})
+            for secret in secrets:
+                self.assertNotIn(secret, row["cmd"])
+            for keep in preserves:
+                self.assertIn(keep, row["cmd"])
+            self.assertEqual(sanitize.sanitize_value(row), row)
+
 
 if __name__ == "__main__":
     unittest.main()

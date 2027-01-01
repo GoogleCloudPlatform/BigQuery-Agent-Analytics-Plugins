@@ -3779,12 +3779,15 @@ _DIAG_EMBEDDED_SENSITIVE_KEY_RE = re.compile(
 )
 
 
-def _diag_starts_sensitive_flag_or_key(text: str, pos: int) -> bool:
-    """True when ``text[pos:]`` begins with a sensitive flag or key."""
-    fm = _DIAG_GLUE_FLAG_AFTER_RE.match(text, pos)
+def _diag_starts_sensitive_flag_or_key(
+    text: str, pos: int, stop: int | None = None
+) -> bool:
+    """True when ``text[pos:stop]`` begins with a sensitive flag or key."""
+    end = len(text) if stop is None else stop
+    fm = _DIAG_GLUE_FLAG_AFTER_RE.match(text, pos, end)
     if fm is not None and _diag_is_sensitive_list_flag(fm.group(1)):
         return True
-    km = _DIAG_GLUE_KEY_PREFIX_RE.match(text, pos)
+    km = _DIAG_GLUE_KEY_PREFIX_RE.match(text, pos, end)
     return km is not None and _diag_is_sensitive_list_flag(km.group(1))
 
 
@@ -4003,20 +4006,34 @@ def _diag_list_chunk_state(
                 text, quote_at + 1, next_key_cache
             )
             hit_at = flag_at if flag_at < content_end else content_end
-            if emb_start < content_end and (
-                text[emb_end:content_end].strip()
-                or not _diag_continues_list_chunk(
-                    text,
-                    end,
-                    first,
-                    first_run,
-                    list_opened,
-                    around,
-                    pair_memo,
-                    end_cache,
-                )
+            if (
+                emb_start < content_end
+                and not (established and quote == first and run == first_run)
+                and text[emb_end:content_end].strip()
             ):
                 hit_at = min(hit_at, emb_start)
+            elif (
+                emb_start < content_end
+                or (
+                    not established
+                    and _diag_starts_sensitive_flag_or_key(
+                        text, quote_at + 1, content_end
+                    )
+                )
+            ) and not _diag_continues_list_chunk(
+                text,
+                end,
+                first,
+                first_run,
+                list_opened,
+                around,
+                pair_memo,
+                end_cache,
+            ):
+                hit_at = min(
+                    hit_at,
+                    emb_start if emb_start < content_end else quote_at + 1,
+                )
             if hit_at < content_end:
                 has_delimited_key = True
                 cut_at = hit_at
@@ -4060,9 +4077,13 @@ def _diag_list_chunk_state(
                 and unquoted_scan_from == -1
             ):
                 break
-            if content_end == quote_at + 1 and _diag_starts_sensitive_flag_or_key(
-                text, glued_at
-            ):
+            if (
+                content_end == quote_at + 1
+                or (
+                    not established
+                    and not text[quote_at + 1 : content_end].strip("'\"\\ \t")
+                )
+            ) and _diag_starts_sensitive_flag_or_key(text, glued_at):
                 collided = True
                 break
             if is_unquoted_glue:
@@ -4169,6 +4190,10 @@ def _diag_list_chunk_state(
                 )
                 if emb_start < scan_end and text[emb_end:scan_end].strip():
                     hit_at = min(hit_at, emb_start)
+                if not established and _diag_starts_sensitive_flag_or_key(
+                    text, quote_at + 1, scan_end
+                ):
+                    hit_at = quote_at + 1
             if hit_at < scan_end:
                 has_delimited_key = True
                 if unquoted_scan_from == -1 and quoted_scan_from == -1:
@@ -4276,6 +4301,7 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                 same_dq = first == '"' and next_q == '"' and next_run == first_run
                 ends_json = raw_ends_json and not (same_dq and next_start > end)
                 is_stray_quote = False
+                check_unclosed = False
                 chunk_closed = False
                 chunk_collided = False
                 chunk_cut_at = -1
@@ -4472,6 +4498,12 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                             is_stray_quote = True
                         elif not chunk_closed and is_flag_first and not is_empty_next:
                             is_stray_quote = True
+                        elif (
+                            not chunk_closed
+                            and is_flag_first
+                            and next_start > end
+                        ):
+                            check_unclosed = True
                     elif is_flag_first and next_q in ("'", '"'):
                         q_opened = (around & next_run) if next_q == '"' else around
                         q_unit = (
@@ -4519,6 +4551,8 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                             )
                         ):
                             is_stray_quote = True
+                        elif not chunk_closed and next_start > end:
+                            check_unclosed = True
                     elif next_q in ("'", '"') and _diag_fits_list_quote(
                         next_q, next_run, first, first_run
                     ):
@@ -4552,6 +4586,16 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                         )
                         if chunk_cut_at != -1:
                             is_stray_quote = True
+                    if check_unclosed and (
+                        _diag_next_sensitive_list_flag(
+                            text, next_quote_at + 1, next_flag_cache
+                        )
+                        < len(text)
+                        or _diag_glue_delim_collides(
+                            text, next_quote_at + 1, len(text), next_key_cache
+                        )
+                    ):
+                        is_stray_quote = True
                 elif not ends_json and is_flag_first and next_q in ("'", '"'):
                     q_opened = (around & next_run) if next_q == '"' else around
                     q_unit = (
