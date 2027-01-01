@@ -2062,7 +2062,9 @@ def _restore_stop_retry_key(key: str, conversation_id: str) -> str:
   return key
 
 
-def _sanitize_completed_tool_entries(raw: Any) -> list[dict[str, Any]]:
+def _sanitize_completed_tool_entries(
+    raw: Any, *, privacy_mode: str | None = None
+) -> list[dict[str, Any]]:
   if not isinstance(raw, list):
     return []
   out: list[dict[str, Any]] = []
@@ -2094,7 +2096,12 @@ def _sanitize_completed_tool_entries(raw: Any) -> list[dict[str, Any]]:
     ):
       entry["ec"] = ec_val
     eh_val = item.get("eh")
-    if isinstance(eh_val, str) and len(eh_val) == 16 and _is_hex_hash(eh_val):
+    if (
+        privacy_mode != "metadata_only"
+        and isinstance(eh_val, str)
+        and len(eh_val) == 16
+        and _is_hex_hash(eh_val)
+    ):
       entry["eh"] = eh_val
     if "sp" in entry or "id" in entry or "st" in entry:
       out.append(entry)
@@ -2215,7 +2222,9 @@ def _sanitize_last_stopped_turn(
   raw_et = raw.get("et")
   if isinstance(raw_et, int) and not isinstance(raw_et, bool) and raw_et > 0:
     clean_lst["et"] = raw_et
-  clean_tl = _sanitize_completed_tool_entries(raw.get("tl"))
+  clean_tl = _sanitize_completed_tool_entries(
+      raw.get("tl"), privacy_mode=privacy_mode
+  )
   if clean_tl:
     clean_lst["tl"] = clean_tl
   return clean_lst
@@ -2770,7 +2779,12 @@ def _sanitize_step_tool_meta_entry(
   ):
     entry["hook_error"] = sanitize_mod.redact_text(raw_hook_err)[:256]
   eh_val = v.get("eh")
-  if isinstance(eh_val, str) and len(eh_val) == 16 and _is_hex_hash(eh_val):
+  if (
+      privacy_mode != "metadata_only"
+      and isinstance(eh_val, str)
+      and len(eh_val) == 16
+      and _is_hex_hash(eh_val)
+  ):
     entry["eh"] = eh_val
   for bkey in (
       "stale",
@@ -3882,7 +3896,7 @@ def _read_replay_file(
       parsed.get("emitted_tool_sigs"), privacy_mode=effective_replay_pm
   )
   merged["turn_completed_tools"] = _sanitize_completed_tool_entries(
-      parsed.get("turn_completed_tools")
+      parsed.get("turn_completed_tools"), privacy_mode=effective_replay_pm
   )
   _migrate_legacy_reconciled_tool_spans(merged, parsed)
   return merged
@@ -4084,7 +4098,8 @@ def _read_state_file(
       merged.get("unhooked_tool_steps")
   )
   merged["turn_completed_tools"] = _sanitize_completed_tool_entries(
-      merged.get("turn_completed_tools")
+      merged.get("turn_completed_tools"),
+      privacy_mode=merged.get("privacy_mode") or None,
   )
   raw_p_steps = merged.get("emitted_planner_steps")
   merged["emitted_planner_steps"] = (
@@ -4393,6 +4408,11 @@ def _drop_text_for_privacy_mode(
     if isinstance(tool_sigs_drop, dict):
       state["emitted_tool_sigs"] = _sanitize_emitted_tool_sigs(
           tool_sigs_drop, privacy_mode="metadata_only"
+      )
+    turn_tools_drop = state.get("turn_completed_tools")
+    if isinstance(turn_tools_drop, list):
+      state["turn_completed_tools"] = _sanitize_completed_tool_entries(
+          turn_tools_drop, privacy_mode="metadata_only"
       )
     _drop_reply_signatures(state)
     _drop_reply_text(state)
@@ -4718,7 +4738,11 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
     )
   if "turn_completed_tools" in state:
     state["turn_completed_tools"] = _sanitize_completed_tool_entries(
-        state.get("turn_completed_tools")
+        state.get("turn_completed_tools"), privacy_mode=save_pm_records
+    )
+  if save_pm_records == "metadata_only" and state.get("last_stopped_turn"):
+    state["last_stopped_turn"] = _sanitize_last_stopped_turn(
+        state.get("last_stopped_turn"), privacy_mode="metadata_only"
     )
   if "unhooked_tool_steps" in state:
     state["unhooked_tool_steps"] = _sanitize_unhooked_tool_steps(
@@ -8617,7 +8641,7 @@ def _build_replay_checkpoint(
       raw_state.get("emitted_tool_sigs"), privacy_mode=effective_privacy_mode
   )
   turn_completed_tools = _sanitize_completed_tool_entries(
-      raw_state.get("turn_completed_tools")
+      raw_state.get("turn_completed_tools"), privacy_mode=effective_privacy_mode
   )
   turn_had_post_inv = bool(raw_state.get("turn_had_post_inv") is True)
   turn_had_tx_planner = bool(raw_state.get("turn_had_tx_planner") is True)

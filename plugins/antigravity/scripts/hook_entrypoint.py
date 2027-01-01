@@ -2974,6 +2974,11 @@ def _enqueue_displaced_step_meta(
     step_tool_meta_queue.pop(next(iter(step_tool_meta_queue)), None)
 
 
+_REDACTED_ERROR_PLACEHOLDER_RE = re.compile(
+    r"^(?:(?:error_code|exit_code)=-?[0-9]+\s+)*\[REDACTED(?::[^\]]*)?\]$"
+)
+
+
 def _error_digest(text: str) -> str:
   cleaned = text.strip()
   return (
@@ -2988,6 +2993,7 @@ def _record_completed_tool_rows(
     emitted_rows: Sequence[Mapping[str, Any]],
     *,
     target_inv: str = "",
+    privacy_mode: str = "full",
 ) -> None:
   for row in emitted_rows:
     if not isinstance(row, Mapping) or row.get("event_type") != "TOOL_COMPLETED":
@@ -3031,8 +3037,21 @@ def _record_completed_tool_rows(
         if isinstance(raw_ec, int) and not isinstance(raw_ec, bool)
         else None
     )
-    err_hash = _error_digest(str(row.get("error_message") or ""))
     is_failed = str(row.get("status") or "").upper() == "ERROR"
+    raw_err_msg = str(row.get("error_message") or "").strip()
+    err_hash_is_real = False
+    if privacy_mode != "metadata_only":
+      if raw_err_msg and not _REDACTED_ERROR_PLACEHOLDER_RE.fullmatch(
+          raw_err_msg
+      ):
+        err_hash = _error_digest(raw_err_msg)
+        err_hash_is_real = bool(err_hash)
+      elif is_failed and ec_val is not None and ec_val != 0:
+        err_hash = _error_digest(f"Command exited with code {ec_val}")
+      else:
+        err_hash = ""
+    else:
+      err_hash = ""
     from_hook = not bool(attrs.get("step_type"))
     if not sp and not cid and st_idx is None:
       continue
@@ -3057,7 +3076,7 @@ def _record_completed_tool_rows(
         matched_entry["h"] = True
       if ec_val is not None and (is_failed or "ec" not in matched_entry):
         matched_entry["ec"] = ec_val
-      if err_hash:
+      if err_hash and (err_hash_is_real or "eh" not in matched_entry):
         matched_entry["eh"] = err_hash
     else:
       entry: dict[str, Any] = {}
@@ -8569,7 +8588,7 @@ def handle_hook(
     )
     turn_completed_tools: list[dict[str, Any]] = (
         state_mod._sanitize_completed_tool_entries(
-            st.get("turn_completed_tools")
+            st.get("turn_completed_tools"), privacy_mode=cfg.privacy_mode
         )
     )
     completed_spans: dict[str, Any] = st.setdefault("completed_tool_spans", {})
@@ -9646,9 +9665,13 @@ def handle_hook(
           )
           else ""
       )
-      lst_tl = state_mod._sanitize_completed_tool_entries(lst.get("tl"))
+      lst_tl = state_mod._sanitize_completed_tool_entries(
+          lst.get("tl"), privacy_mode=cfg.privacy_mode
+      )
       if rows:
-        _record_completed_tool_rows(lst_tl, rows, target_inv=lst_inv)
+        _record_completed_tool_rows(
+            lst_tl, rows, target_inv=lst_inv, privacy_mode=cfg.privacy_mode
+        )
       stopped_tool_steps_cur = {
           entry["st"]
           for entry in lst_tl
@@ -9801,20 +9824,20 @@ def handle_hook(
         hook_ec = None
       hook_failed = bool(hook_error) or (hook_ec is not None and hook_ec != 0)
       hook_eh_set: set[str] = set()
-      if hook_error:
-        raw_eh = _error_digest(hook_error)
-        red_eh = _error_digest(state_mod.sanitize_mod.redact_text(hook_error))
-        if raw_eh:
-          hook_eh_set.add(raw_eh)
-        if red_eh:
-          hook_eh_set.add(red_eh)
-        hook_eh = red_eh or raw_eh
-      elif hook_ec is not None and hook_ec != 0:
-        hook_eh = _error_digest(f"Command exited with code {hook_ec}")
-        if hook_eh:
-          hook_eh_set.add(hook_eh)
-      else:
-        hook_eh = ""
+      hook_eh = ""
+      if cfg.privacy_mode != "metadata_only":
+        if hook_error:
+          raw_eh = _error_digest(hook_error)
+          red_eh = _error_digest(state_mod.sanitize_mod.redact_text(hook_error))
+          if raw_eh:
+            hook_eh_set.add(raw_eh)
+          if red_eh:
+            hook_eh_set.add(red_eh)
+          hook_eh = red_eh or raw_eh
+        elif hook_ec is not None and hook_ec != 0:
+          hook_eh = _error_digest(f"Command exited with code {hook_ec}")
+          if hook_eh:
+            hook_eh_set.add(hook_eh)
 
       already_failed = bool(
           (matched_tl is not None and matched_tl.get("f"))
@@ -9888,19 +9911,21 @@ def handle_hook(
             else None
         )
         cand_eh_set: set[str] = set()
-        if isinstance(entry.get("eh"), str) and entry.get("eh"):
-          cand_eh_set.add(entry["eh"])
+        if cfg.privacy_mode != "metadata_only":
+          if isinstance(entry.get("eh"), str) and entry.get("eh"):
+            cand_eh_set.add(entry["eh"])
         for lm in linked_metas:
           if cand_ec is None:
             raw_m_ec = lm.get("exit_code")
             if isinstance(raw_m_ec, int) and not isinstance(raw_m_ec, bool):
               cand_ec = raw_m_ec
-          if isinstance(lm.get("eh"), str) and lm.get("eh"):
-            cand_eh_set.add(lm["eh"])
-          if isinstance(lm.get("hook_error"), str) and lm.get("hook_error"):
-            m_err_h = _error_digest(lm["hook_error"])
-            if m_err_h:
-              cand_eh_set.add(m_err_h)
+          if cfg.privacy_mode != "metadata_only":
+            if isinstance(lm.get("eh"), str) and lm.get("eh"):
+              cand_eh_set.add(lm["eh"])
+            if isinstance(lm.get("hook_error"), str) and lm.get("hook_error"):
+              m_err_h = _error_digest(lm["hook_error"])
+              if m_err_h:
+                cand_eh_set.add(m_err_h)
         if _is_exact_failed_replay(cand_ec, cand_eh_set):
           is_earlier_replay = True
           break
@@ -9918,12 +9943,13 @@ def handle_hook(
               else None
           )
           cand_eh_set = set()
-          if isinstance(m.get("eh"), str) and m.get("eh"):
-            cand_eh_set.add(m["eh"])
-          if isinstance(m.get("hook_error"), str) and m.get("hook_error"):
-            m_err_h = _error_digest(m["hook_error"])
-            if m_err_h:
-              cand_eh_set.add(m_err_h)
+          if cfg.privacy_mode != "metadata_only":
+            if isinstance(m.get("eh"), str) and m.get("eh"):
+              cand_eh_set.add(m["eh"])
+            if isinstance(m.get("hook_error"), str) and m.get("hook_error"):
+              m_err_h = _error_digest(m["hook_error"])
+              if m_err_h:
+                cand_eh_set.add(m_err_h)
           if _is_exact_failed_replay(cand_ec, cand_eh_set):
             is_earlier_replay = True
             break
@@ -9939,7 +9965,7 @@ def handle_hook(
         matched_tl["f"] = True
         if hook_ec is not None:
           matched_tl["ec"] = hook_ec
-        if hook_eh:
+        if hook_eh and cfg.privacy_mode != "metadata_only":
           matched_tl["eh"] = hook_eh
         lst_dirty = True
       for m in matched_metas:
@@ -9947,7 +9973,7 @@ def handle_hook(
         m["reconciled_failed"] = True
         if hook_ec is not None:
           m["exit_code"] = hook_ec
-        if hook_eh:
+        if hook_eh and cfg.privacy_mode != "metadata_only":
           m["eh"] = hook_eh
       if lst_dirty:
         lst_upd = dict(lst)
@@ -12371,8 +12397,15 @@ def handle_hook(
           meta_entry["failed"] = hook_failed
         else:
           meta_entry.pop("failed", None)
-        if hook_error:
-          err_h = _error_digest(state_mod.sanitize_mod.redact_text(hook_error))
+        if cfg.privacy_mode != "metadata_only":
+          if hook_error:
+            err_h = _error_digest(
+                state_mod.sanitize_mod.redact_text(hook_error)
+            )
+          elif hook_exit_code is not None and hook_exit_code != 0:
+            err_h = _error_digest(f"Command exited with code {hook_exit_code}")
+          else:
+            err_h = ""
           if err_h:
             meta_entry["eh"] = err_h
           else:
@@ -12439,10 +12472,17 @@ def handle_hook(
               sm["failed"] = hook_failed
             else:
               sm.pop("failed", None)
-            if hook_error:
-              err_h = _error_digest(
-                  state_mod.sanitize_mod.redact_text(hook_error)
-              )
+            if cfg.privacy_mode != "metadata_only":
+              if hook_error:
+                err_h = _error_digest(
+                    state_mod.sanitize_mod.redact_text(hook_error)
+                )
+              elif hook_exit_code is not None and hook_exit_code != 0:
+                err_h = _error_digest(
+                    f"Command exited with code {hook_exit_code}"
+                )
+              else:
+                err_h = ""
               if err_h:
                 sm["eh"] = err_h
               else:
@@ -18551,7 +18591,12 @@ def handle_hook(
             and stop_uh_val in pending_hook_user_hashes
         )
         stop_turn_tx_steps = int(st.get("turn_emitted_tx_count") or 0)
-        _record_completed_tool_rows(turn_completed_tools, rows, target_inv=inv_id)
+        _record_completed_tool_rows(
+            turn_completed_tools,
+            rows,
+            target_inv=inv_id,
+            privacy_mode=cfg.privacy_mode,
+        )
         stop_tl_snapshot = list(turn_completed_tools[-32:])
         st["last_stopped_turn"] = {
             "i": inv_id,
@@ -18658,24 +18703,30 @@ def handle_hook(
         turn_completed_tools.clear()
       if st.get("turn_active", True) or st.get("turn_preseeded", False):
         _record_completed_tool_rows(
-            turn_completed_tools, rows, target_inv=cur_inv_end
+            turn_completed_tools,
+            rows,
+            target_inv=cur_inv_end,
+            privacy_mode=cfg.privacy_mode,
         )
       else:
         lst_end = st.get("last_stopped_turn")
         if isinstance(lst_end, Mapping) and str(lst_end.get("i") or ""):
           lst_end_tl = state_mod._sanitize_completed_tool_entries(
-              lst_end.get("tl")
+              lst_end.get("tl"), privacy_mode=cfg.privacy_mode
           )
           before_tl = [dict(x) for x in lst_end_tl]
           _record_completed_tool_rows(
-              lst_end_tl, rows, target_inv=str(lst_end["i"])
+              lst_end_tl,
+              rows,
+              target_inv=str(lst_end["i"]),
+              privacy_mode=cfg.privacy_mode,
           )
           if lst_end_tl != before_tl:
             lst_end_upd = dict(lst_end)
             lst_end_upd["tl"] = lst_end_tl
             st["last_stopped_turn"] = lst_end_upd
     st["turn_completed_tools"] = state_mod._sanitize_completed_tool_entries(
-        turn_completed_tools
+        turn_completed_tools, privacy_mode=cfg.privacy_mode
     )
     st["emitted_planner_steps"] = sorted(emitted_planner_steps)[-64:]
     st["awaiting_emitted_steps"] = sorted(awaiting_emitted_steps)[-64:]

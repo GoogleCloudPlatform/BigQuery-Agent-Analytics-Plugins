@@ -78282,12 +78282,32 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
       self,
   ) -> None:
     """Post-Stop redelivery of an earlier failed attempt does not overwrite a newer OK retry."""
+
+    def _has_eh_key(obj: object) -> bool:
+      if isinstance(obj, dict):
+        if "eh" in obj:
+          return True
+        return any(_has_eh_key(v) for v in obj.values())
+      if isinstance(obj, list):
+        return any(_has_eh_key(v) for v in obj)
+      return False
+
+    def _assert_no_disk_eh(st_dir: Path) -> None:
+      for sf in sorted(st_dir.glob("*.json")):
+        raw_doc = json.loads(sf.read_text(encoding="utf-8"))
+        self.assertFalse(
+            _has_eh_key(raw_doc),
+            f"metadata_only persisted unexpected 'eh' key in {sf.name}",
+        )
+
     for pmode in ("full", "metadata_only"):
-      with self.subTest(privacy_mode=pmode):
-        env_s, tf_s, _ = self._make_env(f"stopped_replay_{pmode}")
-        env_s["BQ_ANALYTICS_PRIVACY_MODE"] = pmode
+      # (a) Command failure with error text + exit_code=1, reconciled so
+      # step_tool_meta_queue prunes Call 1 before Stop.
+      with self.subTest(privacy_mode=pmode, case="reconciled_ec1_with_err"):
+        env_s, tf_s, st_dir_s = self._make_env(f"stopped_replay_{pmode}_ec1")
+        env_s["BQAA_PRIVACY_MODE"] = pmode
         cs = {
-            "conversationId": f"conv-stopped-replay-{pmode}",
+            "conversationId": f"conv-stopped-replay-{pmode}-ec1",
             "workspacePaths": [str(self.ws)],
             "transcriptPath": str(tf_s),
         }
@@ -78307,14 +78327,29 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
             stepIdx=2,
             toolCall={"id": "cid-rep", "name": "run_command"},
         )[-1]["span_id"]
+        self._append(
+            tf_s,
+            {
+                "step_index": 2,
+                "type": "RUN_COMMAND",
+                "status": "ERROR",
+                "exit_code": 1,
+                "error": "ENOENT: /Users/alice/secret/keys.pem",
+                "tool_call_id": "cid-rep",
+                "created_at": "2023-11-14T22:13:30.100000Z",
+                "content": "Command exited with code 1.",
+            },
+        )
         fire_s(
             "PostToolUse",
             1700000010.2,
             stepIdx=2,
             toolCall={"id": "cid-rep", "name": "run_command"},
-            error="first error",
+            error="ENOENT: /Users/alice/secret/keys.pem",
             result="Command exited with code 1.",
         )
+        if pmode == "metadata_only":
+          _assert_no_disk_eh(st_dir_s)
         sp_s2 = fire_s(
             "PreToolUse",
             1700000010.3,
@@ -78322,6 +78357,18 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
             toolCall={"id": "cid-rep", "name": "run_command"},
         )[-1]["span_id"]
         self.assertNotEqual(sp_s1, sp_s2)
+        self._append(
+            tf_s,
+            {
+                "step_index": 2,
+                "type": "RUN_COMMAND",
+                "status": "DONE",
+                "exit_code": 0,
+                "tool_call_id": "cid-rep",
+                "created_at": "2023-11-14T22:13:30.350000Z",
+                "content": "Command exited with code 0.\nok2",
+            },
+        )
         fire_s(
             "PostToolUse",
             1700000010.5,
@@ -78330,6 +78377,8 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
             result="Command exited with code 0.\nok2",
         )
         fire_s("Stop", 1700000011.0)
+        if pmode == "metadata_only":
+          _assert_no_disk_eh(st_dir_s)
 
         # Redelivering Call 1's exact failure must be ignored.
         r_replay = fire_s(
@@ -78337,14 +78386,14 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
             1700000012.0,
             stepIdx=2,
             toolCall={"id": "cid-rep", "name": "run_command"},
-            error="first error",
+            error="ENOENT: /Users/alice/secret/keys.pem",
             result="Command exited with code 1.",
         )
         self.assertEqual(
             [r for r in r_replay if r["event_type"] == "TOOL_COMPLETED"], []
         )
 
-        # A genuinely new late failure with a different error/exit code still updates sp_s2.
+        # A genuinely new late failure with a different exit code still updates sp_s2.
         r_new = fire_s(
             "PostToolUse",
             1700000013.0,
@@ -78359,6 +78408,278 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
             if r["event_type"] == "TOOL_COMPLETED"
         ]
         self.assertEqual(tcs_new, [(sp_s2, "ERROR", 2)])
+        if pmode == "metadata_only":
+          _assert_no_disk_eh(st_dir_s)
+
+      # (b) Exit-code-only command failure (error="", result="Command exited with code 1."),
+      # reconciled before retry.
+      with self.subTest(privacy_mode=pmode, case="reconciled_ec1_no_err"):
+        env_b, tf_b, st_dir_b = self._make_env(f"stopped_replay_{pmode}_noerr")
+        env_b["BQAA_PRIVACY_MODE"] = pmode
+        cb = {
+            "conversationId": f"conv-stopped-replay-{pmode}-noerr",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf_b),
+        }
+
+        def fire_b(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          with mock.patch("time.time", return_value=t_sec):
+            hook_entrypoint.handle_hook(
+                ev, {**cb, **kw}, env=env_b, enqueue_fn=lambda _c, r: out.extend(r)
+            )
+          return out
+
+        fire_b("PreInvocation", 1700000020.0, lastUserInput="replay noerr")
+        fire_b(
+            "PreToolUse",
+            1700000020.1,
+            stepIdx=2,
+            toolCall={"id": "cid-noerr", "name": "run_command"},
+        )
+        self._append(
+            tf_b,
+            {
+                "step_index": 2,
+                "type": "RUN_COMMAND",
+                "status": "ERROR",
+                "exit_code": 1,
+                "tool_call_id": "cid-noerr",
+                "created_at": "2023-11-14T22:13:40.100000Z",
+                "content": "Command exited with code 1.",
+            },
+        )
+        fire_b(
+            "PostToolUse",
+            1700000020.2,
+            stepIdx=2,
+            toolCall={"id": "cid-noerr", "name": "run_command"},
+            error="",
+            result="Command exited with code 1.",
+        )
+        sp_b2 = fire_b(
+            "PreToolUse",
+            1700000020.3,
+            stepIdx=2,
+            toolCall={"id": "cid-noerr", "name": "run_command"},
+        )[-1]["span_id"]
+        self._append(
+            tf_b,
+            {
+                "step_index": 2,
+                "type": "RUN_COMMAND",
+                "status": "DONE",
+                "exit_code": 0,
+                "tool_call_id": "cid-noerr",
+                "created_at": "2023-11-14T22:13:40.350000Z",
+                "content": "Command exited with code 0.\nok2",
+            },
+        )
+        fire_b(
+            "PostToolUse",
+            1700000020.5,
+            stepIdx=2,
+            toolCall={"id": "cid-noerr", "name": "run_command"},
+            result="Command exited with code 0.\nok2",
+        )
+        fire_b("Stop", 1700000021.0)
+        r_rep_b = fire_b(
+            "PostToolUse",
+            1700000022.0,
+            stepIdx=2,
+            toolCall={"id": "cid-noerr", "name": "run_command"},
+            error="",
+            result="Command exited with code 1.",
+        )
+        self.assertEqual(
+            [r for r in r_rep_b if r["event_type"] == "TOOL_COMPLETED"], []
+        )
+        if pmode == "full":
+          # Distinct error text with same exit_code=1 still updates sp_b2 in full mode.
+          r_diff_b = fire_b(
+              "PostToolUse",
+              1700000023.0,
+              stepIdx=2,
+              toolCall={"id": "cid-noerr", "name": "run_command"},
+              error="brand new err",
+              result="Command exited with code 1.",
+          )
+          self.assertEqual(
+              [
+                  (r["span_id"], r["status"], json.loads(str(r["attributes"])).get("exit_code"))
+                  for r in r_diff_b
+                  if r["event_type"] == "TOOL_COMPLETED"
+              ],
+              [(sp_b2, "ERROR", 1)],
+          )
+        else:
+          r_diff_b2 = fire_b(
+              "PostToolUse",
+              1700000023.0,
+              stepIdx=2,
+              toolCall={"id": "cid-noerr", "name": "run_command"},
+              error="brand new err",
+              result="Command exited with code 2.",
+          )
+          self.assertEqual(
+              [
+                  (r["span_id"], r["status"], json.loads(str(r["attributes"])).get("exit_code"))
+                  for r in r_diff_b2
+                  if r["event_type"] == "TOOL_COMPLETED"
+              ],
+              [(sp_b2, "ERROR", 2)],
+          )
+          _assert_no_disk_eh(st_dir_b)
+
+      # (c) Non-command tool failure (exit_code=None), reconciled before retry.
+      with self.subTest(privacy_mode=pmode, case="reconciled_no_exit_code"):
+        env_n, tf_n, st_dir_n = self._make_env(f"stopped_replay_{pmode}_noec")
+        env_n["BQAA_PRIVACY_MODE"] = pmode
+        cn = {
+            "conversationId": f"conv-stopped-replay-{pmode}-noec",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf_n),
+        }
+
+        def fire_n(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          with mock.patch("time.time", return_value=t_sec):
+            hook_entrypoint.handle_hook(
+                ev, {**cn, **kw}, env=env_n, enqueue_fn=lambda _c, r: out.extend(r)
+            )
+          return out
+
+        fire_n("PreInvocation", 1700000030.0, lastUserInput="replay noec")
+        fire_n(
+            "PreToolUse",
+            1700000030.1,
+            stepIdx=2,
+            toolCall={"id": "cid-noec", "name": "read_file"},
+        )
+        self._append(
+            tf_n,
+            {
+                "step_index": 2,
+                "type": "VIEW_FILE",
+                "status": "ERROR",
+                "error": "ENOENT: /Users/alice/secret/keys.pem",
+                "tool_call_id": "cid-noec",
+                "created_at": "2023-11-14T22:13:50.100000Z",
+                "content": "",
+            },
+        )
+        fire_n(
+            "PostToolUse",
+            1700000030.2,
+            stepIdx=2,
+            toolCall={"id": "cid-noec", "name": "read_file"},
+            error="ENOENT: /Users/alice/secret/keys.pem",
+            result="",
+        )
+        sp_n2 = fire_n(
+            "PreToolUse",
+            1700000030.3,
+            stepIdx=2,
+            toolCall={"id": "cid-noec", "name": "read_file"},
+        )[-1]["span_id"]
+        self._append(
+            tf_n,
+            {
+                "step_index": 2,
+                "type": "VIEW_FILE",
+                "status": "DONE",
+                "tool_call_id": "cid-noec",
+                "created_at": "2023-11-14T22:13:50.350000Z",
+                "content": "file contents",
+            },
+        )
+        fire_n(
+            "PostToolUse",
+            1700000030.5,
+            stepIdx=2,
+            toolCall={"id": "cid-noec", "name": "read_file"},
+            result="file contents",
+        )
+        fire_n("Stop", 1700000031.0)
+        r_rep_n = fire_n(
+            "PostToolUse",
+            1700000032.0,
+            stepIdx=2,
+            toolCall={"id": "cid-noec", "name": "read_file"},
+            error="ENOENT: /Users/alice/secret/keys.pem",
+            result="",
+        )
+        self.assertEqual(
+            [r for r in r_rep_n if r["event_type"] == "TOOL_COMPLETED"], []
+        )
+        if pmode == "full":
+          r_diff_n = fire_n(
+              "PostToolUse",
+              1700000033.0,
+              stepIdx=2,
+              toolCall={"id": "cid-noec", "name": "read_file"},
+              error="permission denied on retry",
+              result="",
+          )
+          self.assertEqual(
+              [
+                  (r["span_id"], r["status"])
+                  for r in r_diff_n
+                  if r["event_type"] == "TOOL_COMPLETED"
+              ],
+              [(sp_n2, "ERROR")],
+          )
+        else:
+          _assert_no_disk_eh(st_dir_n)
+
+    # (d) Downgrading from full to metadata_only strips persisted "eh" keys
+    # across turn_completed_tools, last_stopped_turn["tl"], step_tool_meta,
+    # and step_tool_meta_queue on load and save.
+    env_d, tf_d, st_dir_d = self._make_env("stopped_replay_downgrade")
+    env_d["BQAA_PRIVACY_MODE"] = "full"
+    conv_d = "conv-stopped-replay-downgrade"
+    cd = {
+        "conversationId": conv_d,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_d),
+    }
+
+    def fire_d(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(
+            ev, {**cd, **kw}, env=env_d, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+      return out
+
+    fire_d("PreInvocation", 1700000040.0, lastUserInput="downgrade test")
+    fire_d(
+        "PreToolUse",
+        1700000040.1,
+        stepIdx=2,
+        toolCall={"id": "cid-dg", "name": "run_command"},
+    )
+    fire_d(
+        "PostToolUse",
+        1700000040.2,
+        stepIdx=2,
+        toolCall={"id": "cid-dg", "name": "run_command"},
+        error="secret failure text",
+        result="Command exited with code 1.",
+    )
+    fire_d("Stop", 1700000041.0)
+    with state.locked_conversation_state(
+        st_dir_d, conv_d, privacy_mode="full", write_back=False
+    ) as full_state:
+      self.assertTrue(_has_eh_key(full_state))
+    with state.locked_conversation_state(
+        st_dir_d, conv_d, privacy_mode="metadata_only", write_back=False
+    ) as downgraded:
+      self.assertFalse(_has_eh_key(downgraded))
+    # Persist under metadata_only via hook and verify zero "eh" on disk.
+    env_d["BQAA_PRIVACY_MODE"] = "metadata_only"
+    fire_d("PreInvocation", 1700000042.0, lastUserInput="after downgrade")
+    _assert_no_disk_eh(st_dir_d)
 
   def test_after_ms_alias_umbrella_alignment_and_coarse_competing_calls(
       self,
