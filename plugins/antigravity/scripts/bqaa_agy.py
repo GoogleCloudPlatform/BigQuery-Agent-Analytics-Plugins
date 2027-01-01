@@ -5399,15 +5399,18 @@ def _cmd_import(args: argparse.Namespace) -> int:
                 f"Cannot resolve home directory for destination spool directory: {dest_check}"
             )
     files = _discover_transcript_files(target)
+    if args.conversation_id is not None:
+        if not args.conversation_id.strip():
+            raise ValueError("--conversation-id must not be blank")
+        if len(files) != 1:
+            raise ValueError("--conversation-id requires exactly one transcript")
     transcript_mod = _import_sibling("transcript")
 
     all_rows: list[dict[str, Any]] = []
     file_summaries: list[dict[str, Any]] = []
 
     for fpath in files:
-        conv_id = _infer_conversation_id(
-            fpath, args.conversation_id if len(files) == 1 else None
-        )
+        conv_id = _infer_conversation_id(fpath, args.conversation_id)
         steps = _read_all_transcript_steps(transcript_mod, fpath)
         rows = _steps_to_rows(transcript_mod, steps, cfg, conv_id)
         all_rows.extend(rows)
@@ -6341,7 +6344,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_import = subparsers.add_parser("import", help="Import historical transcript_full.jsonl files or brain directories.")
     _add_shared_flags(p_import, is_subparser=True)
     p_import.add_argument("path", help="Path to a transcript_full.jsonl file or directory containing transcripts.")
-    p_import.add_argument("--conversation-id", default=None, help="Override conversation_id when importing a single file.")
+    p_import.add_argument("--conversation-id", default=None, help="Override the conversation ID with a nonblank value for exactly one transcript.")
     p_import.add_argument("--dry-run", action="store_true", default=False, help="Parse and redact rows without writing to spool or BigQuery.")
     p_import.add_argument(
         "--flush",
