@@ -1155,6 +1155,10 @@ class _HookCall:
 
 
 def _tool_compat_key(name: str) -> str:
+    tx_mod = _import_sibling("transcript")
+    key_fn = getattr(tx_mod, "tool_compat_key", None)
+    if callable(key_fn):
+        return str(key_fn(name))
     if not name or name == "unknown":
         return ""
     if name in ("view_file", "read_file"):
@@ -1164,12 +1168,27 @@ def _tool_compat_key(name: str) -> str:
     return name
 
 
-def _tools_compatible(a: str, b: str) -> bool:
+def _tools_compatible(a: str, b: str, *, step_type: str = "") -> bool:
+    tx_mod = _import_sibling("transcript")
+    compat_fn = getattr(tx_mod, "tools_compatible", None)
+    if callable(compat_fn):
+        return bool(compat_fn(a, b, step_type=step_type))
     ka = _tool_compat_key(a)
     kb = _tool_compat_key(b)
     if not ka or not kb:
         return True
     return ka == kb
+
+
+def _tx_row_tool_name(attrs: Mapping[str, Any], content: Mapping[str, Any]) -> str:
+    s_tool = str(attrs.get("tool_name") or content.get("tool") or "").strip().lower()
+    s_step_type = str(attrs.get("step_type") or "").strip().upper()
+    if s_step_type and s_tool == s_step_type.lower():
+        tx_mod = _import_sibling("transcript")
+        step_key_fn = getattr(tx_mod, "step_type_compat_key", None)
+        if callable(step_key_fn) and not step_key_fn(s_step_type):
+            return ""
+    return s_tool
 
 
 def _turn_start_min_sec(call: _HookCall) -> float:
@@ -2763,7 +2782,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
             tx_content = raw_tx_content if isinstance(raw_tx_content, dict) else {}
             raw_s_cid = tx_attrs.get("tool_call_id") or tx_content.get("tool_call_id")
             s_cid = raw_s_cid if isinstance(raw_s_cid, str) else ""
-            s_tool = str(tx_attrs.get("tool_name") or tx_content.get("tool") or "").strip().lower()
+            s_tool = _tx_row_tool_name(tx_attrs, tx_content)
             tx_ov_meta[idx_tx] = (inv, step, s_span, s_cid, s_tool)
 
         merged_override_idxs: set[int] = set()
@@ -2901,7 +2920,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 content = _parse_json_col(row.get("content"))
                 content = content if isinstance(content, dict) else {}
                 s_span = row.get("span_id") if isinstance(row.get("span_id"), str) else ""
-                s_tool = str(attrs.get("tool_name") or content.get("tool") or "").strip().lower()
+                s_tool = _tx_row_tool_name(attrs, content)
                 raw_cid = attrs.get("tool_call_id") or content.get("tool_call_id")
                 s_id = raw_cid if isinstance(raw_cid, str) else ""
                 s_code = _strict_int(attrs.get("exit_code"))

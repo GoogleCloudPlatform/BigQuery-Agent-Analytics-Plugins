@@ -7293,6 +7293,85 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
             [("sp-1", "tx-1"), ("sp-2", "tx-2")],
         )
 
+    def test_step_type_family_compatibility_deduplicates_provisional_rows(
+        self,
+    ) -> None:
+        """Known step-type families and unknown step types deduplicate without hiding conflicts."""
+        ti = _trace_inspector()
+        begin = (
+            (10.0, "f", 1),
+            {
+                "event_type": "INVOCATION_STARTING",
+                "invocation_id": "inv-1",
+                "span_id": "i1",
+                "attributes": "{}",
+                "content": "{}",
+            },
+        )
+
+        def _pair(
+            hook_tool: str,
+            tx_step_type: str,
+            tx_tool: str,
+        ) -> list[dict[str, Any]]:
+            prov = (
+                (10.2, "f", 2),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": f"sp-{hook_tool}",
+                    "status": "OK",
+                    "attributes": json.dumps({
+                        "tool_name": hook_tool,
+                        "step_index": 2,
+                        "transcript_pending": True,
+                        "source": "hook",
+                    }),
+                    "content": json.dumps({"tool": hook_tool}),
+                },
+            )
+            tx = (
+                (10.1, "f", 3),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": f"tx-{tx_tool}",
+                    "status": "OK",
+                    "attributes": json.dumps({
+                        "tool_name": tx_tool,
+                        "step_type": tx_step_type,
+                        "step_index": 2,
+                        "source": "transcript",
+                    }),
+                    "content": json.dumps({"tool": tx_tool, "result": "ok"}),
+                },
+            )
+            out = ti._timeline([begin, prov, tx])
+            return [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+
+        for hook_tool, tx_step_type, tx_tool in (
+            ("list_dir", "LIST_DIRECTORY", "list_directory"),
+            ("write_to_file", "CODE_ACTION", "code_action"),
+            ("edit_file", "CODE_ACTION", "code_action"),
+            ("call_mcp_tool", "MCP_TOOL", "mcp_tool"),
+            ("custom_mcp_query", "MCP_TOOL", "mcp_tool"),
+            ("my_widget", "CUSTOM_WIDGET", "custom_widget"),
+        ):
+            with self.subTest(compat=(hook_tool, tx_step_type, tx_tool)):
+                comps = _pair(hook_tool, tx_step_type, tx_tool)
+                self.assertEqual(len(comps), 1)
+                self.assertEqual(comps[0]["span_id"], f"tx-{tx_tool}")
+
+        for hook_tool, tx_step_type, tx_tool in (
+            ("write_to_file", "RUN_COMMAND", "run_command"),
+            ("read_file", "MCP_TOOL", "mcp_tool"),
+            ("run_command", "MCP_TOOL", "mcp_tool"),
+            ("edit_file", "CODE_ACTION", "write_file"),
+        ):
+            with self.subTest(conflict=(hook_tool, tx_step_type, tx_tool)):
+                comps = _pair(hook_tool, tx_step_type, tx_tool)
+                self.assertEqual(len(comps), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -75010,6 +75010,546 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
     )
     self.assertFalse(ok_floor)
 
+  def test_step_type_and_tool_name_family_compatibility(self) -> None:
+    """Known step types map to their tool families; unknown types stay open; conflicts reject."""
+    cfg = config.ResolvedConfig(
+        enabled=True,
+        gcp_project="demo-gcp",
+        dataset="agent_analytics",
+        table="agent_events",
+        privacy_mode="full",
+        agy_project="demo-app",
+    )
+    for stype, tname, cid in (
+        ("LIST_DIRECTORY", "list_dir", "cid-list"),
+        ("CODE_ACTION", "write_to_file", "cid-write"),
+        ("CODE_ACTION", "edit_file", "cid-edit"),
+        ("MCP_TOOL", "call_mcp_tool", "cid-mcp"),
+        ("MCP_TOOL", "custom_db_query", "cid-mcp-custom"),
+        ("CUSTOM_WIDGET", "my_widget_tool", "cid-custom"),
+    ):
+      with self.subTest(compat=(stype, tname)):
+        step = {
+            "step_index": 2,
+            "type": stype,
+            "status": "DONE",
+            "content": "ok",
+        }
+        meta = {
+            "tool_name": tname,
+            "tool_call_id": cid,
+            "span_id": f"sp-{cid}",
+            "trace_id": "t1",
+            "latency_ms": {"total_ms": 42},
+        }
+        ok, _ = transcript.step_matches_tool_meta(step, meta, trace_id="t1")
+        self.assertTrue(ok)
+        self.assertTrue(
+            transcript._slot_name_matches_hint(tname, step_type=stype)
+        )
+
+    # Failed file write under CODE_ACTION keeps ERROR status, call ID, span, and latency.
+    failed_write_rows = transcript.steps_to_rows(
+        [{"step_index": 2, "type": "CODE_ACTION", "status": "DONE", "content": ""}],
+        cfg,
+        "conv-failed-write",
+        invocation_id="conv-failed-write:inv-1",
+        trace_id="t1",
+        parent_span_id="p1",
+        step_tool_meta={
+            "2": {
+                "tool_name": "write_to_file",
+                "tool_call_id": "cid-write-err",
+                "span_id": "sp-write-err",
+                "trace_id": "t1",
+                "failed": True,
+                "error_message": "Permission denied",
+                "latency_ms": {"total_ms": 37},
+            }
+        },
+    )
+    self.assertEqual(len(failed_write_rows), 1)
+    fw_row = failed_write_rows[0]
+    fw_attrs = json.loads(str(fw_row["attributes"]))
+    self.assertEqual(fw_row["status"], "ERROR")
+    self.assertEqual(fw_row["span_id"], "sp-write-err")
+    self.assertEqual(fw_attrs.get("tool_call_id"), "cid-write-err")
+    self.assertEqual(fw_attrs.get("tool_name"), "write_to_file")
+    self.assertEqual(json.loads(str(fw_row["latency_ms"])), {"total_ms": 37})
+
+    # Genuine step-type conflicts remain rejected.
+    for stype, tname in (
+        ("RUN_COMMAND", "read_file"),
+        ("RUN_COMMAND", "write_to_file"),
+        ("VIEW_FILE", "run_command"),
+        ("LIST_DIRECTORY", "write_to_file"),
+        ("CODE_ACTION", "run_command"),
+        ("MCP_TOOL", "run_command"),
+        ("MCP_TOOL", "read_file"),
+    ):
+      with self.subTest(conflict=(stype, tname)):
+        ok, _ = transcript.step_matches_tool_meta(
+            {"step_index": 2, "type": stype, "status": "DONE", "content": "x"},
+            {"tool_name": tname, "span_id": "sp-bad", "trace_id": "t1"},
+            trace_id="t1",
+        )
+        self.assertFalse(ok)
+    self.assertFalse(transcript.tools_compatible("write_file", "edit_file"))
+    self.assertTrue(transcript.tools_compatible("code_action", "write_to_file"))
+
+  def test_retry_with_shared_128_prefix_keeps_earlier_failed_reservation(
+      self,
+  ) -> None:
+    """Shared 128-char prefix + reused ID must not let retry steal earlier attempt's step."""
+    banner = "BUILD_HEADER_" + ("x" * 130) + "\n"
+    env, tfile, _ = self._make_env("retry_shared_128_prefix")
+    common = {
+        "conversationId": "conv-retry-128",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**common, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    self._append(
+        tfile,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "run"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"id": "cid-r1", "name": "run_command"}],
+        },
+    )
+    fire("PreInvocation", lastUserInput="run")
+    fire("PreToolUse", stepIdx=2, toolCall={"id": "cid-r1", "name": "run_command"})
+    r1 = fire(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"id": "cid-r1", "name": "run_command"},
+        result=f"Command exited with code 1.\nCommand output:\n{banner}ATTEMPT_1_FAIL",
+        error="Command exited with code 1",
+    )
+    self.assertTrue(
+        any(
+            r["event_type"] == "TOOL_COMPLETED"
+            and json.loads(str(r["attributes"])).get("transcript_pending")
+            for r in r1
+        )
+    )
+
+    # Flush attempt 1's failed transcript step before attempt 2 runs.
+    self._append(
+        tfile,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "tool_call_id": "cid-r1",
+            "exit_code": 1,
+            "content": f"Command exited with code 1.\nCommand output:\n{banner}ATTEMPT_1_FAIL",
+        },
+    )
+    fire("PreToolUse", stepIdx=2, toolCall={"id": "cid-r1", "name": "run_command"})
+    r2 = fire(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"id": "cid-r1", "name": "run_command"},
+        result=f"Command exited with code 0.\nCommand output:\n{banner}ATTEMPT_2_PASS",
+    )
+    r2_comps = [r for r in r2 if r["event_type"] == "TOOL_COMPLETED"]
+    r2_pending = [
+        r
+        for r in r2_comps
+        if json.loads(str(r["attributes"])).get("transcript_pending")
+    ]
+    r2_auth = [
+        r
+        for r in r2_comps
+        if not json.loads(str(r["attributes"])).get("transcript_pending")
+    ]
+    self.assertEqual(len(r2_pending), 1)
+    self.assertEqual(r2_pending[0]["status"], "OK")
+    self.assertEqual(len(r2_auth), 1)
+    self.assertEqual(r2_auth[0]["status"], "ERROR")
+    self.assertEqual(json.loads(str(r2_auth[0]["attributes"])).get("exit_code"), 1)
+    self.assertNotEqual(r2_pending[0]["span_id"], r2_auth[0]["span_id"])
+
+    # Flush attempt 2's passing transcript step, then Stop reconciles attempt 2 cleanly.
+    self._append(
+        tfile,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "tool_call_id": "cid-r1",
+            "exit_code": 0,
+            "content": f"Command exited with code 0.\nCommand output:\n{banner}ATTEMPT_2_PASS",
+        },
+    )
+    r_stop = fire("Stop", response="done")
+    auth_comps = [
+        *r2_auth,
+        *[
+            r
+            for r in r_stop
+            if r["event_type"] == "TOOL_COMPLETED"
+            and not json.loads(str(r["attributes"])).get("transcript_pending")
+        ],
+    ]
+    self.assertEqual(len(auth_comps), 2)
+    self.assertEqual(
+        [
+            (r["status"], json.loads(str(r["attributes"])).get("exit_code"))
+            for r in auth_comps
+        ],
+        [("ERROR", 1), ("OK", 0)],
+    )
+    self.assertNotEqual(auth_comps[0]["span_id"], auth_comps[1]["span_id"])
+
+    # Even with same failing outcome, partial 128-char prefix alone does not steal reservation.
+    env_b, tfile_b, _ = self._make_env("retry_shared_128_same_outcome")
+    common_b = {
+        "conversationId": "conv-retry-128-same",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_b),
+    }
+
+    def fire_b(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**common_b, **kw}, env=env_b, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    self._append(
+        tfile_b,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "run"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"id": "cid-r2", "name": "run_command"}],
+        },
+    )
+    fire_b("PreInvocation", lastUserInput="run")
+    fire_b("PreToolUse", stepIdx=2, toolCall={"id": "cid-r2", "name": "run_command"})
+    fire_b(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"id": "cid-r2", "name": "run_command"},
+        result=f"Command exited with code 1.\nCommand output:\n{banner}FIRST_ERR",
+        error="Command exited with code 1",
+    )
+    self._append(
+        tfile_b,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "tool_call_id": "cid-r2",
+            "exit_code": 1,
+            "content": f"Command exited with code 1.\nCommand output:\n{banner}FIRST_ERR",
+        },
+    )
+    fire_b("PreToolUse", stepIdx=2, toolCall={"id": "cid-r2", "name": "run_command"})
+    r2_same = fire_b(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"id": "cid-r2", "name": "run_command"},
+        result=f"Command exited with code 1.\nCommand output:\n{banner}SECOND_ERR",
+        error="Command exited with code 1",
+    )
+    r2_same_comps = [r for r in r2_same if r["event_type"] == "TOOL_COMPLETED"]
+    r2_same_pending = [
+        r
+        for r in r2_same_comps
+        if json.loads(str(r["attributes"])).get("transcript_pending")
+    ]
+    r2_same_auth = [
+        r
+        for r in r2_same_comps
+        if not json.loads(str(r["attributes"])).get("transcript_pending")
+    ]
+    self.assertEqual(len(r2_same_pending), 1)
+    self.assertEqual(len(r2_same_auth), 1)
+    self.assertNotEqual(r2_same_pending[0]["span_id"], r2_same_auth[0]["span_id"])
+
+  def test_restarted_planner_step_index_scoped_to_current_turn_without_start_hook(
+      self,
+  ) -> None:
+    """Resumed conversation restarting step numbering without start hook tracks turn planner."""
+    for case_name, flush_before_post in (
+        ("preview_path", True),
+        ("stop_reconcile_path", False),
+    ):
+      with self.subTest(case=case_name):
+        env, tfile, _ = self._make_env(f"restarted_planner_{case_name}")
+        common = {
+            "conversationId": f"conv-restarted-{case_name}",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+        }
+
+        def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev, {**common, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+          )
+          return out
+
+        self._append(
+            tfile,
+            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "turn 1"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "run_command"}],
+            },
+            {
+                "step_index": 2,
+                "type": "RUN_COMMAND",
+                "status": "DONE",
+                "exit_code": 0,
+                "content": "Command exited with code 0.\nok1",
+            },
+        )
+        fire("PreInvocation", lastUserInput="turn 1")
+        fire(
+            "PostToolUse",
+            stepIdx=2,
+            toolCall={"name": "run_command"},
+            result="Command exited with code 0.\nok1",
+        )
+        fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+        # Turn 2 restarts step numbering at 0, 1, 2 and misses PreInvocation.
+        turn2_steps = [
+            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "turn 2"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "run_command"}],
+            },
+            {
+                "step_index": 2,
+                "type": "RUN_COMMAND",
+                "status": "DONE",
+                "exit_code": 0,
+                "content": "Command exited with code 0.\npartial",
+            },
+        ]
+        if flush_before_post:
+          self._append(tfile, *turn2_steps)
+          out_rows = fire(
+              "PostToolUse",
+              stepIdx=2,
+              toolCall={"name": "run_command"},
+              error="Command timed out",
+          )
+        else:
+          fire("PreToolUse", stepIdx=2, toolCall={"name": "run_command"})
+          fire(
+              "PostToolUse",
+              stepIdx=2,
+              toolCall={"name": "run_command"},
+              error="Command timed out",
+          )
+          self._append(tfile, *turn2_steps)
+          out_rows = fire(
+              "Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True
+          )
+
+        auth = [
+            r
+            for r in out_rows
+            if r["event_type"] == "TOOL_COMPLETED"
+            and not json.loads(str(r["attributes"])).get("transcript_pending")
+        ]
+        self.assertEqual(len(auth), 1)
+        self.assertEqual(auth[0]["status"], "ERROR")
+        self.assertIsNone(json.loads(str(auth[0]["attributes"])).get("exit_code"))
+
+    # Ambiguous multi-command planner in Turn 2 still blocks zero-exit override.
+    env_amb, tfile_amb, _ = self._make_env("restarted_planner_ambiguous")
+    common_amb = {
+        "conversationId": "conv-restarted-ambiguous",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile_amb),
+    }
+
+    def fire_amb(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**common_amb, **kw}, env=env_amb, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    self._append(
+        tfile_amb,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "t1"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "run_command"}],
+        },
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "content": "Command exited with code 0.\nok1",
+        },
+    )
+    fire_amb("PreInvocation", lastUserInput="t1")
+    fire_amb("PostToolUse", stepIdx=2, toolCall={"name": "run_command"}, result="ok1")
+    fire_amb("Stop", response="d1")
+    self._append(
+        tfile_amb,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "t2"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "run_command"}, {"name": "run_command"}],
+        },
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "content": "Command exited with code 0.\nambiguous",
+        },
+    )
+    out_amb = fire_amb(
+        "PostToolUse",
+        stepIdx=2,
+        toolCall={"name": "run_command"},
+        error="Command timed out",
+    )
+    amb_auth = [
+        r
+        for r in out_amb
+        if r["event_type"] == "TOOL_COMPLETED"
+        and not json.loads(str(r["attributes"])).get("transcript_pending")
+    ]
+    amb_pending = [
+        r
+        for r in out_amb
+        if r["event_type"] == "TOOL_COMPLETED"
+        and json.loads(str(r["attributes"])).get("transcript_pending")
+    ]
+    self.assertEqual(len(amb_auth), 1)
+    self.assertEqual(amb_auth[0]["status"], "OK")
+    self.assertEqual(json.loads(str(amb_auth[0]["attributes"])).get("exit_code"), 0)
+    self.assertEqual(len(amb_pending), 1)
+    self.assertEqual(amb_pending[0]["status"], "ERROR")
+
+  def test_command_alias_with_matching_ids_preserves_text_exit_code(
+      self,
+  ) -> None:
+    """ID-less planner command alias (bash) matches run_command when IDs agree in same turn."""
+    cfg = config.ResolvedConfig(
+        enabled=True,
+        gcp_project="demo-gcp",
+        dataset="agent_analytics",
+        table="agent_events",
+        privacy_mode="full",
+        agy_project="demo-app",
+    )
+    step = {
+        "step_index": 2,
+        "type": "GENERIC",
+        "status": "DONE",
+        "tool_call_id": "cid-bash-1",
+        "content": "Command exited with code 2.\nCommand output:\nboom",
+    }
+    meta = {
+        "tool_name": "run_command",
+        "tool_call_id": "cid-bash-1",
+        "span_id": "sp-bash-1",
+        "trace_id": "t1",
+    }
+    ok, slot_name = transcript.step_matches_tool_meta(
+        step,
+        meta,
+        trace_id="t1",
+        planner_tool_calls={"1": [{"name": "bash"}]},
+    )
+    self.assertTrue(ok)
+    self.assertEqual(slot_name, "bash")
+
+    rows = transcript.steps_to_rows(
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "bash"}],
+            },
+            step,
+        ],
+        cfg,
+        "conv-bash-alias",
+        invocation_id="conv-bash-alias:inv-1",
+        trace_id="t1",
+        parent_span_id="p1",
+        step_tool_meta={"2": dict(meta)},
+    )
+    tcs = [r for r in rows if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs), 1)
+    attrs = json.loads(str(tcs[0]["attributes"]))
+    self.assertEqual(tcs[0]["status"], "ERROR")
+    self.assertEqual(attrs.get("exit_code"), 2)
+    self.assertEqual(attrs.get("tool_call_id"), "cid-bash-1")
+    self.assertEqual(tcs[0]["span_id"], "sp-bash-1")
+
+    # Known non-command tool with matching IDs is still rejected.
+    ok_non_cmd, _ = transcript.step_matches_tool_meta(
+        step,
+        meta,
+        trace_id="t1",
+        planner_tool_calls={"1": [{"name": "read_file"}]},
+    )
+    self.assertFalse(ok_non_cmd)
+
+    # Non-command custom tool with ambiguous text and no structured exit_code is still rejected.
+    ok_amb_custom, _ = transcript.step_matches_tool_meta(
+        {
+            "step_index": 2,
+            "type": "GENERIC",
+            "status": "DONE",
+            "tool_call_id": "cid-bash-1",
+            "content": "Command exited with code 2.\njust prose",
+        },
+        meta,
+        trace_id="t1",
+        planner_tool_calls={"1": [{"name": "server_read"}]},
+    )
+    self.assertFalse(ok_amb_custom)
+
+    # Command alias WITHOUT matching IDs and without structured exit code stays rejected.
+    ok_no_id, _ = transcript.step_matches_tool_meta(
+        {
+            "step_index": 2,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Command exited with code 2.\nCommand output:\nboom",
+        },
+        {"tool_name": "run_command", "span_id": "sp-bash-2", "trace_id": "t1"},
+        trace_id="t1",
+        planner_tool_calls={"1": [{"name": "bash"}]},
+    )
+    self.assertFalse(ok_no_id)
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -11334,6 +11334,7 @@ def handle_hook(
         if c_trace and c_inv and c_parent:
           trace_id, inv_id, inv_span = c_trace, c_inv, c_parent
         else:
+          prev_inv_pre = str(st.get("invocation_id") or "")
           trace_id, inv_id, inv_span = _ensure_active_turn(
               st,
               conversation_id,
@@ -11342,6 +11343,12 @@ def handle_hook(
               awaiting_emitted_steps=awaiting_emitted_steps,
               require_active=True,
           )
+          if inv_id != prev_inv_pre:
+            planner_tool_calls.clear()
+            used_planner_slots.clear()
+            explicit_used_planner_slots.clear()
+            emitted_tool_steps.clear()
+            pending_planner_tool_names.clear()
         completed_ms = int(completed_entry.get("completed_ms") or 0)
         if has_step_idx:
           s_key_pre = str(step_idx)
@@ -11425,6 +11432,7 @@ def handle_hook(
               step_tool_meta_queue=step_tool_meta_queue,
           )
       else:
+        prev_inv_pre = str(st.get("invocation_id") or "")
         trace_id, inv_id, inv_span = _ensure_active_turn(
             st,
             conversation_id,
@@ -11433,6 +11441,12 @@ def handle_hook(
             awaiting_emitted_steps=awaiting_emitted_steps,
             require_active=True,
         )
+        if inv_id != prev_inv_pre:
+          planner_tool_calls.clear()
+          used_planner_slots.clear()
+          explicit_used_planner_slots.clear()
+          emitted_tool_steps.clear()
+          pending_planner_tool_names.clear()
         cur_turn_ms = int(st.get("turn_started_ms") or 0)
         open_spans = st.setdefault("open_tool_spans", {})
         prev_open = (
@@ -11673,6 +11687,7 @@ def handle_hook(
           allow_id_entry=True,
           prior_turn_step_ceiling=pre_baseline_pt,
       )
+      prev_inv_pt = str(st.get("invocation_id") or "")
       trace_id, inv_id, inv_span = _ensure_active_turn(
           st,
           conversation_id,
@@ -11681,6 +11696,12 @@ def handle_hook(
           awaiting_emitted_steps=awaiting_emitted_steps,
           require_active=(span_entry is None),
       )
+      if inv_id != prev_inv_pt and span_entry is None:
+        planner_tool_calls.clear()
+        used_planner_slots.clear()
+        explicit_used_planner_slots.clear()
+        emitted_tool_steps.clear()
+        pending_planner_tool_names.clear()
 
       se_trace = (
           str(span_entry.get("trace_id") or "")
@@ -12295,6 +12316,11 @@ def handle_hook(
             k: list(v) for k, v in explicit_used_planner_slots.items()
         }
         eff_emitted_steps_inc: set[int] = set(emitted_steps)
+        eff_turn_planner_steps_inc: set[int] = {
+            int(rk)
+            for rk in eff_planner_inc
+            if isinstance(rk, str) and rk.isascii() and rk.isdigit() and len(rk) <= 19
+        }
         eff_emitted_sigs_inc: dict[str, str] = dict(emitted_tool_sigs)
         eff_consumed_spans_inc: set[str] = set(reconciled_tool_spans)
         eff_consumed_meta_inc: set[tuple[str, int]] = set()
@@ -12341,7 +12367,24 @@ def handle_hook(
             prev_type = str(prev_s.get("type") or "").upper()
             prev_is_tool = transcript_mod.step_is_tool_step(prev_s)
             s_key_p = str(prev_idx)
-            if prev_idx in eff_emitted_steps_inc:
+            if prev_type == "PLANNER_RESPONSE":
+              if prev_idx in eff_turn_planner_steps_inc:
+                continue
+            elif prev_type == "USER_INPUT":
+              if prev_idx in eff_emitted_steps_inc:
+                u_text_p = transcript_mod.extract_user_request_text(
+                    str(prev_s.get("content") or "")
+                )
+                u_hash_p = (
+                    transcript_mod.user_input_hash(u_text_p) if u_text_p else ""
+                )
+                if u_hash_p and (
+                    u_hash_p in pending_hook_user_hashes
+                    or u_hash_p in transcript_emitted_user_hashes
+                    or u_hash_p in prior_tx_user_hashes
+                ):
+                  continue
+            elif prev_idx in eff_emitted_steps_inc:
               if not prev_is_tool:
                 continue
               allow_reuse_p = False
@@ -12371,6 +12414,7 @@ def handle_hook(
               eff_planner_inc.clear()
               eff_used_inc.clear()
               eff_explicit_used_inc.clear()
+              eff_turn_planner_steps_inc.clear()
               for ek in [k for k in eff_emitted_inc if k >= prev_idx]:
                 eff_emitted_inc.discard(ek)
               eff_emitted_steps_inc.add(prev_idx)
@@ -12418,6 +12462,7 @@ def handle_hook(
                       eff_planner_inc.pop(rk, None)
                       eff_used_inc.pop(rk, None)
                       eff_explicit_used_inc.pop(rk, None)
+              eff_turn_planner_steps_inc.add(prev_idx)
               eff_emitted_steps_inc.add(prev_idx)
             elif prev_type == "ERROR_MESSAGE" and transcript_mod._is_denied_tool_error(
                 prev_s
@@ -12925,17 +12970,16 @@ def handle_hook(
                 )
             )
             if norm_hook_result and norm_cand_content:
-              if (
-                  norm_hook_result == norm_cand_content
-                  or norm_cand_content.startswith(norm_hook_result[:128])
-                  or norm_hook_result.startswith(norm_cand_content[:128])
-                  or err_matched
-              ):
+              if norm_hook_result == norm_cand_content or err_matched:
+                text_score = 2
+              elif norm_cand_content.startswith(
+                  norm_hook_result[:128]
+              ) or norm_hook_result.startswith(norm_cand_content[:128]):
                 text_score = 1
               else:
                 text_score = -1
             elif err_matched:
-              text_score = 1
+              text_score = 2
             else:
               text_score = 0
             cand_ec = transcript_mod.extract_tool_exit_code(
@@ -12975,15 +13019,15 @@ def handle_hook(
               if not (
                   (
                       cand_s[0][0] == 0
-                      and cand_s[0][1] <= 0
                       and cand_s[0][3] == 0
+                      and (cand_s[0][1] < 2 or cand_s[0][2] < 0)
                   )
                   or (
                       cand_s[1][1] in older_competing_for_cand
                       and cand_s[0][0] == 0
                       and (
                           cand_s[0][1] < 0
-                          or (cand_s[0][1] == 0 and cand_s[0][2] < 0)
+                          or (cand_s[0][1] <= 1 and cand_s[0][2] < 0)
                       )
                   )
               )

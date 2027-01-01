@@ -50,11 +50,18 @@ _COMMAND_TOOL_NAMES = frozenset({
 _KNOWN_NON_COMMAND_TOOLS = frozenset({
     "read_file",
     "view_file",
+    "view_file_outline",
+    "view_code_item",
     "edit_file",
     "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "code_action",
     "grep_search",
     "code_search",
     "list_dir",
+    "list_directory",
     "find_by_name",
     "search_web",
     "read_url_content",
@@ -68,9 +75,63 @@ _KNOWN_NON_COMMAND_TOOLS = frozenset({
     "schedule",
     "skill_search",
     "call_mcp_tool",
+    "mcp_tool",
     "list_resources",
     "read_resource",
 })
+_READ_FILE_TOOL_NAMES = frozenset({
+    "read_file",
+    "view_file",
+})
+_LIST_DIR_TOOL_NAMES = frozenset({
+    "list_dir",
+    "list_directory",
+})
+_CODE_ACTION_TOOL_NAMES = frozenset({
+    "code_action",
+    "write_to_file",
+    "write_file",
+    "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+})
+_MCP_TOOL_NAMES = frozenset({
+    "mcp_tool",
+    "call_mcp_tool",
+    "list_resources",
+    "read_resource",
+})
+_SEARCH_CODE_TOOL_NAMES = frozenset({
+    "grep_search",
+    "code_search",
+})
+_KNOWN_STEP_TYPE_FAMILIES: Mapping[str, str] = {
+    "RUN_COMMAND": "run_command",
+    "COMMAND_STATUS": "run_command",
+    "VIEW_FILE": "read_file",
+    "READ_FILE": "read_file",
+    "LIST_DIRECTORY": "list_dir",
+    "LIST_DIR": "list_dir",
+    "CODE_ACTION": "code_action",
+    "WRITE_TO_FILE": "code_action",
+    "WRITE_FILE": "code_action",
+    "EDIT_FILE": "code_action",
+    "REPLACE_FILE_CONTENT": "code_action",
+    "MULTI_REPLACE_FILE_CONTENT": "code_action",
+    "MCP_TOOL": "mcp_tool",
+    "CALL_MCP_TOOL": "mcp_tool",
+    "GREP_SEARCH": "grep_search",
+    "CODE_SEARCH": "grep_search",
+    "FIND_BY_NAME": "find_by_name",
+    "SEARCH_WEB": "search_web",
+    "READ_URL_CONTENT": "read_url_content",
+    "VIEW_CONTENT_CHUNK": "view_content_chunk",
+    "VIEW_FILE_OUTLINE": "view_file_outline",
+    "VIEW_CODE_ITEM": "view_code_item",
+}
+_KNOWN_BUILTIN_NON_MCP_FAMILIES = frozenset(
+    fam for fam in _KNOWN_STEP_TYPE_FAMILIES.values() if fam != "mcp_tool"
+)
 _UNRESOLVED_TOOL_NAMES = frozenset({"", "generic", "tool", "unknown"})
 _MIN_INT64 = -(1 << 63)
 _MAX_INT64 = (1 << 63) - 1
@@ -518,15 +579,9 @@ def unhooked_tool_matches_hook(unhooked_tool: str, hook_tool: str) -> bool:
   """Returns True when an emitted unhooked transcript tool matches a late hook."""
   u = unhooked_tool.strip().lower()
   h = hook_tool.strip().lower()
-  if not u or u == "unknown" or not h or h == "unknown":
+  if not u or u in _UNRESOLVED_TOOL_NAMES or not h or h == "unknown":
     return True
-  if u == h or u in ("generic", "tool"):
-    return True
-  if u == "run_command" and h in _COMMAND_TOOL_NAMES:
-    return True
-  if u in ("view_file", "read_file") and h in ("view_file", "read_file"):
-    return True
-  return False
+  return tools_compatible(u, h)
 
 
 def _step_tool_identity(step: Mapping[str, Any]) -> tuple[str, str]:
@@ -597,12 +652,102 @@ def _nonneg_int(value: Any) -> int:
   return 0
 
 
-def _tool_names_compatible(a: str, b: str) -> bool:
+def step_type_compat_key(step_type: str) -> str:
+  """Returns the canonical tool-family key for a known step type, or '' if unknown."""
+  st = step_type.strip().upper()
+  if not st or st in ("GENERIC", "TOOL"):
+    return ""
+  return _KNOWN_STEP_TYPE_FAMILIES.get(st, "")
+
+
+def tool_compat_key(name: str) -> str:
+  """Returns the canonical tool-alias key for a tool or step-derived name."""
+  raw = name.strip().lower()
+  if not raw or raw in _UNRESOLVED_TOOL_NAMES:
+    return ""
+  if raw in _COMMAND_TOOL_NAMES:
+    return "run_command"
+  if raw in _READ_FILE_TOOL_NAMES:
+    return "read_file"
+  if raw in _LIST_DIR_TOOL_NAMES:
+    return "list_dir"
+  if raw in _SEARCH_CODE_TOOL_NAMES:
+    return "grep_search"
+  return raw
+
+
+def _mcp_family_compatible(other_raw: str) -> bool:
+  other_key = tool_compat_key(other_raw)
+  if not other_key or other_raw in _MCP_TOOL_NAMES or other_raw.startswith("mcp_"):
+    return True
+  return (
+      other_key not in _KNOWN_BUILTIN_NON_MCP_FAMILIES
+      and other_raw not in _KNOWN_NON_COMMAND_TOOLS
+      and other_raw not in _COMMAND_TOOL_NAMES
+  )
+
+
+def step_type_compatible_with_tool(step_type: str, tool_name: str) -> bool:
+  """Returns True when `step_type` is compatible with `tool_name`.
+
+  Unrecognized step types are treated as unknown (compatible with any tool),
+  while known step types must match their compatible tool family.
+  """
+  sk = step_type_compat_key(step_type)
+  if not sk:
+    return True
+  tn = tool_name.strip().lower()
+  tk = tool_compat_key(tn)
+  if not tk:
+    return True
+  if sk == tk:
+    return True
+  if sk == "code_action":
+    return tn in _CODE_ACTION_TOOL_NAMES
+  if sk == "mcp_tool":
+    return _mcp_family_compatible(tn)
+  return False
+
+
+def _tool_names_compatible(
+    a: str, b: str, *, allow_command_aliases: bool = False
+) -> bool:
   al = a.strip().lower()
   bl = b.strip().lower()
   if al == bl:
     return True
-  return al in ("view_file", "read_file") and bl in ("view_file", "read_file")
+  if al in _READ_FILE_TOOL_NAMES and bl in _READ_FILE_TOOL_NAMES:
+    return True
+  if al in _LIST_DIR_TOOL_NAMES and bl in _LIST_DIR_TOOL_NAMES:
+    return True
+  if (al == "code_action" and bl in _CODE_ACTION_TOOL_NAMES) or (
+      bl == "code_action" and al in _CODE_ACTION_TOOL_NAMES
+  ):
+    return True
+  if (al == "mcp_tool" and _mcp_family_compatible(bl)) or (
+      bl == "mcp_tool" and _mcp_family_compatible(al)
+  ):
+    return True
+  if (
+      allow_command_aliases
+      and al in _COMMAND_TOOL_NAMES
+      and bl in _COMMAND_TOOL_NAMES
+  ):
+    return True
+  return False
+
+
+def tools_compatible(a: str, b: str, *, step_type: str = "") -> bool:
+  """Shared tool/step-type compatibility helper for transcript and inspector."""
+  if step_type and not step_type_compat_key(step_type):
+    st_l = step_type.strip().lower()
+    if a.strip().lower() == st_l or b.strip().lower() == st_l:
+      return True
+  ka = tool_compat_key(a)
+  kb = tool_compat_key(b)
+  if not ka or not kb:
+    return True
+  return _tool_names_compatible(a, b, allow_command_aliases=True)
 
 
 def _slot_name_matches_hint(
@@ -613,18 +758,10 @@ def _slot_name_matches_hint(
     return False
   tn = tool_name.strip().lower()
   if tn and tn != "unknown":
-    if _tool_names_compatible(sn, tn):
-      return True
-    if tn in _COMMAND_TOOL_NAMES and sn in _COMMAND_TOOL_NAMES:
-      return True
-    return False
+    return _tool_names_compatible(sn, tn, allow_command_aliases=True)
   st = step_type.strip().upper()
-  if st and st not in ("GENERIC", "TOOL"):
-    if st == "RUN_COMMAND":
-      return sn in _COMMAND_TOOL_NAMES
-    if st == "VIEW_FILE":
-      return sn in ("view_file", "read_file")
-    return _tool_names_compatible(sn, st.lower())
+  if st:
+    return step_type_compatible_with_tool(st, sn)
   return True
 
 
@@ -740,7 +877,7 @@ def _planner_slot_with_step_key(
         ]
         if len(hint_matches) == 1:
           return best_key, best_calls, hint_matches[0]
-      if step_type and step_type.strip().upper() not in ("", "GENERIC", "TOOL"):
+      if step_type and step_type_compat_key(step_type):
         return best_key, best_calls, len(best_calls)
   return best_key, best_calls, pos
 
@@ -772,11 +909,7 @@ def _planner_slot_id_is_unambiguous(
   if not chosen_id:
     return False
   hint_tool = tool_name if tool_name and tool_name.strip().lower() != "unknown" else ""
-  hint_stype = (
-      step_type
-      if step_type and step_type.strip().upper() not in ("", "GENERIC", "TOOL")
-      else ""
-  )
+  hint_stype = step_type if step_type_compat_key(step_type) else ""
   unidentified = not hint_tool and not hint_stype
   explicit_used_set: set[int] = set()
   if planner_key and isinstance(explicit_used_planner_slots, Mapping):
@@ -988,15 +1121,7 @@ def step_matches_tool_meta(
       ):
         return False, ""
   elif meta_tool and meta_tool != "unknown":
-    if stype in ("GENERIC", "TOOL"):
-      pass
-    elif stype == "RUN_COMMAND":
-      if meta_tool.lower() not in _COMMAND_TOOL_NAMES:
-        return False, ""
-    elif stype == "VIEW_FILE":
-      if meta_tool.lower() not in ("view_file", "read_file"):
-        return False, ""
-    elif stype.lower() != meta_tool.lower():
+    if not step_type_compatible_with_tool(stype, meta_tool):
       return False, ""
 
   active_p_key, best_calls, pos = _planner_slot_with_step_key(
@@ -1206,7 +1331,14 @@ def step_matches_tool_meta(
     if (
         meta_tool.lower() in _COMMAND_TOOL_NAMES
         and slot_name.lower() not in _KNOWN_NON_COMMAND_TOOLS
-        and has_cmd_proof
+        and (
+            has_cmd_proof
+            or (
+                id_proven
+                and proven_same_turn
+                and slot_name.lower() in _COMMAND_TOOL_NAMES
+            )
+        )
     ):
       return True, slot_name
     return False, ""
@@ -1658,6 +1790,12 @@ def steps_to_rows(
       cur.append(slot_i)
       cur.sort()
 
+  turn_planner_steps: set[int] = {
+      int(rk)
+      for rk in eff_planner_calls
+      if isinstance(rk, str) and rk.isascii() and rk.isdigit() and len(rk) <= 19
+  }
+
   def _prune_planner_tracking_from(idx: int) -> None:
     reused_epoch = idx in eff_emitted_tools
     for rk in list(eff_planner_calls):
@@ -1680,6 +1818,7 @@ def steps_to_rows(
     eff_planner_calls.clear()
     eff_used_slots.clear()
     eff_explicit_used_slots.clear()
+    turn_planner_steps.clear()
     if idx is not None and idx >= 0:
       for k in [ek for ek in eff_emitted_tools if ek >= idx]:
         eff_emitted_tools.discard(k)
@@ -1833,8 +1972,43 @@ def steps_to_rows(
   ) -> dict[str, Any] | None:
     step_idx = step.get("step_index")
     has_int_idx = isinstance(step_idx, int) and not isinstance(step_idx, bool)
+    stype = str(step.get("type") or "").upper()
     allow_tool_reuse = False
     if has_int_idx and emitted_steps is not None and step_idx in emitted_steps:
+      if stype == "USER_INPUT":
+        u_text_r = extract_user_request_text(str(step.get("content") or ""))
+        u_hash_r = user_input_hash(u_text_r) if u_text_r else ""
+        seen_u = bool(
+            u_hash_r
+            and (
+                (
+                    pending_user_input_hashes is not None
+                    and u_hash_r in pending_user_input_hashes
+                )
+                or (
+                    emitted_user_input_hashes is not None
+                    and u_hash_r in emitted_user_input_hashes
+                )
+                or (
+                    turn_emitted_user_hashes is not None
+                    and u_hash_r in turn_emitted_user_hashes
+                )
+            )
+        )
+        if not seen_u:
+          _do(planner_tool_queue.clear)
+          _do(_reset_planner_on_user_input, step_idx)
+        return None
+      if stype == "PLANNER_RESPONSE":
+        if step_idx >= 0 and step_idx not in turn_planner_steps:
+          reused_slots = _extract_planner_slots(step)
+          _do(planner_tool_queue.clear)
+          _do(_record_planner_slots, step_idx, reused_slots)
+          for slot_r in reused_slots:
+            if slot_r.get("name"):
+              _do(planner_tool_queue.append, slot_r["name"])
+          _do(turn_planner_steps.add, step_idx)
+        return None
       if step_is_tool_step(step):
         prev_sig = eff_emitted_sigs.get(str(step_idx))
         if prev_sig is not None and not _tool_sig_matches(
@@ -1911,7 +2085,6 @@ def steps_to_rows(
         ) is not None:
           allow_tool_reuse = True
 
-    stype = str(step.get("type") or "").upper()
     sstatus = str(step.get("status") or "").upper()
     created_at = step.get("created_at")
     skey = _step_key(step)
@@ -2041,6 +2214,7 @@ def steps_to_rows(
       planner_slots = _extract_planner_slots(step)
       if has_int_idx and step_idx >= 0:
         _do(_record_planner_slots, step_idx, planner_slots)
+        _do(turn_planner_steps.add, step_idx)
       if planner_tcalls:
         content_obj["tool_calls"] = planner_tcalls
         for slot in planner_slots:
