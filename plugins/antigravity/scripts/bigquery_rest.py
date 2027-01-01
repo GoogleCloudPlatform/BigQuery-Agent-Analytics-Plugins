@@ -831,16 +831,19 @@ _DIAG_EMPTY_STRINGS_RE = {
     unit: re.compile(rf"(?:{quote}{quote})+(?={quote}{quote})")
     for unit, quote in ((1, '"'), (2, r'\\"'), (4, r'\\{3}"'), (8, r'\\{7}"'))
 }
+_DIAG_EMPTY_ANY_STRINGS_RE = {
+    unit: re.compile(rf"(?:''|{quote}{quote})+(?=''|{quote}{quote})")
+    for unit, quote in ((1, '"'), (2, r'\\"'), (4, r'\\{3}"'), (8, r'\\{7}"'))
+}
 _DIAG_EMPTY_SQ_STRINGS_RE = re.compile(r"(?:'')+(?='')")
 
 
 def _diag_last_empty_string(text: str, pos: int, opened: int) -> int:
     """Returns where the last one of the empty strings that touch at `pos` starts, or
     `pos`. A long run of them is so read once. This is sanitize._last_empty_string."""
-    if pos < len(text) and text[pos] == "'":
-        found = _DIAG_EMPTY_SQ_STRINGS_RE.match(text, pos)
-        return pos if found is None else found.end()
-    run = _DIAG_EMPTY_STRINGS_RE.get(1 << opened.bit_length())
+    run = _DIAG_EMPTY_ANY_STRINGS_RE.get(1 << opened.bit_length())
+    if run is None and pos < len(text) and text[pos] == "'":
+        run = _DIAG_EMPTY_SQ_STRINGS_RE
     found = None if run is None else run.match(text, pos)
     return pos if found is None else found.end()
 
@@ -3848,9 +3851,7 @@ def _diag_glue_delim_collides(
         ):
             pos = d_pos + 1
             continue
-        p = d_pos + 1
-        while p < stop and text[p] in " \t\r\n":
-            p += 1
+        p = _DIAG_LINE_GAP_RE.match(text, d_pos + 1).end()
         if p < stop and (
             _DIAG_GLUE_CHAIN_AFTER_RE.match(text, p) is not None
             or _diag_starts_sensitive_flag_or_key(text, p)
@@ -3955,15 +3956,27 @@ def _diag_list_chunk_state(
                 continue
         content_end = end - unit if quote == '"' else end - 1 - run
         if unquoted_scan_from != -1:
-            if _diag_glue_delim_collides(
-                text, unquoted_scan_from, content_end, next_key_cache
+            if (
+                _diag_next_sensitive_list_flag(
+                    text, unquoted_scan_from, next_flag_cache
+                )
+                < content_end
+                or _diag_glue_delim_collides(
+                    text, unquoted_scan_from, content_end, next_key_cache
+                )
             ):
                 collided = True
                 break
             unquoted_scan_from = content_end
         if quoted_scan_from != -1:
-            if _diag_glue_delim_collides(
-                text, quoted_delim_from, content_end, next_key_cache
+            if (
+                _diag_next_sensitive_list_flag(
+                    text, quoted_delim_from, next_flag_cache
+                )
+                < content_end
+                or _diag_glue_delim_collides(
+                    text, quoted_delim_from, content_end, next_key_cache
+                )
             ):
                 collided = True
                 break
@@ -4045,7 +4058,6 @@ def _diag_list_chunk_state(
                 and not is_unquoted_glue
                 and content_end > quote_at + 1
                 and unquoted_scan_from == -1
-                and quoted_scan_from == -1
             ):
                 break
             if content_end == quote_at + 1 and _diag_starts_sensitive_flag_or_key(
@@ -4643,7 +4655,13 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                 flag_first = False
                 if val_end > start and _DIAG_MARKER_RE.fullmatch(text, start, val_end) is None:
                     found.append((start, val_end))
-                pos = end
+                if not closed:
+                    sep = end
+                    while sep > start and text[sep - 1] in " \t\r":
+                        sep -= 1
+                    pos = sep - 1 if sep > start and text[sep - 1] == "," else end
+                else:
+                    pos = end
             if not has_continuation:
                 break
             quote_at = next_quote_at

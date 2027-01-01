@@ -18418,6 +18418,10 @@ _EMPTY_STRINGS_RE = {
     unit: re.compile(rf"(?:{quote}{quote})+(?={quote}{quote})")
     for unit, quote in ((1, '"'), (2, r'\\"'), (4, r'\\{3}"'), (8, r'\\{7}"'))
 }
+_EMPTY_ANY_STRINGS_RE = {
+    unit: re.compile(rf"(?:''|{quote}{quote})+(?=''|{quote}{quote})")
+    for unit, quote in ((1, '"'), (2, r'\\"'), (4, r'\\{3}"'), (8, r'\\{7}"'))
+}
 _EMPTY_SQ_STRINGS_RE = re.compile(r"(?:'')+(?='')")
 
 
@@ -18426,10 +18430,9 @@ def _last_empty_string(text: str, pos: int, opened: int, stop: int) -> int:
   ``pos``. A long run of them is so read once. ``opened`` tells which strings are open
   around the code (see _open_dq_levels). This is bigquery_rest._diag_last_empty_string.
   """
-  if pos < stop and text[pos] == "'":
-    m = _EMPTY_SQ_STRINGS_RE.match(text, pos, stop)
-    return pos if m is None else m.end()
-  run = _EMPTY_STRINGS_RE.get(1 << opened.bit_length())
+  run = _EMPTY_ANY_STRINGS_RE.get(1 << opened.bit_length())
+  if run is None and pos < stop and text[pos] == "'":
+    run = _EMPTY_SQ_STRINGS_RE
   m = None if run is None else run.match(text, pos, stop)
   return pos if m is None else m.end()
 
@@ -21275,16 +21278,30 @@ def _is_sq_quoted_key_boundary(
         return True
       if text[nxt] == "[":
         m_lf = _LIST_FLAG_RE.match(text, nxt, stop)
-        if m_lf is None or not is_sensitive_key(m_lf.group(3)):
+        if m_lf is None:
+          return False
+        f_q, f_run = m_lf[2], len(m_lf[1])
+        if (
+            f_run not in ((0, 1, 3, 7) if f_q == '"' else (0, 1, 2, 4, 8))
+            or not _fits_list_quote(m_lf[5], len(m_lf[4]), f_q, f_run)
+            or not is_sensitive_key(m_lf.group(3))
+        ):
           return False
         p = m_lf.end()
         while True:
           rb = text.find("]", p, stop)
           if rb == -1:
             return False
-          if rb >= 9 and text[rb - 9 : rb + 1] == "[REDACTED]":
+          lb = text.rfind("[", max(p, rb - 80), rb)
+          if (
+              lb != -1
+              and _EXACT_REDACTED_TOKEN_RE.fullmatch(text, lb, rb + 1)
+              is not None
+          ):
             p = rb + 1
             continue
+          if ";" in text[m_lf.end() : rb]:
+            return False
           nxt = rb + 1
           break
         if nxt < stop and text[nxt] == "|":
@@ -23262,9 +23279,7 @@ def _glue_delim_collides(
     ):
       pos = d_pos + 1
       continue
-    p = d_pos + 1
-    while p < stop and text[p] in " \t\r\n":
-      p += 1
+    p = _LINE_GAP_RE.match(text, d_pos + 1, stop).end()
     if p < stop and (
         _GLUE_CHAIN_AFTER_RE.match(text, p, stop) is not None
         or _starts_sensitive_flag_or_key(text, p, stop)
@@ -23366,15 +23381,27 @@ def _list_chunk_state(
         continue
     content_end = end - unit if quote == '"' else end - 1 - run
     if unquoted_scan_from != -1:
-      if _glue_delim_collides(
-          text, unquoted_scan_from, content_end, stop, next_key_cache
+      if (
+          _next_sensitive_list_flag(
+              text, unquoted_scan_from, stop, next_flag_cache
+          )
+          < content_end
+          or _glue_delim_collides(
+              text, unquoted_scan_from, content_end, stop, next_key_cache
+          )
       ):
         collided = True
         break
       unquoted_scan_from = content_end
     if quoted_scan_from != -1:
-      if _glue_delim_collides(
-          text, quoted_delim_from, content_end, stop, next_key_cache
+      if (
+          _next_sensitive_list_flag(
+              text, quoted_delim_from, stop, next_flag_cache
+          )
+          < content_end
+          or _glue_delim_collides(
+              text, quoted_delim_from, content_end, stop, next_key_cache
+          )
       ):
         collided = True
         break
@@ -23458,7 +23485,6 @@ def _list_chunk_state(
           and not is_unquoted_glue
           and content_end > quote_at + 1
           and unquoted_scan_from == -1
-          and quoted_scan_from == -1
       ):
         break
       if content_end == quote_at + 1 and _starts_sensitive_flag_or_key(
@@ -24006,7 +24032,13 @@ def _collect_list_flag_spans(
         flag_first = False
         if val_end > start and not _is_already_redacted_val(text[start:val_end]):
           spans.append((start, val_end, REDACTED, 1, 1))
-        pos = end
+        if not closed:
+          sep = end
+          while sep > start and text[sep - 1] in " \t\r":
+            sep -= 1
+          pos = sep - 1 if sep > start and text[sep - 1] == "," else end
+        else:
+          pos = end
       if not has_continuation:
         break
       quote_at = next_quote_at

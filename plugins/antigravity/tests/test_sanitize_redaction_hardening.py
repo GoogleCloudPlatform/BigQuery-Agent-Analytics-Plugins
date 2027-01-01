@@ -4118,10 +4118,12 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
 
         # 4. Deterministic linear scan bounds for empty-quote & embedded-key regexes.
         empty_sq_payload = '["--password", "-p" \'' + ("''" * 400) + ";x']"
-        san_em = _CountingRegex(sanitize._EMPTY_SQ_STRINGS_RE)
-        diag_em = _CountingRegex(bigquery_rest._DIAG_EMPTY_SQ_STRINGS_RE)
-        with mock.patch.object(sanitize, "_EMPTY_SQ_STRINGS_RE", san_em), mock.patch.object(
-            bigquery_rest, "_DIAG_EMPTY_SQ_STRINGS_RE", diag_em
+        san_em = _CountingRegex(sanitize._EMPTY_ANY_STRINGS_RE[1])
+        diag_em = _CountingRegex(bigquery_rest._DIAG_EMPTY_ANY_STRINGS_RE[1])
+        with mock.patch.dict(
+            sanitize._EMPTY_ANY_STRINGS_RE, {1: san_em}
+        ), mock.patch.dict(
+            bigquery_rest._DIAG_EMPTY_ANY_STRINGS_RE, {1: diag_em}
         ):
             sanitize._collect_list_flag_spans(empty_sq_payload, ())
             bigquery_rest._diag_list_flag_values(empty_sq_payload)
@@ -4148,6 +4150,133 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
         self.assertLessEqual(san_ek.scanned_chars, 4 * len(benign_delim_payload))
         self.assertGreater(diag_ek.calls, 0)
         self.assertLessEqual(diag_ek.scanned_chars, 4 * len(benign_delim_payload))
+
+    def test_glued_list_scaling_newline_mixed_empty_quotes_and_sq_bracket_boundary(
+        self,
+    ) -> None:
+        secret = "Zq9xKvR42mPt7"
+        safe = "KeepSafeVal88"
+
+        # 1. Glued list chunk scans remain strictly O(N) on repeated chunks.
+        orig_san_se = sanitize._string_end
+        orig_diag_se = bigquery_rest._diag_string_end
+        for label, payload, max_calls in (
+            ("adj_empty_chain", '["--password", "a' + ('"" b' * 400) + '"]', 4000),
+            (
+                "repeated_glued_list_flags",
+                '["--password", "-p"\'\'x ' * 400 + "', --token=1 '",
+                4000,
+            ),
+            (
+                "triple_space_chain_with_tail",
+                '["--password", "a" ' + ('""" b"' * 300) + f'""" token={secret}"]',
+                4000,
+            ),
+        ):
+            san_calls = [0]
+            diag_calls = [0]
+
+            def _count_san(*args: Any, **kwargs: Any) -> Any:
+                san_calls[0] += 1
+                return orig_san_se(*args, **kwargs)
+
+            def _count_diag(*args: Any, **kwargs: Any) -> Any:
+                diag_calls[0] += 1
+                return orig_diag_se(*args, **kwargs)
+
+            with self.subTest(scaling=label), mock.patch.object(
+                sanitize, "_string_end", side_effect=_count_san
+            ), mock.patch.object(
+                bigquery_rest, "_diag_string_end", side_effect=_count_diag
+            ):
+                sanitize._collect_list_flag_spans(payload, ())
+                bigquery_rest._diag_list_flag_values(payload)
+                self.assertLess(san_calls[0], max_calls)
+                self.assertLess(diag_calls[0], max_calls)
+            if secret in payload:
+                for surf, fn in self._surfaces():
+                    got = fn(payload)
+                    self.assertNotIn(secret, got, msg=surf)
+                    self.assertEqual(fn(got), got, msg=surf)
+
+        # 2. Newline separating a glued flag from the next list flag (raw & JSON).
+        raw_nl = f'["--api-key", "-p"""x,\n "--token", "{secret}"]'
+        json_nl = json.dumps({"cmd": raw_nl})
+        for payload in (raw_nl, json_nl):
+            self.assertEqual(
+                [(s, e) for s, e, *_ in sanitize._collect_list_flag_spans(payload, ())],
+                bigquery_rest._diag_list_flag_values(payload),
+            )
+            for surf, fn in self._surfaces():
+                with self.subTest(surface=surf, kind="newline_glued_flag"):
+                    got = fn(payload)
+                    self.assertNotIn(secret, got)
+                    self.assertEqual(fn(got), got)
+                    if surf == "RT" and payload.startswith("{"):
+                        json.loads(got)
+            row = sanitize.sanitize_value({"cmd": payload})
+            self.assertNotIn(secret, row["cmd"])
+            self.assertEqual(sanitize.sanitize_value(row), row)
+
+        # 3. Mixed empty double/single quote runs before assignments and flags.
+        for payload in (
+            f'sh -c \'password=""""\'\'"{secret}"\'',
+            f'[\'--token=""""\'\'"{secret}"\']',
+            f'sh -c \'password=\'\'""""' + f'"{secret}"\'',
+        ):
+            for surf, fn in self._surfaces():
+                with self.subTest(surface=surf, kind="mixed_empty_quotes", payload=payload):
+                    got = fn(payload)
+                    self.assertNotIn(secret, got)
+                    self.assertEqual(fn(got), got)
+            row = sanitize.sanitize_value({"cmd": payload})
+            self.assertNotIn(secret, row["cmd"])
+            self.assertEqual(sanitize.sanitize_value(row), row)
+
+        # 4a. Typed redaction markers inside [...] stay idempotent on Pass 2.
+        gh_tok = "ghp_" + "a1b2c3d4" * 4 + "ef90"
+        typed_payload = json.dumps(
+            {
+                "cmd": f'grep \'token=\' f; ["--password", "{gh_tok}"]|grep ok',
+                "after": safe,
+            }
+        )
+        for surf, fn in self._surfaces():
+            with self.subTest(surface=surf, kind="typed_marker_idempotency"):
+                got = fn(typed_payload)
+                self.assertNotIn(gh_tok, got)
+                self.assertIn(safe, got)
+                self.assertEqual(fn(got), got)
+                if surf == "RT":
+                    self.assertIn("[REDACTED:github-token]", got)
+                    self.assertEqual(json.loads(got)["after"], safe)
+        row_typed = sanitize.sanitize_value({"cmd": typed_payload})
+        self.assertNotIn(gh_tok, row_typed["cmd"])
+        self.assertIn(safe, row_typed["cmd"])
+        self.assertEqual(sanitize.sanitize_value(row_typed), row_typed)
+
+        # 4b. Smuggled semicolon inside [...] after single-quoted key is masked.
+        smuggled_payload = json.dumps(
+            {
+                "cmd": f'grep \'token=\' f; ["--password", "x"; echo "{secret}"]',
+                "after": safe,
+            }
+        )
+        for surf, fn in (
+            ("RT", sanitize.redact_text),
+            ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+        ):
+            with self.subTest(surface=surf, kind="smuggled_semicolon_in_list"):
+                got = fn(smuggled_payload)
+                self.assertNotIn(secret, got)
+                self.assertIn(safe, got)
+                self.assertEqual(fn(got), got)
+                if surf == "RT":
+                    self.assertEqual(json.loads(got)["after"], safe)
+        row_smuggled = sanitize.sanitize_value({"cmd": smuggled_payload})
+        self.assertNotIn(secret, row_smuggled["cmd"])
+        self.assertIn(safe, row_smuggled["cmd"])
+        self.assertEqual(sanitize.sanitize_value(row_smuggled), row_smuggled)
 
 
 if __name__ == "__main__":
