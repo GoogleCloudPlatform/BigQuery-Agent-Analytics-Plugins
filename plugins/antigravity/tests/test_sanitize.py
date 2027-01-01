@@ -29600,8 +29600,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "docker run --entrypoint=mysql --entrypoint /bin/sh alpine --database redis-cli -p 6379",
         ),
         (
-            "docker run --entrypoint=mysql --entrypoint /bin/sh alpine --database redis-cli -p S3cr3tPW9",
-            f"docker run --entrypoint=mysql --entrypoint /bin/sh alpine --database redis-cli -p {red}",
+            "docker run --entrypoint=mysql --entrypoint /bin/sh alpine --database redis-cli -a S3cr3tPW9",
+            f"docker run --entrypoint=mysql --entrypoint /bin/sh alpine --database redis-cli -a {red}",
+        ),
+        (
+            "docker run --entrypoint=mysql --entrypoint /bin/sh alpine --database mysql -p S3cr3tPW9",
+            f"docker run --entrypoint=mysql --entrypoint /bin/sh alpine --database mysql -p {red}",
         ),
         (
             "docker run --entrypoint=mysql --entrypoint /bin/sh --rm alpine --database curl -u bob:S3cr3tPW9 https://x",
@@ -29834,6 +29838,154 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "curl -s https://api.example/x. ls /var/lib/mysql -p /a",
             "curl -s https://api.example/x. ls /var/lib/mysql -p /a",
+        ),
+        (
+            "curl -s https://api.example/x. find /var/lib/mysql -print",
+            "curl -s https://api.example/x. find /var/lib/mysql -print",
+        ),
+        (
+            "curl -s https://api.example/x. stat /var/lib/mysql -p /a",
+            "curl -s https://api.example/x. stat /var/lib/mysql -p /a",
+        ),
+        (
+            'curl -H "Expect:" -o /tmp/redis-cli -a https://api.example.com/upload',
+            'curl -H "Expect:" -o /tmp/redis-cli -a https://api.example.com/upload',
+        ),
+        (
+            'curl -H "Expect:" -o ./redis-cli -a https://api.example.com/upload',
+            'curl -H "Expect:" -o ./redis-cli -a https://api.example.com/upload',
+        ),
+        (
+            'curl -H "Expect:" -o /tmp/mysql -p https://api.example.com/upload',
+            'curl -H "Expect:" -o /tmp/mysql -p https://api.example.com/upload',
+        ),
+        (
+            'docker run --rm --platform linux/amd64 mysql:8 "foo." --init-file /tmp/redis-cli -a public_arg',
+            'docker run --rm --platform linux/amd64 mysql:8 "foo." --init-file /tmp/redis-cli -a public_arg',
+        ),
+        (
+            'docker run --rm --platform linux/amd64 mysql:8 "foo." --init-file redis-cli -a public_arg',
+            'docker run --rm --platform linux/amd64 mysql:8 "foo." --init-file redis-cli -a public_arg',
+        ),
+        (
+            "curl https://[::1]/ -o /tmp/redis-cli -a public_arg",
+            "curl https://[::1]/ -o /tmp/redis-cli -a public_arg",
+        ),
+        (
+            "docker run -e A='[1,2]' alpine mkdir -p /data",
+            "docker run -e A='[1,2]' alpine mkdir -p /data",
+        ),
+        (
+            "curl -s https://api.example/array[0] -o /tmp/mysql -p /data",
+            "curl -s https://api.example/array[0] -o /tmp/mysql -p /data",
+        ),
+        (
+            "curl -s https://api.example/${FOO} -o /tmp/mysql -p /data",
+            "curl -s https://api.example/${FOO} -o /tmp/mysql -p /data",
+        ),
+        (
+            "git diff main.. /tmp/mysql -p /a",
+            "git diff main.. /tmp/mysql -p /a",
+        ),
+        (
+            'Check docker run --rm --platform linux/amd64 mysql:8 --password="S3cr3t1!". Next run sudo -E curl -u bob:S3cr3t2 https://api.example',
+            f'Check docker run --rm --platform linux/amd64 mysql:8 --password="{red}". Next run sudo -E curl -u bob:{red} https://api.example',
+        ),
+        (
+            'Check docker run --rm --platform linux/amd64 mysql:8 --datadir="/var/lib/mysql/". Next run sudo -E curl -u bob:S3cr3t2 https://api.example',
+            f'Check docker run --rm --platform linux/amd64 mysql:8 --datadir="/var/lib/mysql/". Next run sudo -E curl -u bob:{red} https://api.example',
+        ),
+        (
+            'Check docker run --rm --platform linux/amd64 mysql:8 -p"S3cr3t1!". Next run sudo -E curl -u bob:S3cr3t2 https://api.example',
+            f"Check docker run --rm --platform linux/amd64 mysql:8 -p{red} Next run sudo -E curl -u bob:{red} https://api.example",
+        ),
+        (
+            "Check docker run --rm --platform linux/amd64 mysql:8 --password='S3cr3t1!'. Next run sudo -E curl -u bob:S3cr3t2 https://api.example",
+            f"Check docker run --rm --platform linux/amd64 mysql:8 --password='{red}'. Next run sudo -E curl -u bob:{red} https://api.example",
+        ),
+        (
+            f"Check docker run --rm --platform linux/amd64 mysql:8 --user={red}. Next run sudo -E curl -u bob:S3cr3t2 https://api.example",
+            f"Check docker run --rm --platform linux/amd64 mysql:8 --user={red}. Next run sudo -E curl -u bob:{red} https://api.example",
+        ),
+        (
+            "Check docker run --rm --platform linux/amd64 mysql:8 --user=[REDACTED:github-token]. Next run sudo -E curl -u bob:S3cr3t2 https://api.example",
+            f"Check docker run --rm --platform linux/amd64 mysql:8 --user=[REDACTED:github-token]. Next run sudo -E curl -u bob:{red} https://api.example",
+        ),
+        (
+            f"[docker run --rm --platform linux/amd64 mysql:8 --user={red}] sudo -E redis-cli -a S3cr3tPW9 PING",
+            f"[docker run --rm --platform linux/amd64 mysql:8 --user={red}] sudo -E redis-cli -a {red} PING",
+        ),
+        (
+            "[docker run --rm --platform linux/amd64 mysql:8] sudo -E redis-cli -a S3cr3tPW9 PING",
+            f"[docker run --rm --platform linux/amd64 mysql:8] sudo -E redis-cli -a {red} PING",
+        ),
+        (
+            "{docker run --rm --platform linux/amd64 mysql:8} sudo -E redis-cli -a S3cr3tPW9 PING",
+            f"{{docker run --rm --platform linux/amd64 mysql:8}} sudo -E redis-cli -a {red} PING",
+        ),
+        (
+            "[docker run --rm --platform linux/amd64 mysql:8]. Next sudo -E redis-cli -a S3cr3tPW9 PING",
+            f"[docker run --rm --platform linux/amd64 mysql:8]. Next sudo -E redis-cli -a {red} PING",
+        ),
+        (
+            "Check docker run --rm --platform linux/amd64 mysql:8! Next sudo -E redis-cli -a S3cr3tPW9 PING",
+            f"Check docker run --rm --platform linux/amd64 mysql:8! Next sudo -E redis-cli -a {red} PING",
+        ),
+        (
+            "Check docker run --rm --platform linux/amd64 mysql:8? Next sudo -E redis-cli -a S3cr3tPW9 PING",
+            f"Check docker run --rm --platform linux/amd64 mysql:8? Next sudo -E redis-cli -a {red} PING",
+        ),
+        (
+            "Check docker run --rm --platform linux/amd64 mysql:8?! Next sudo -E redis-cli -a S3cr3tPW9 PING",
+            f"Check docker run --rm --platform linux/amd64 mysql:8?! Next sudo -E redis-cli -a {red} PING",
+        ),
+        (
+            "Check docker run --rm --platform linux/amd64 mysql:8... Next sudo -E redis-cli -a S3cr3tPW9 PING",
+            f"Check docker run --rm --platform linux/amd64 mysql:8... Next sudo -E redis-cli -a {red} PING",
+        ),
+        (
+            "docker run --entrypoint=env mysql:8 -v curl -u bob:S3cr3tPW9 https://x",
+            f"docker run --entrypoint=env mysql:8 -v curl -u bob:{red} https://x",
+        ),
+        (
+            "docker run --entrypoint=bash mysql:8 -l curl -u bob:S3cr3tPW9 https://x",
+            f"docker run --entrypoint=bash mysql:8 -l curl -u bob:{red} https://x",
+        ),
+        (
+            "docker run --entrypoint=sh mysql:8 -e curl -u bob:S3cr3tPW9 https://x",
+            f"docker run --entrypoint=sh mysql:8 -e curl -u bob:{red} https://x",
+        ),
+        (
+            "docker run --entrypoint=sudo mysql:8 -H curl -u bob:S3cr3tPW9 https://x",
+            f"docker run --entrypoint=sudo mysql:8 -H curl -u bob:{red} https://x",
+        ),
+        (
+            "docker run --entrypoint=exec mysql:8 -c curl -u bob:S3cr3tPW9 https://x",
+            f"docker run --entrypoint=exec mysql:8 -c curl -u bob:{red} https://x",
+        ),
+        (
+            "docker run --entrypoint=exec mysql:8 -i ./redis-cli -a S3cr3tPW9 PING",
+            f"docker run --entrypoint=exec mysql:8 -i ./redis-cli -a {red} PING",
+        ),
+        (
+            "docker run --entrypoint=exec mysql:8 mkdir -p /data",
+            "docker run --entrypoint=exec mysql:8 mkdir -p /data",
+        ),
+        (
+            "docker run --entrypoint=mysql --entrypoint=env mysql:8 -i ./redis-cli -a S3cr3tPW9 PING",
+            f"docker run --entrypoint=mysql --entrypoint=env mysql:8 -i ./redis-cli -a {red} PING",
+        ),
+        (
+            "docker run --entrypoint mysql --entrypoint env mysql:8 -i ./redis-cli -a S3cr3tPW9 PING",
+            f"docker run --entrypoint mysql --entrypoint env mysql:8 -i ./redis-cli -a {red} PING",
+        ),
+        (
+            "docker run --entrypoint=mysql --entrypoint=env alpine mkdir -p /data/dir",
+            "docker run --entrypoint=mysql --entrypoint=env alpine mkdir -p /data/dir",
+        ),
+        (
+            "ssh ops@db sudo -u mysql mkdir -p /a",
+            "ssh ops@db sudo -u mysql mkdir -p /a",
         ),
         (
             "docker run --entrypoint=mysql --entrypoint curl alpine -u bob:SECRET_1 https://x",

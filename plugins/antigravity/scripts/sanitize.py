@@ -21744,6 +21744,7 @@ _CLI_WRAPPER_ENTRYPOINTS = frozenset((
     "doas",
     "dumb-init",
     "env",
+    "exec",
     "ksh",
     "nice",
     "nohup",
@@ -21757,6 +21758,7 @@ _CLI_WRAPPER_ENTRYPOINTS = frozenset((
     "timeout",
     "zsh",
 ))
+_CLI_REDACTED_TAIL_RE = re.compile(r"\[REDACTED(?::[^\]\r\n]{0,64})?\]\Z")
 # Flags whose value is the next word, so that word is no command: a user or a
 # host after `sudo` and the like, and any value of docker, ssh, and sshpass.
 _NAME_VALUE_FLAG = (
@@ -21853,10 +21855,14 @@ class _CliString:
     self.in_args = False  # A command whose arguments are no commands.
     self.args_only = False  # No later word is a command, not even in prose.
     self.saw_flag = False  # If so, the end of a phrase leaves that as it is.
-    self.after_phrase = False  # A phrase or ssh target ended; next CLI may use a path.
+    self.after_phrase = False  # A phrase or ssh target ended; next CLI may use `./`.
+    # Baseline `(flags, in_args)` before the first `--entrypoint` so a repeated
+    # `--entrypoint` replaces the earlier one cleanly.
+    self.ep_base: tuple[tuple[re.Pattern[str], ...], bool] | None = None
     # What the next word is after docker or ssh: a "subcommand", an "image", an
-    # "entrypoint", an "entrypoint_target", an "overridden_image", a "target"
-    # (a host or a container), or a "port" / "ssh_target" (ssh under sshpass).
+    # "entrypoint", an "entrypoint_target", a "wrapper_image", an
+    # "overridden_image", a "target" (a host or a container), or a "port" /
+    # "ssh_target" (ssh under sshpass).
     self.want = ""
 
   def take_args(self) -> None:
@@ -21916,6 +21922,10 @@ def _collect_short_flag_spans(
       spans.append((at, end, repl, 1, 1))
 
   def _apply_entrypoint(line: _CliString, raw: str) -> None:
+    if line.ep_base is None:
+      line.ep_base = (line.flags, line.in_args)
+    else:
+      line.flags, line.in_args = line.ep_base
     raw_clean = raw.strip("\\\"'")
     ep_m = _CLI_NAME_RE.fullmatch(raw_clean)
     ep_name = ep_m.group("name").removesuffix(".exe") if ep_m else ""
@@ -21939,7 +21949,7 @@ def _collect_short_flag_spans(
   def _note_phrase_end(line: _CliString) -> None:
     if line.flags:
       line.after_phrase = True
-      if line.value_flag_re is _ANY_FLAG_RE:
+      if not line.want or line.value_flag_re is _ANY_FLAG_RE:
         line.value_flag_re = _NAME_VALUE_FLAG_RE
 
   def _end_word(end: int) -> None:
@@ -21951,22 +21961,40 @@ def _collect_short_flag_spans(
     first_end, quote = 0, ""
     if parts and parts[0][0] == start:
       _, first_end, quote = parts[0]
-    word = text[start:end].strip("\\\"'")
-    stem = word[:-1].rstrip("\\\"'")
-    is_url_slash = (
-        stem.endswith("/")
-        and "://" in stem
-        and stem.find("://") + 4 < len(stem)
-    )
-    ends_phrase = (
-        word[-1:] in (",", ".", ":")
-        and (
-            stem[-1:].isalnum()
-            or stem.endswith(REDACTED)
-            or is_url_slash
-            or (bool(quote) and text[end - 1] == word[-1])
-        )
-    ) or (is_url_slash and word[-1:] in ("!", "?"))
+    raw = text[start:end]
+    word = raw.strip("\\\"'")
+    stem_end = end
+    if raw.endswith("..."):
+      stem_end -= 3
+    elif raw[-1:] in (",", ".", ":"):
+      stem_end -= 1
+    else:
+      while stem_end > start and text[stem_end - 1] in ("!", "?"):
+        stem_end -= 1
+    if stem_end > start:
+      seg = text[start:stem_end]
+      if (seg.endswith("]") and seg.count("]") > seg.count("[")) or (
+          seg.endswith("}") and seg.count("}") > seg.count("{")
+      ):
+        stem_end -= 1
+    if stem_end < end:
+      stem = text[start:stem_end].rstrip("\\\"'")
+      is_url_slash = (
+          stem.endswith("/")
+          and "://" in stem
+          and stem.find("://") + 4 < len(stem)
+      )
+      ends_phrase = (
+          stem[-1:].isalnum()
+          or is_url_slash
+          or (bool(parts) and parts[-1][1] == stem_end)
+          or (
+              stem.endswith("]")
+              and _CLI_REDACTED_TAIL_RE.search(stem) is not None
+          )
+      )
+    else:
+      ends_phrase = False
     pending, line.pending = line.pending, None
     if pending is not None:
       # mysql asks for the password when a space comes after `-p`, so a flag
@@ -22111,12 +22139,15 @@ def _collect_short_flag_spans(
     name = name_m.group("name").removesuffix(".exe") if name_m else ""
     flag_re = _SHORT_PASSWORD_FLAGS.get(name)
     if want in _CLI_IMAGE_WANTS:
+      line.ep_base = None
       if want == "entrypoint_target":
         line.take_args()
+      elif want == "image" and flag_re is not None:
+        line.take_args()
+      else:
+        line.value_flag_re = _NAME_VALUE_FLAG_RE
       if flag_re is not None:
-        if want == "image":
-          line.take_args()
-        elif want == "overridden_image":
+        if want == "overridden_image":
           line.in_args = True
         line.add_flag(flag_re)
       if ends_phrase:
@@ -22129,9 +22160,9 @@ def _collect_short_flag_spans(
     if line.in_args:
       # Only prose has a command here (`Use ssh to run mysql -pPW`).
       if (
-          not line.after_phrase
-          and name_m.group(1)
+          name_m.group(1)
           and not name_m.group(1).endswith(("bin/", "bin\\"))
+          and not (line.after_phrase and name_m.group(1) in ("./", ".\\"))
       ):
         return
       line.after_phrase = False
