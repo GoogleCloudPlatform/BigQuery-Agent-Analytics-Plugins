@@ -27494,6 +27494,440 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertEqual(snap.action, "send")
             self.assertEqual((snap.envelope or {}).get("rows"), [meta_v2])
 
+    def test_same_prefix_and_streamed_metadata_only_recovery_retains_privacy_on_retry(self) -> None:
+        """Consumed same-prefix and streamed metadata_only recoveries retain privacy across retries."""
+        bid0 = "20261231T080000Z-same0"
+        bid1 = "20261231T080100Z-strm1"
+        bid2 = "20261231T080200Z-next2"
+        full_v1 = _row(
+            "ev-priv-ret",
+            status="OK",
+            content=json.dumps({"text": "PUBLIC_V1"}),
+            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+        )
+        meta_ok = _row(
+            "ev-priv-ret",
+            status="OK",
+            content=None,
+            attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+        )
+        full_secret_ok = _row(
+            "ev-priv-ret",
+            status="OK",
+            content=json.dumps({"text": "SECRET_RETRY_OK"}),
+            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+        )
+        full_secret_err = _row(
+            "ev-priv-ret",
+            status="ERROR",
+            content=json.dumps({"text": "SECRET_RETRY_ERR"}),
+            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+        )
+        full_new_prefix = _row(
+            "ev-priv-ret",
+            status="OK",
+            content=json.dumps({"text": "PUBLIC_NEW_PREFIX"}),
+            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+        )
+
+        # 1. Same-prefix full -> metadata_only (consumed) -> revised full retry (batch & streaming).
+        for retry_mode in ("batch", "streaming"):
+            for struct_changed in (False, True):
+                with self.subTest(
+                    case="same_prefix_full_meta_full",
+                    retry_mode=retry_mode,
+                    struct_changed=struct_changed,
+                ):
+                    self._fresh()
+                    self.server.reply_done = True
+                    self._envelope(f"{bid0}-b000-{'0' * 16}.json", [full_v1])
+                    self.assertEqual(self._run(force=True), _DONE)
+                    p_meta = self._envelope(f"{bid0}-b001-{'1' * 16}.json", [meta_ok])
+                    res_m = self._run(enabled=(retry_mode == "batch"), force=True)
+                    self.assertEqual(res_m.rows_already_loaded, 1)
+                    self.assertFalse(p_meta.exists())
+                    retry_row = full_secret_err if struct_changed else full_secret_ok
+                    self._envelope(f"{bid0}-b002-{'2' * 16}.json", [retry_row])
+                    if retry_mode == "batch":
+                        res_f = self._run(force=True)
+                        with self.server.lock:
+                            table = list(self.server.table)
+                        self.assertNotIn("SECRET_RETRY_", json.dumps(table))
+                        if not struct_changed:
+                            self.assertEqual(res_f.rows_already_loaded, 1)
+                            self.assertEqual(len(table), 1)
+                        else:
+                            self.assertEqual(len(table), 2)
+                            self.assertEqual(
+                                batch_exporter._row_privacy_mode(table[-1]), "metadata_only"
+                            )
+                    else:
+                        res_f = self._run(enabled=False, force=True)
+                        if not struct_changed:
+                            self.assertEqual(res_f.rows_already_loaded, 1)
+                            self.assertEqual(res_f.delegate, ())
+                        else:
+                            self.assertEqual(len(res_f.delegate), 1)
+                            snap = batch_exporter.screen_envelope_for_streaming(
+                                res_f.delegate[0],
+                                self.dest,
+                                self.cfg,
+                                extract_destination=_extract,
+                                stats=self.stats,
+                                expected_digest=res_f.delegated_digests.get(
+                                    res_f.delegate[0].name
+                                ),
+                                now=self.clock.now,
+                                monotonic=self.clock.monotonic,
+                            )
+                            self.assertEqual(snap.action, "send")
+                            self.assertIsNotNone(snap.envelope)
+                            self.assertNotIn("SECRET_RETRY_", json.dumps(snap.envelope))
+                            self.assertEqual(
+                                batch_exporter._row_privacy_mode(snap.envelope["rows"][0]),
+                                "metadata_only",
+                            )
+
+        # 2. Cross-prefix metadata_only recovery via streaming -> full retry on streaming & batch.
+        for entry_via in ("process_pending", "direct_rescreen"):
+            for retry_via in ("streaming", "direct_rescreen", "batch"):
+                with self.subTest(
+                    case="cross_prefix_streamed_meta_then_full",
+                    entry_via=entry_via,
+                    retry_via=retry_via,
+                ):
+                    self._fresh()
+                    self.server.reply_done = True
+                    self._envelope(f"{bid0}-b000-{'0' * 16}.json", [full_v1])
+                    self.assertEqual(self._run(force=True), _DONE)
+                    p_m = self._envelope(f"{bid1}-b000-{'1' * 16}.json", [meta_ok])
+                    if entry_via == "process_pending":
+                        res1 = self._run(enabled=False, force=True)
+                        self.assertEqual(res1.delegate, (p_m,))
+                        # Unsent retry / direct rescreen must still send meta_ok (no data loss).
+                        snap_retry = batch_exporter.screen_envelope_for_streaming(
+                            p_m,
+                            self.dest,
+                            self.cfg,
+                            extract_destination=_extract,
+                            stats=self.stats,
+                            expected_digest=None,
+                            now=self.clock.now,
+                            monotonic=self.clock.monotonic,
+                        )
+                        self.assertEqual(snap_retry.action, "send")
+                    else:
+                        snap1 = batch_exporter.screen_envelope_for_streaming(
+                            p_m,
+                            self.dest,
+                            self.cfg,
+                            extract_destination=_extract,
+                            stats=self.stats,
+                            expected_digest=None,
+                            now=self.clock.now,
+                            monotonic=self.clock.monotonic,
+                        )
+                        self.assertEqual(snap1.action, "send")
+                    p_m.unlink()
+                    p_f = self._envelope(f"{bid1}-b000-{'2' * 16}.json", [full_secret_ok])
+                    if retry_via == "streaming":
+                        res2 = self._run(enabled=False, force=True)
+                        self.assertEqual(len(res2.delegate), 1)
+                        disk_sha = hashlib.sha256(res2.delegate[0].read_bytes()).hexdigest()
+                        self.assertEqual(
+                            res2.delegated_digests.get(res2.delegate[0].name), disk_sha
+                        )
+                        snap2 = batch_exporter.screen_envelope_for_streaming(
+                            res2.delegate[0],
+                            self.dest,
+                            self.cfg,
+                            extract_destination=_extract,
+                            stats=self.stats,
+                            expected_digest=disk_sha,
+                            now=self.clock.now,
+                            monotonic=self.clock.monotonic,
+                        )
+                        self.assertEqual(snap2.action, "send")
+                        self.assertIsNotNone(snap2.envelope)
+                        self.assertNotIn("SECRET_RETRY_", json.dumps(snap2.envelope))
+                        self.assertEqual(
+                            batch_exporter._row_privacy_mode(snap2.envelope["rows"][0]),
+                            "metadata_only",
+                        )
+                        res2.delegate[0].unlink()
+                    elif retry_via == "direct_rescreen":
+                        snap2 = batch_exporter.screen_envelope_for_streaming(
+                            p_f,
+                            self.dest,
+                            self.cfg,
+                            extract_destination=_extract,
+                            stats=self.stats,
+                            expected_digest=None,
+                            now=self.clock.now,
+                            monotonic=self.clock.monotonic,
+                        )
+                        self.assertEqual(snap2.action, "send")
+                        self.assertIsNotNone(snap2.envelope)
+                        self.assertNotIn("SECRET_RETRY_", json.dumps(snap2.envelope))
+                        self.assertEqual(
+                            batch_exporter._row_privacy_mode(snap2.envelope["rows"][0]),
+                            "metadata_only",
+                        )
+                        (snap2.path or p_f).unlink()
+                    else:
+                        self._run(force=True)
+                        with self.server.lock:
+                            table = list(self.server.table)
+                        self.assertEqual(len(table), 2)
+                        self.assertNotIn("SECRET_RETRY_", json.dumps(table))
+                        self.assertEqual(
+                            batch_exporter._row_privacy_mode(table[-1]), "metadata_only"
+                        )
+                    # A genuine new-prefix full update still uploads when bid1 was only streamed.
+                    if retry_via != "batch":
+                        self._envelope(f"{bid2}-b000-{'3' * 16}.json", [full_new_prefix])
+                        self.assertEqual(self._run(force=True), _DONE)
+                        with self.server.lock:
+                            self.assertIn("PUBLIC_NEW_PREFIX", json.dumps(self.server.table))
+
+        # 3. OSError during privacy persistence holds safely without unlinking or sending.
+        for fail_mode in ("same_prefix_batch", "streaming_may_send", "streaming_rescreen"):
+            with self.subTest(case="oserror_holds_safely", fail_mode=fail_mode):
+                self._fresh()
+                self.server.reply_done = True
+                self._envelope(f"{bid0}-b000-{'0' * 16}.json", [full_v1])
+                self.assertEqual(self._run(force=True), _DONE)
+                prefix = bid0 if fail_mode == "same_prefix_batch" else bid1
+                p_m = self._envelope(f"{prefix}-b001-{'1' * 16}.json", [meta_ok])
+                with mock.patch.object(
+                    batch_exporter, "_save_completed", side_effect=OSError("disk full")
+                ):
+                    if fail_mode == "same_prefix_batch":
+                        res = self._run(force=True)
+                        self.assertEqual(res.delegate, ())
+                        self.assertIn(p_m.name, res.held)
+                        self.assertTrue(p_m.exists())
+                        self.assertTrue(
+                            str(self.stats.get("last_error", "")).startswith("load_job_io_error:")
+                        )
+                    elif fail_mode == "streaming_may_send":
+                        res = self._run(enabled=False, force=True)
+                        self.assertEqual(res.delegate, ())
+                        self.assertIn(p_m.name, res.held)
+                        self.assertTrue(p_m.exists())
+                        self.assertTrue(
+                            str(self.stats.get("last_error", "")).startswith("load_job_io_error:")
+                        )
+                    else:
+                        st: dict[str, Any] = {}
+                        snap = batch_exporter.screen_envelope_for_streaming(
+                            p_m,
+                            self.dest,
+                            self.cfg,
+                            extract_destination=_extract,
+                            stats=st,
+                            expected_digest=None,
+                            now=self.clock.now,
+                            monotonic=self.clock.monotonic,
+                        )
+                        self.assertEqual(snap.action, "hold")
+                        self.assertTrue(p_m.exists())
+                        self.assertTrue(
+                            str(st.get("last_error", "")).startswith("load_job_io_error:")
+                        )
+
+        # 4. Schema validation of optional metadata_only_prefixes in .load_completed.json.
+        with self.subTest(case="completed_problem_metadata_only_prefixes_validation"):
+            rid = "a" * batch_exporter.ROW_ID_HEX
+            base = {"version": batch_exporter.COMPLETED_VERSION, "batches": []}
+            self.assertEqual(
+                batch_exporter._completed_problem(
+                    dict(
+                        base,
+                        metadata_only_prefixes={
+                            rid: {"bid0": {"at": 1700000000.0, "consumed_structs": ["0123abcd", "*"]}}
+                        },
+                    )
+                ),
+                "",
+            )
+            for bad in (
+                [],
+                {"short": {"bid0": {"at": 1.0}}},
+                {rid: {}},
+                {rid: {"": {"at": 1.0}}},
+                {rid: {"bid0": {"at": float("nan")}}},
+                {rid: {"bid0": {"at": 1.0, "consumed_structs": ["nothex!!"]}}},
+            ):
+                self.assertEqual(
+                    batch_exporter._completed_problem(dict(base, metadata_only_prefixes=bad)),
+                    "metadata_only_prefixes",
+                )
+
+    def test_co_pending_aba_preserves_final_version_on_dead_letter_and_sealing_false(self) -> None:
+        """Pre-projected co-pending C survives Batch 1 dead-letter and sealing=False rewrites."""
+        # 1. Batch 1 (B) fails into dead-letter/ (separate_files & same_file, content=None & text_bytes).
+        for layout in ("separate_files", "same_file"):
+            for mode in ("content_none", "equal_text_bytes"):
+                with self.subTest(case="dead_letter_batch1", layout=layout, mode=mode):
+                    self._fresh()
+                    self.server.reply_done = True
+                    if mode == "content_none":
+                        row_a = _row(
+                            "ev-dl-aba",
+                            status="OK",
+                            content=None,
+                            attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                        )
+                        row_b = _row(
+                            "ev-dl-aba",
+                            status="ERROR",
+                            content=json.dumps({"text": "B_ERR"}),
+                            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                        )
+                        row_c = _row(
+                            "ev-dl-aba",
+                            status="OK",
+                            content=None,
+                            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                        )
+                    else:
+                        row_a = _row(
+                            "ev-dl-aba",
+                            status="OK",
+                            content=None,
+                            attributes=json.dumps(
+                                {
+                                    "model": "m1",
+                                    "privacy_mode": "metadata_only",
+                                    "text_bytes": len(json.dumps({"text": "XXXX"})),
+                                }
+                            ),
+                        )
+                        row_b = _row(
+                            "ev-dl-aba",
+                            status="ERROR",
+                            content=json.dumps({"text": "BERR"}),
+                            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                        )
+                        row_c = _row(
+                            "ev-dl-aba",
+                            status="OK",
+                            content=json.dumps({"text": "XXXX"}),
+                            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                        )
+                    self._envelope(f"20261231T090000Z-a0-b000-{'0' * 16}.json", [row_a])
+                    self.assertEqual(self._run(force=True), _DONE)
+                    if layout == "separate_files":
+                        self._envelope(f"20261231T090100Z-b1-b000-{'1' * 16}.json", [row_b])
+                        self._envelope(f"20261231T090200Z-c2-b000-{'2' * 16}.json", [row_c])
+                    else:
+                        self._envelope(f"20261231T090100Z-bc-b000-{'1' * 16}.json", [row_b, row_c])
+                    self.server.next_job_errors.append({"reason": "invalid", "message": "bad"})
+                    r1 = self._run(force=True)
+                    self.assertEqual(r1.rows_already_loaded, 0)
+                    dl_files = sorted(spool.dead_letter_dir(self.dest).glob("*.json"))
+                    self.assertEqual(len(dl_files), 1)
+                    with self.server.lock:
+                        self.assertEqual([r["status"] for r in self.server.table], ["OK", "OK"])
+                    spool.replay_dead_letters(self.dest)
+                    self.assertEqual(self._run(force=True), _DONE)
+                    with self.server.lock:
+                        self.assertEqual(
+                            [r["status"] for r in self.server.table], ["OK", "OK", "ERROR"]
+                        )
+
+        # 2. Intervening sealing=False pass (enabled=False & direct rescreen) before uncertain or dead_letter.
+        for pre_step in ("enabled_false", "rescreen"):
+            for layout in ("separate_files", "same_file"):
+                for aside_outcome in ("uncertain", "dead_letter"):
+                    with self.subTest(
+                        case="sealing_false_then_aside",
+                        pre_step=pre_step,
+                        layout=layout,
+                        aside_outcome=aside_outcome,
+                    ):
+                        self._fresh()
+                        self.server.reply_done = True
+                        row_a = _row(
+                            "ev-sf-aba",
+                            status="OK",
+                            content=None,
+                            attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                        )
+                        row_b = _row(
+                            "ev-sf-aba",
+                            status="ERROR",
+                            content=json.dumps({"text": "B_ERR"}),
+                            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                        )
+                        row_c = _row(
+                            "ev-sf-aba",
+                            status="OK",
+                            content=None,
+                            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                        )
+                        self._envelope(f"20261231T091000Z-a0-b000-{'0' * 16}.json", [row_a])
+                        self.assertEqual(self._run(force=True), _DONE)
+                        if layout == "separate_files":
+                            self._envelope(f"20261231T091100Z-b1-b000-{'1' * 16}.json", [row_b])
+                            p_c = self._envelope(
+                                f"20261231T091200Z-c2-b000-{'2' * 16}.json", [row_c]
+                            )
+                        else:
+                            p_c = self._envelope(
+                                f"20261231T091100Z-bc-b000-{'1' * 16}.json", [row_b, row_c]
+                            )
+                        if pre_step == "enabled_false":
+                            r_pre = self._run(enabled=False, force=True)
+                            self.assertTrue(r_pre.delegate)
+                            for dp in r_pre.delegate:
+                                disk_sha = hashlib.sha256(dp.read_bytes()).hexdigest()
+                                self.assertEqual(r_pre.delegated_digests.get(dp.name), disk_sha)
+                        else:
+                            snap = batch_exporter.screen_envelope_for_streaming(
+                                p_c,
+                                self.dest,
+                                self.cfg,
+                                extract_destination=_extract,
+                                stats=self.stats,
+                                expected_digest=None,
+                                now=self.clock.now,
+                                monotonic=self.clock.monotonic,
+                            )
+                            self.assertEqual(snap.action, "send")
+                            actual = snap.path or p_c
+                            self.assertEqual(snap.raw, actual.read_bytes())
+
+                        if aside_outcome == "uncertain":
+                            self.server.reply_done = False
+                            self.server.faults["upload"].append("drop")
+                            self.server.faults["job"].extend(
+                                [(503, {"error": {"message": "down"}})] * 40
+                            )
+                            total_al = 0
+                            for _ in range(6):
+                                r = self._run(force=True, max_retry_age_s=1500)
+                                total_al += r.rows_already_loaded
+                                self.clock.advance(400)
+                            self.assertEqual(total_al, 0)
+                            unc_rows = []
+                            for p in sorted(
+                                (self.dest / batch_exporter.UNCERTAIN_DIRNAME).glob("*.json")
+                            ):
+                                unc_rows.extend(json.loads(p.read_bytes())["rows"])
+                            self.assertEqual(sorted(r["status"] for r in unc_rows), ["ERROR", "OK"])
+                        else:
+                            self.server.next_job_errors.append(
+                                {"reason": "invalid", "message": "bad"}
+                            )
+                            r1 = self._run(force=True)
+                            self.assertEqual(r1.rows_already_loaded, 0)
+                            with self.server.lock:
+                                self.assertEqual(
+                                    [r["status"] for r in self.server.table], ["OK", "OK"]
+                                )
+
 
 if __name__ == "__main__":
     unittest.main()
