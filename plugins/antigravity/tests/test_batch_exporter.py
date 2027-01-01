@@ -26864,6 +26864,328 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertEqual(batch_exporter._row_privacy_mode(scrubbed_trunc), "metadata_only")
             self.assertTrue(scrubbed_trunc["is_truncated"])
 
+    def test_co_pending_aba_across_privacy_switch_and_rescreen_preserves_final_version(
+        self,
+    ) -> None:
+        """Co-pending A->B->A across privacy transitions keeps final version C without leaks."""
+
+        def _drain_pending(max_passes: int = 6) -> None:
+            for _ in range(max_passes):
+                self._run(force=True)
+                if not self._pending_names():
+                    break
+                self.clock.advance(5)
+
+        for layout in ("separate_files", "same_file"):
+            with self.subTest(case=f"meta_to_full_{layout}"):
+                self._fresh()
+                self.server.reply_done = True
+                a = _row(
+                    "ev-co-m2f",
+                    content=None,
+                    status="OK",
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                )
+                b = _row(
+                    "ev-co-m2f",
+                    content=json.dumps({"text": "SECRET_CO_B"}),
+                    status="ERROR",
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                )
+                c = _row(
+                    "ev-co-m2f",
+                    content=json.dumps({"text": "SECRET_CO_C"}),
+                    status="OK",
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                )
+                self._envelope("20261231T190000Z-a0-b000-0000000000000000.json", [a])
+                self.assertEqual(self._run(force=True).rows_already_loaded, 0)
+                self.clock.advance(10)
+                if layout == "separate_files":
+                    self._envelope("20261231T190010Z-b1-b000-1111111111111111.json", [b])
+                    self._envelope("20261231T190020Z-c2-b000-2222222222222222.json", [c])
+                else:
+                    self._envelope("20261231T190010Z-bc-b000-1111111111111111.json", [b, c])
+                _drain_pending()
+                self.assertEqual([r["status"] for r in self.server.table], ["OK", "ERROR", "OK"])
+                serialized = json.dumps(self.server.table)
+                self.assertNotIn("SECRET_CO_B", serialized)
+                self.assertNotIn("SECRET_CO_C", serialized)
+                self.assertEqual(self._pending_names(), [])
+                self.assertEqual(self._dead_letters(prefix=""), [])
+                self.assertEqual(self._uncertain_files(), [])
+
+            with self.subTest(case=f"full_to_meta_{layout}"):
+                self._fresh()
+                self.server.reply_done = True
+                a = _row(
+                    "ev-co-f2m",
+                    content=json.dumps({"text": "FULL_A"}),
+                    status="OK",
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                )
+                b = _row(
+                    "ev-co-f2m",
+                    content=None,
+                    status="ERROR",
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                )
+                c = _row(
+                    "ev-co-f2m",
+                    content=None,
+                    status="OK",
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                )
+                self._envelope("20261231T190000Z-a0-b000-0000000000000000.json", [a])
+                self.assertEqual(self._run(force=True).rows_already_loaded, 0)
+                self.clock.advance(10)
+                if layout == "separate_files":
+                    self._envelope("20261231T190010Z-b1-b000-1111111111111111.json", [b])
+                    self._envelope("20261231T190020Z-c2-b000-2222222222222222.json", [c])
+                else:
+                    self._envelope("20261231T190010Z-bc-b000-1111111111111111.json", [b, c])
+                _drain_pending()
+                self.assertEqual([r["status"] for r in self.server.table], ["OK", "ERROR", "OK"])
+                self.assertEqual(self._pending_names(), [])
+
+            with self.subTest(case=f"privacy_downgrade_sequence_{layout}"):
+                self._fresh()
+                self.server.reply_done = True
+                a = _row(
+                    "ev-co-down",
+                    content=json.dumps({"text": "FULL_ERR"}),
+                    status="ERROR",
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                )
+                b = _row(
+                    "ev-co-down",
+                    content=json.dumps({"text": "FULL_OK"}),
+                    status="OK",
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                )
+                c = _row(
+                    "ev-co-down",
+                    content=None,
+                    status="ERROR",
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                )
+                d = _row(
+                    "ev-co-down",
+                    content=json.dumps({"text": "SECRET_POST_DOWNGRADE"}),
+                    status="OK",
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                )
+                self._envelope("20261231T190000Z-a0-b000-0000000000000000.json", [a])
+                self._run(force=True)
+                self.clock.advance(10)
+                if layout == "separate_files":
+                    self._envelope("20261231T190010Z-b1-b000-1111111111111111.json", [b])
+                    self._envelope("20261231T190020Z-c2-b000-2222222222222222.json", [c])
+                else:
+                    self._envelope("20261231T190010Z-bc-b000-1111111111111111.json", [b, c])
+                _drain_pending()
+                self.clock.advance(10)
+                self._envelope("20261231T190030Z-d3-b000-3333333333333333.json", [d])
+                _drain_pending()
+                self.assertEqual(
+                    [r["status"] for r in self.server.table],
+                    ["ERROR", "OK", "ERROR", "OK"],
+                )
+                self.assertNotIn("SECRET_POST_DOWNGRADE", json.dumps(self.server.table))
+
+            with self.subTest(case=f"disabled_transport_{layout}"):
+                self._fresh()
+                self.server.reply_done = True
+                a = _row(
+                    "ev-co-off",
+                    content=None,
+                    status="OK",
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                )
+                b = _row(
+                    "ev-co-off",
+                    content=json.dumps({"text": "SECRET_OFF_B"}),
+                    status="ERROR",
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                )
+                c = _row(
+                    "ev-co-off",
+                    content=json.dumps({"text": "SECRET_OFF_C"}),
+                    status="OK",
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                )
+                self._envelope("20261231T190000Z-a0-b000-0000000000000000.json", [a])
+                self._run(force=True, enabled=True)
+                self.clock.advance(10)
+                if layout == "separate_files":
+                    self._envelope("20261231T190010Z-b1-b000-1111111111111111.json", [b])
+                    self._envelope("20261231T190020Z-c2-b000-2222222222222222.json", [c])
+                else:
+                    self._envelope("20261231T190010Z-bc-b000-1111111111111111.json", [b, c])
+                res = self._run(force=True, enabled=False)
+                delegated_rows = [
+                    row
+                    for p in res.delegate
+                    for row in json.loads(p.read_text(encoding="utf-8"))["rows"]
+                ]
+                self.assertEqual([r["status"] for r in delegated_rows], ["ERROR", "OK"])
+                self.assertNotIn("SECRET_OFF_B", json.dumps(delegated_rows))
+                self.assertNotIn("SECRET_OFF_C", json.dumps(delegated_rows))
+                if layout == "separate_files":
+                    # Rescreening the second file while the first is still pending preserves C.
+                    snap = batch_exporter.screen_envelope_for_streaming(
+                        res.delegate[1],
+                        self.dest,
+                        self.cfg,
+                        extract_destination=_extract,
+                        stats={},
+                        now=self.clock.now,
+                        monotonic=self.clock.monotonic,
+                    )
+                    self.assertEqual(snap.action, "send")
+                    self.assertEqual(
+                        [r["status"] for r in (snap.envelope or {}).get("rows", [])],
+                        ["OK"],
+                    )
+
+            with self.subTest(case=f"seal_enospc_rescreen_{layout}"):
+                self._fresh()
+                self.server.reply_done = True
+                a = _row(
+                    "ev-co-enospc",
+                    content=None,
+                    status="OK",
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                )
+                b = _row(
+                    "ev-co-enospc",
+                    content=json.dumps({"text": "SECRET_ENOSPC_B"}),
+                    status="ERROR",
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                )
+                c = _row(
+                    "ev-co-enospc",
+                    content=json.dumps({"text": "SECRET_ENOSPC_C"}),
+                    status="OK",
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                )
+                self._envelope("20261231T190000Z-a0-b000-0000000000000000.json", [a])
+                self._run(force=True)
+                self.clock.advance(10)
+                if layout == "separate_files":
+                    self._envelope("20261231T190010Z-b1-b000-1111111111111111.json", [b])
+                    self._envelope("20261231T190020Z-c2-b000-2222222222222222.json", [c])
+                else:
+                    self._envelope("20261231T190010Z-bc-b000-1111111111111111.json", [b, c])
+                orig_save = batch_exporter._save_manifest
+                calls = [0]
+
+                def _fail_first_save(*args: Any, **kwargs: Any) -> Any:
+                    calls[0] += 1
+                    if calls[0] == 1:
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    return orig_save(*args, **kwargs)
+
+                with mock.patch.object(
+                    batch_exporter, "_save_manifest", side_effect=_fail_first_save
+                ):
+                    self._run(force=True)
+                self.clock.advance(60)
+                _drain_pending()
+                self.assertEqual([r["status"] for r in self.server.table], ["OK", "ERROR", "OK"])
+                serialized = json.dumps(self.server.table)
+                self.assertNotIn("SECRET_ENOSPC_B", serialized)
+                self.assertNotIn("SECRET_ENOSPC_C", serialized)
+
+        with self.subTest(case="screen_envelope_for_streaming_twice_same_file"):
+            self._fresh()
+            self.server.reply_done = True
+            a = _row(
+                "ev-co-stream2",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            b = _row(
+                "ev-co-stream2",
+                content=json.dumps({"text": "SECRET_S2_B"}),
+                status="ERROR",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            c = _row(
+                "ev-co-stream2",
+                content=json.dumps({"text": "SECRET_S2_C"}),
+                status="OK",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            self._envelope("20261231T190000Z-a0-b000-0000000000000000.json", [a])
+            self._run(force=True)
+            self.clock.advance(10)
+            p = self._envelope("20261231T190010Z-bc-b000-1111111111111111.json", [b, c])
+            for _ in range(2):
+                snap = batch_exporter.screen_envelope_for_streaming(
+                    p,
+                    self.dest,
+                    self.cfg,
+                    extract_destination=_extract,
+                    stats={},
+                    now=self.clock.now,
+                    monotonic=self.clock.monotonic,
+                )
+                self.assertEqual(snap.action, "send")
+                self.assertEqual(
+                    [r["status"] for r in (snap.envelope or {}).get("rows", [])],
+                    ["ERROR", "OK"],
+                )
+                self.assertNotIn("SECRET_S2_B", json.dumps(snap.envelope or {}))
+                self.assertNotIn("SECRET_S2_C", json.dumps(snap.envelope or {}))
+
+        with self.subTest(case="idempotent_duplicates_still_dedup_without_intervening_b"):
+            self._fresh()
+            self.server.reply_done = True
+            a = _row(
+                "ev-co-dup",
+                content=None,
+                status="OK",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            dup = _row(
+                "ev-co-dup",
+                content=json.dumps({"text": "DUP_TEXT"}),
+                status="OK",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            self._envelope("20261231T190000Z-a0-b000-0000000000000000.json", [a])
+            self._run(force=True)
+            self.clock.advance(10)
+            self._envelope("20261231T190010Z-d1-b000-1111111111111111.json", [dup, dup])
+            self._envelope("20261231T190020Z-d2-b000-2222222222222222.json", [dup])
+            res = self._run(force=True)
+            self.assertEqual(res.rows_already_loaded, 3)
+            self.assertEqual(len(self.server.table), 1)
+            self.assertEqual(self._pending_names(), [])
+            # Leading duplicate A followed by [B, C] still skips A and loads B and C.
+            b = _row(
+                "ev-co-dup",
+                content=json.dumps({"text": "SECRET_LEAD_B"}),
+                status="ERROR",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            c = _row(
+                "ev-co-dup",
+                content=json.dumps({"text": "SECRET_LEAD_C"}),
+                status="OK",
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            self.clock.advance(10)
+            self._envelope("20261231T190030Z-abc-b000-3333333333333333.json", [dup, b, c])
+            first_res = self._run(force=True)
+            self.assertEqual(first_res.rows_already_loaded, 1)
+            _drain_pending()
+            self.assertEqual([r["status"] for r in self.server.table], ["OK", "ERROR", "OK"])
+            self.assertNotIn("SECRET_LEAD_B", json.dumps(self.server.table))
+            self.assertNotIn("SECRET_LEAD_C", json.dumps(self.server.table))
+
 
 if __name__ == "__main__":
     unittest.main()

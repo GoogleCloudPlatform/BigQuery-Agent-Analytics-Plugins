@@ -3649,7 +3649,12 @@ class _Run:
                 return StreamingSnapshot(
                     "send", raw=raw, envelope=envelope, did_work=self.did_work, path=path
                 )
-            kept = self._screen(path, raw, envelope, destination)
+            co_pending: set[str] = set(in_flight)
+            if self.ended and os.path.lexists(self.dest):
+                co_pending.update(self._earlier_pending_row_ids(path, destination))
+            kept = self._screen(
+                path, raw, envelope, destination, taken=co_pending or None
+            )
             if kept is None:
                 if path.name in self.gone:
                     return StreamingSnapshot(
@@ -4959,14 +4964,27 @@ class _Run:
         origin_at: float | None = None,
         origin_seq: int = -1,
         filename: str | None = None,
+        co_pending: bool = False,
     ) -> str:
         """Return ``"loaded"``, ``"project_metadata_only"``, or ``"keep"`` for ``row_id``."""
         if not row_id:
             return "keep"
-        if row_id in listed.loaded_any:
+        if not co_pending and row_id in listed.loaded_any:
             return "loaded"
-        if line is not None and _row_digest(line) in listed.loaded_digests.get(row_id, ()):
-            return "loaded"
+        if not co_pending and line is not None:
+            row_digest = _row_digest(line)
+            has_scoped = row_id in listed.loaded_latest_digests or (
+                pending_prefix is not None
+                and (row_id, pending_prefix) in listed.loaded_prefix_digests
+            )
+            if has_scoped and not on_purpose:
+                if row_digest in listed.loaded_latest_digests.get(row_id, ()) or (
+                    pending_prefix is not None
+                    and row_digest in listed.loaded_prefix_digests.get((row_id, pending_prefix), ())
+                ):
+                    return "loaded"
+            elif row_digest in listed.loaded_digests.get(row_id, ()):
+                return "loaded"
         pm = _row_privacy_mode(row)
         outbox_allowed = (
             pending_prefix is not None
@@ -4983,7 +5001,8 @@ class _Run:
             and pending_prefix in listed.loaded_non_meta_prefixes.get(row_id, ())
         )
         if (
-            line is None
+            not co_pending
+            and line is None
             and pending_prefix is not None
             and pending_prefix in listed.loaded_prefixes.get(row_id, ())
         ):
@@ -5019,7 +5038,8 @@ class _Run:
                 ):
                     return "loaded"
         if (
-            not on_purpose
+            not co_pending
+            and not on_purpose
             and outbox_allowed
             and pending_prefix in listed.loaded_legacy_prefixes.get(row_id, ())
         ):
@@ -5128,6 +5148,8 @@ class _Run:
                     row_id, pending_prefix, listed, meta_exec_pos
                 ):
                     return "project_metadata_only"
+                if co_pending:
+                    return "project_metadata_only"
                 return "loaded"
         if (
             pm == "metadata_only"
@@ -5219,6 +5241,8 @@ class _Run:
                     row_id, pending_prefix, listed, non_meta_exec_pos
                 ):
                     return "keep"
+                if co_pending:
+                    return "keep"
                 return "loaded"
         if (
             not on_purpose
@@ -5257,7 +5281,7 @@ class _Run:
                 listed,
                 unc_exec_pos,
             )
-            if struct_changed or blocked_uncertain:
+            if struct_changed or blocked_uncertain or co_pending:
                 return "keep" if pm == "metadata_only" else "project_metadata_only"
             return "loaded"
         return "keep"
@@ -5275,6 +5299,7 @@ class _Run:
         origin_at: float | None = None,
         origin_seq: int = -1,
         filename: str | None = None,
+        co_pending: bool = False,
     ) -> bool:
         """Whether ``row_id`` from a pending file is already loaded under B-stem rules."""
         return (
@@ -5289,6 +5314,7 @@ class _Run:
                 origin_at=origin_at,
                 origin_seq=origin_seq,
                 filename=filename,
+                co_pending=co_pending,
             )
             == "loaded"
         )
@@ -5541,9 +5567,13 @@ class _Run:
         eff_rows = list(rows)
         eff_lines = list(lines)
         projected_any = False
+        seen_co_pending: set[str] = set()
         for at, row_id in enumerate(ids):
             orig_row = rows[at]
             orig_line = lines[at]
+            row_co_pending = bool(
+                row_id and ((taken and row_id in taken) or row_id in seen_co_pending)
+            )
             disp = self._loaded_disposition(
                 row_id,
                 orig_line,
@@ -5555,6 +5585,7 @@ class _Run:
                 origin_at=origin_at,
                 origin_seq=origin_seq,
                 filename=path.name,
+                co_pending=row_co_pending,
             )
             if disp == "loaded":
                 skipped_loaded += 1
@@ -5564,7 +5595,7 @@ class _Run:
             if disp == "project_metadata_only":
                 eff_row = self._project_metadata_only_row(orig_row)
                 eff_line = _try_ndjson_line(eff_row)
-                if self._should_skip_projected_row(
+                if not row_co_pending and self._should_skip_projected_row(
                     row_id, eff_row, eff_line, pending_prefix, listed, on_purpose=on_purpose
                 ):
                     skipped_loaded += 1
@@ -5575,6 +5606,8 @@ class _Run:
                 projected_any = True
                 projected_this = True
             if deferred_in_loop:
+                if row_id:
+                    seen_co_pending.add(row_id)
                 continue
             row = eff_rows[at]
             line = eff_lines[at]
@@ -5597,8 +5630,11 @@ class _Run:
                     and (dest_table, row_id, _row_text(row, line)) in delegated_texts
                 ):
                     shed_delegated = True
+                    seen_co_pending.add(row_id)
                     continue
                 keep.append(at)  # in no batch, or another version of a row that failed
+                if row_id:
+                    seen_co_pending.add(row_id)
                 continue
             found, same = by
             row_is_meta = _row_privacy_mode(row) == "metadata_only"
@@ -5677,8 +5713,12 @@ class _Run:
                         if _defer_instead_of_park(blocking):
                             taken.update(r_id for r_id in ids if r_id)
                             deferred_in_loop = True
+                            if row_id:
+                                seen_co_pending.add(row_id)
                             continue
                         follow.append(_Turned(row_id, row, line, blocking, joins=False))
+                        if row_id:
+                            seen_co_pending.add(row_id)
                         continue
                     if (
                         delegated_texts
@@ -5686,8 +5726,11 @@ class _Run:
                         and (dest_table, row_id, _row_text(row, line)) in delegated_texts
                     ):
                         shed_delegated = True
+                        seen_co_pending.add(row_id)
                         continue
                     keep.append(at)
+                    if row_id:
+                        seen_co_pending.add(row_id)
                 continue
             if any(
                 _authorizes_aside(each)
@@ -5703,8 +5746,12 @@ class _Run:
                     if _defer_instead_of_park(blocking):
                         taken.update(r_id for r_id in ids if r_id)
                         deferred_in_loop = True
+                        if row_id:
+                            seen_co_pending.add(row_id)
                         continue
                     follow.append(_Turned(row_id, row, line, blocking, joins=False))
+                    if row_id:
+                        seen_co_pending.add(row_id)
                     continue
                 if (
                     delegated_texts
@@ -5712,8 +5759,11 @@ class _Run:
                     and (dest_table, row_id, _row_text(row, line)) in delegated_texts
                 ):
                     shed_delegated = True
+                    seen_co_pending.add(row_id)
                     continue
                 keep.append(at)
+                if row_id:
+                    seen_co_pending.add(row_id)
                 continue
             turned = _Turned(row_id, row, line, found)
             if found.late and found.has_place_for(
@@ -5724,6 +5774,8 @@ class _Run:
                 source_line=orig_src_line,
             ):
                 follow.append(turned)
+                if row_id:
+                    seen_co_pending.add(row_id)
                 continue
             # A row the hook wrote again is not looked for in the pending files.
             where = (id(found.entry), on_purpose or not same, False)
@@ -5746,6 +5798,8 @@ class _Run:
                 # dealt with, but one that another version has the place of is kept.
                 if on_purpose or (held and not found.shares_batch(pending_prefix)):
                     follow.append(dataclasses.replace(turned, again=not held, joins=not held))
+                    if row_id:
+                        seen_co_pending.add(row_id)
             else:
                 blocking_cand: _Aside | None = None
                 already_held = False
@@ -5797,8 +5851,12 @@ class _Run:
                     if _defer_instead_of_park(blocking_cand):
                         taken.update(r_id for r_id in ids if r_id)
                         deferred_in_loop = True
+                        if row_id:
+                            seen_co_pending.add(row_id)
                         continue
                     follow.append(dataclasses.replace(turned, found=blocking_cand, joins=False))
+                    if row_id:
+                        seen_co_pending.add(row_id)
                 else:
                     if (
                         delegated_texts
@@ -5806,8 +5864,11 @@ class _Run:
                         and (dest_table, row_id, _row_text(row, line)) in delegated_texts
                     ):
                         shed_delegated = True
+                        seen_co_pending.add(row_id)
                         continue
                     keep.append(at)  # every uncertain row was dealt with: this version is a new row
+                    if row_id:
+                        seen_co_pending.add(row_id)
         if deferred_in_loop:
             if not projected_any and not skipped_indices:
                 return _DEFERRED
@@ -6518,6 +6579,7 @@ class _Run:
         if manifest is not None and manifest["state"] != "delegated":
             for entry in manifest["files"]:
                 in_flight.update(_split_ids(entry["row_ids"]))
+        co_pending: set[str] = set(in_flight)
         delegate: list[Path] = []
         seen_delegate: set[str] = set()
         waits: set[str] = set()
@@ -6526,7 +6588,7 @@ class _Run:
             if name in held or name in self.gone or name in seen_delegate:
                 continue
             if self.ended or in_flight:
-                ready, wait_name = self._may_send(path, in_flight)
+                ready, wait_name = self._may_send(path, in_flight, co_pending=co_pending)
                 if ready is None:
                     if wait_name is not None and wait_name not in self.gone:
                         waits.add(wait_name)
@@ -6539,7 +6601,13 @@ class _Run:
                 delegate.append(path)
         return tuple(delegate), frozenset(waits)
 
-    def _may_send(self, path: Path, in_flight: set[str]) -> tuple[Path | None, str | None]:
+    def _may_send(
+        self,
+        path: Path,
+        in_flight: set[str],
+        *,
+        co_pending: set[str] | None = None,
+    ) -> tuple[Path | None, str | None]:
         """Screen one file insertAll is to take.
 
         Returns ``(ready_path, None)`` when ready to send, ``(None, None)``
@@ -6585,15 +6653,29 @@ class _Run:
         if destination is None:
             self.delegated_digests[path.name] = hashlib.sha256(raw).hexdigest()
             return path, None
-        kept = self._screen(path, raw, envelope, destination)
+        kept = self._screen(
+            path,
+            raw,
+            envelope,
+            destination,
+            taken=co_pending if co_pending else None,
+        )
         if kept is None:
             if path.name in self.gone:
                 return None, None
-            in_flight.update(self._unloaded_row_ids(path, envelope, destination))
+            unloaded = self._unloaded_row_ids(
+                path, envelope, destination, taken=co_pending if co_pending else None
+            )
+            in_flight.update(unloaded)
+            if co_pending is not None:
+                co_pending.update(unloaded)
             return None, path.name
         actual_path, kept_rows, _kept_lines, kept_ids = kept
+        non_empty_kept = [row_id for row_id in kept_ids if row_id]
+        if co_pending is not None:
+            co_pending.update(non_empty_kept)
         if any(row_id in in_flight for row_id in kept_ids):
-            in_flight.update(row_id for row_id in kept_ids if row_id)
+            in_flight.update(non_empty_kept)
             return None, actual_path.name
         final_raw = (
             _envelope_bytes(_with_filename_origin(envelope, path.name, kept_rows))
@@ -7270,9 +7352,11 @@ class _Run:
         )
         dest_table = (str(destination[0]), str(destination[1]), str(destination[2]))
         live: set[tuple[tuple[str, str, str], str, bytes]] = set()
+        seen_co_pending: set[str] = set()
         for row, line, row_id in zip(env_rows, row_lines, row_ids):
             if not row_id:
                 continue
+            row_co_pending = row_id in seen_co_pending
             disp = self._loaded_disposition(
                 row_id,
                 line,
@@ -7284,13 +7368,14 @@ class _Run:
                 origin_at=origin_at,
                 origin_seq=origin_seq,
                 filename=path.name,
+                co_pending=row_co_pending,
             )
             if disp == "loaded":
                 continue
             if disp == "project_metadata_only":
                 row = self._project_metadata_only_row(row)
                 line = _try_ndjson_line(row)
-                if self._should_skip_projected_row(
+                if not row_co_pending and self._should_skip_projected_row(
                     row_id, row, line, pending_prefix, listed, on_purpose=on_purpose
                 ):
                     continue
@@ -7306,6 +7391,7 @@ class _Run:
                     )
                 ):
                     continue
+            seen_co_pending.add(row_id)
             live.add((dest_table, row_id, _row_text(row, line)))
         return frozenset(live)
 
@@ -7365,6 +7451,7 @@ class _Run:
         origin_at: float | None = None
         origin_seq = -1
         pending_prefix: str | None = None
+        seen_co_pending: set[str] = set()
         for row, line, row_id in zip(rows, lines, ids):
             if not row_id or (dest_table, row_id) not in keys:
                 continue
@@ -7381,6 +7468,7 @@ class _Run:
                     else (None, -1)
                 )
                 pending_prefix = _outbox_batch_prefix(path.name)
+            row_co_pending = row_id in seen_co_pending
             disp = self._loaded_disposition(
                 row_id,
                 line,
@@ -7392,16 +7480,20 @@ class _Run:
                 origin_at=origin_at,
                 origin_seq=origin_seq,
                 filename=path.name,
+                co_pending=row_co_pending,
             )
+            if disp == "loaded":
+                continue
             if disp == "project_metadata_only":
                 eff_row = self._project_metadata_only_row(row)
                 eff_line = _try_ndjson_line(eff_row)
-                if self._should_skip_projected_row(
+                if not row_co_pending and self._should_skip_projected_row(
                     row_id, eff_row, eff_line, pending_prefix, listed, on_purpose=on_purpose
                 ):
                     continue
                 if (dest_table, row_id, _row_text(eff_row, eff_line)) in target_texts:
                     return True
+            seen_co_pending.add(row_id)
         return False
 
     def _shed_delegated_duplicates(
@@ -7476,8 +7568,15 @@ class _Run:
             if released and self._matches_delegated_texts(
                 path, envelope, destination, rows, lines, ids, released, target_keys=released_keys
             ):
+                released_ids = {rid for _, rid in released_keys}
                 kept = self._screen(
-                    path, raw, envelope, destination, sealing=False, delegated_texts=released
+                    path,
+                    raw,
+                    envelope,
+                    destination,
+                    sealing=False,
+                    taken=released_ids or None,
+                    delegated_texts=released,
                 )
                 if kept is None:
                     self.delegated_digests.pop(name, None)
@@ -7561,8 +7660,15 @@ class _Run:
                 path, envelope, destination, rows, lines, ids, released, target_keys=released_keys
             ):
                 continue
+            released_ids = {rid for _, rid in released_keys}
             kept = self._screen(
-                path, raw, envelope, destination, sealing=False, delegated_texts=released
+                path,
+                raw,
+                envelope,
+                destination,
+                sealing=False,
+                taken=released_ids or None,
+                delegated_texts=released,
             )
             if name in updated_waits:
                 if kept is None and name in self.gone:
@@ -7596,7 +7702,12 @@ class _Run:
         return min_wait
 
     def _unloaded_row_ids(
-        self, path: Path, envelope: Mapping[str, Any], destination: Sequence[Any]
+        self,
+        path: Path,
+        envelope: Mapping[str, Any],
+        destination: Sequence[Any],
+        *,
+        taken: Collection[str] | None = None,
     ) -> tuple[str, ...]:
         """Non-empty row ids of ``envelope`` that are not already loaded."""
         rows = envelope["rows"]
@@ -7610,11 +7721,13 @@ class _Run:
             if on_purpose
             else (None, -1)
         )
-        return tuple(
-            row_id
-            for row, line, row_id in zip(rows, lines, row_ids)
-            if row_id
-            and not self._is_loaded(
+        unloaded: list[str] = []
+        seen_co_pending: set[str] = set()
+        for row, line, row_id in zip(rows, lines, row_ids):
+            if not row_id:
+                continue
+            row_co_pending = bool((taken and row_id in taken) or row_id in seen_co_pending)
+            disp = self._loaded_disposition(
                 row_id,
                 line,
                 pending_prefix,
@@ -7625,8 +7738,61 @@ class _Run:
                 origin_at=origin_at,
                 origin_seq=origin_seq,
                 filename=path.name,
+                co_pending=row_co_pending,
             )
-        )
+            if disp == "loaded":
+                continue
+            if disp == "project_metadata_only" and not row_co_pending:
+                eff_row = self._project_metadata_only_row(row)
+                eff_line = _try_ndjson_line(eff_row)
+                if self._should_skip_projected_row(
+                    row_id, eff_row, eff_line, pending_prefix, listed, on_purpose=on_purpose
+                ):
+                    continue
+            seen_co_pending.add(row_id)
+            unloaded.append(row_id)
+        return tuple(unloaded)
+
+    def _earlier_pending_row_ids(
+        self, path: Path, destination: Sequence[Any]
+    ) -> set[str]:
+        """Unloaded row ids held by pending files ordered ahead of ``path``."""
+        try:
+            names = [
+                name
+                for name in sorted(os.listdir(self.dest))
+                if _spool._is_pending_filename(name) and _safe_name(name)
+            ]
+        except OSError:
+            return set()
+        if path.name not in names:
+            names.append(path.name)
+            names.sort()
+        ordered = self._order_replays([self.dest / name for name in names], downgrade_only=True)
+        dest_key = tuple(destination[:3])
+        earlier: set[str] = set()
+        for cand in ordered:
+            if cand.name == path.name:
+                break
+            try:
+                cand_raw = _spool._open_regular_nofollow_read(cand)
+            except OSError:
+                continue
+            cand_env = _parse_object(cand_raw)
+            if cand_env is None or cand_env.get("dry_run"):
+                continue
+            cand_rows = cand_env.get("rows")
+            if not isinstance(cand_rows, list) or not cand_rows:
+                continue
+            cand_dest = self._destination(cand_env)
+            if cand_dest is None or tuple(cand_dest[:3]) != dest_key:
+                continue
+            earlier.update(
+                self._unloaded_row_ids(
+                    cand, cand_env, cand_dest, taken=earlier or None
+                )
+            )
+        return earlier
 
     def _inspect(
         self,
@@ -7700,11 +7866,14 @@ class _Run:
                         envelope,
                         destination,
                         sealing=False,
+                        taken=taken,
                         delegated_texts=self.delegated_row_texts,
                     )
                     if kept is None:
                         if path.name not in self.gone:
-                            unloaded = self._unloaded_row_ids(path, envelope, destination)
+                            unloaded = self._unloaded_row_ids(
+                                path, envelope, destination, taken=taken
+                            )
                             if taken is not None:
                                 taken.update(unloaded)
                             if deferred_ids is not None:
@@ -7716,7 +7885,7 @@ class _Run:
                     if not rows:
                         self._delegate(path)
                         return None
-            non_empty_ids = self._unloaded_row_ids(path, envelope, destination)
+            non_empty_ids = self._unloaded_row_ids(path, envelope, destination, taken=taken)
             if blocked_ids and any(row_id in blocked_ids for row_id in non_empty_ids):
                 blocked_ids.update(non_empty_ids)
                 if taken is not None:
@@ -7743,7 +7912,7 @@ class _Run:
             return None
         if expected_destination is not None and destination != expected_destination:
             if taken is not None:
-                taken.update(self._unloaded_row_ids(path, envelope, destination))
+                taken.update(self._unloaded_row_ids(path, envelope, destination, taken=taken))
             return _DEFERRED
         kept = self._screen(
             path,
@@ -7762,7 +7931,7 @@ class _Run:
             return kept
         if kept is None:
             if path.name not in self.gone:
-                unloaded = self._unloaded_row_ids(path, envelope, destination)
+                unloaded = self._unloaded_row_ids(path, envelope, destination, taken=taken)
                 if taken is not None:
                     taken.update(unloaded)
                 if deferred_ids is not None:
