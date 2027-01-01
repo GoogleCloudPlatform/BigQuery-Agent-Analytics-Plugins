@@ -78681,6 +78681,158 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
     fire_d("PreInvocation", 1700000042.0, lastUserInput="after downgrade")
     _assert_no_disk_eh(st_dir_d)
 
+    # (e) Full-mode reconciled secret-redacted and literal [REDACTED...] errors
+    # must suppress exact post-Stop replays across both command (ec=1) and
+    # non-command (ec=None) tools.
+    gh_tok = "ghp_" + ("A" * 36)
+    redacted_cases = [
+        ("run_command", "RUN_COMMAND", 1, gh_tok, "Command exited with code 1."),
+        ("read_file", "VIEW_FILE", None, gh_tok, ""),
+        ("run_command", "RUN_COMMAND", 1, "[REDACTED]", "Command exited with code 1."),
+        ("read_file", "VIEW_FILE", None, "[REDACTED]", ""),
+        (
+            "run_command",
+            "RUN_COMMAND",
+            1,
+            "[REDACTED: 42 bytes]",
+            "Command exited with code 1.",
+        ),
+    ]
+    for idx_r, (t_name, step_type, ec_c, err_txt, res_txt) in enumerate(
+        redacted_cases
+    ):
+      with self.subTest(case="full_redacted_replay", idx=idx_r, tool=t_name):
+        env_r, tf_r, _ = self._make_env(f"stopped_replay_red_{idx_r}")
+        env_r["BQAA_PRIVACY_MODE"] = "full"
+        cr = {
+            "conversationId": f"conv-stopped-replay-red-{idx_r}",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf_r),
+        }
+
+        def fire_r(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          with mock.patch("time.time", return_value=t_sec):
+            hook_entrypoint.handle_hook(
+                ev, {**cr, **kw}, env=env_r, enqueue_fn=lambda _c, r: out.extend(r)
+            )
+          return out
+
+        t0 = 1700000050.0 + idx_r * 10.0
+        fire_r("PreInvocation", t0, lastUserInput="redacted replay")
+        fire_r(
+            "PreToolUse",
+            t0 + 0.1,
+            stepIdx=2,
+            toolCall={"id": f"cid-red-{idx_r}", "name": t_name},
+        )
+        step1: dict[str, object] = {
+            "step_index": 2,
+            "type": step_type,
+            "status": "ERROR",
+            "error": err_txt,
+            "tool_call_id": f"cid-red-{idx_r}",
+            "created_at": f"2023-11-14T22:14:{10 + idx_r * 10:02d}.100000Z",
+            "content": res_txt,
+        }
+        if ec_c is not None:
+          step1["exit_code"] = ec_c
+        self._append(tf_r, step1)
+        fire_r(
+            "PostToolUse",
+            t0 + 0.2,
+            stepIdx=2,
+            toolCall={"id": f"cid-red-{idx_r}", "name": t_name},
+            error=err_txt,
+            result=res_txt,
+        )
+        fire_r(
+            "PreToolUse",
+            t0 + 0.3,
+            stepIdx=2,
+            toolCall={"id": f"cid-red-{idx_r}", "name": t_name},
+        )
+        step2: dict[str, object] = {
+            "step_index": 2,
+            "type": step_type,
+            "status": "DONE",
+            "tool_call_id": f"cid-red-{idx_r}",
+            "created_at": f"2023-11-14T22:14:{10 + idx_r * 10:02d}.350000Z",
+            "content": "Command exited with code 0.\nok" if ec_c is not None else "ok",
+        }
+        if ec_c is not None:
+          step2["exit_code"] = 0
+        self._append(tf_r, step2)
+        fire_r(
+            "PostToolUse",
+            t0 + 0.5,
+            stepIdx=2,
+            toolCall={"id": f"cid-red-{idx_r}", "name": t_name},
+            result="Command exited with code 0.\nok" if ec_c is not None else "ok",
+        )
+        fire_r("Stop", t0 + 1.0)
+        r_rep = fire_r(
+            "PostToolUse",
+            t0 + 2.0,
+            stepIdx=2,
+            toolCall={"id": f"cid-red-{idx_r}", "name": t_name},
+            error=err_txt,
+            result=res_txt,
+        )
+        self.assertEqual(
+            [r for r in r_rep if r["event_type"] == "TOOL_COMPLETED"], []
+        )
+
+    # (f) Default-argument _record_completed_tool_rows never writes "eh" on
+    # metadata_only rows (whether tagged in attrs or carrying only a redacted
+    # byte-count placeholder).
+    tgt_tagged: list[dict[str, object]] = []
+    hook_entrypoint._record_completed_tool_rows(
+        tgt_tagged,
+        [
+            {
+                "event_type": "TOOL_COMPLETED",
+                "span_id": "sp-meta-1",
+                "status": "ERROR",
+                "error_message": "exit_code=1 [REDACTED: 10 bytes]",
+                "attributes": json.dumps(
+                    {
+                        "tool_name": "run_command",
+                        "tool_call_id": "cid-m1",
+                        "step_index": 2,
+                        "exit_code": 1,
+                        "privacy_mode": "metadata_only",
+                    }
+                ),
+            }
+        ],
+    )
+    self.assertEqual(len(tgt_tagged), 1)
+    self.assertNotIn("eh", tgt_tagged[0])
+
+    tgt_untagged: list[dict[str, object]] = []
+    hook_entrypoint._record_completed_tool_rows(
+        tgt_untagged,
+        [
+            {
+                "event_type": "TOOL_COMPLETED",
+                "span_id": "sp-meta-2",
+                "status": "ERROR",
+                "error_message": "exit_code=1 [REDACTED: 10 bytes]",
+                "attributes": json.dumps(
+                    {
+                        "tool_name": "run_command",
+                        "tool_call_id": "cid-m2",
+                        "step_index": 2,
+                        "exit_code": 1,
+                    }
+                ),
+            }
+        ],
+    )
+    self.assertEqual(len(tgt_untagged), 1)
+    self.assertNotIn("eh", tgt_untagged[0])
+
   def test_after_ms_alias_umbrella_alignment_and_coarse_competing_calls(
       self,
   ) -> None:

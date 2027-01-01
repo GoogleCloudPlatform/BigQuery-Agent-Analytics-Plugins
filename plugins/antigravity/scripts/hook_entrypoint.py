@@ -2975,7 +2975,7 @@ def _enqueue_displaced_step_meta(
 
 
 _REDACTED_ERROR_PLACEHOLDER_RE = re.compile(
-    r"^(?:(?:error_code|exit_code)=-?[0-9]+\s+)*\[REDACTED(?::[^\]]*)?\]$"
+    r"^(?:(?:error_code|exit_code)=-?[0-9]+\s+)*\[REDACTED: [0-9]+ bytes\]$"
 )
 
 
@@ -3039,17 +3039,24 @@ def _record_completed_tool_rows(
     )
     is_failed = str(row.get("status") or "").upper() == "ERROR"
     raw_err_msg = str(row.get("error_message") or "").strip()
+    pm_norm = str(privacy_mode or "").strip().lower()
+    row_pm = str(attrs.get("privacy_mode") or "").strip().lower()
+    row_is_meta = (
+        pm_norm == "metadata_only"
+        or row_pm == "metadata_only"
+        or (
+            not row_pm
+            and bool(_REDACTED_ERROR_PLACEHOLDER_RE.fullmatch(raw_err_msg))
+        )
+    )
     err_hash_is_real = False
-    if privacy_mode != "metadata_only":
-      if raw_err_msg and not _REDACTED_ERROR_PLACEHOLDER_RE.fullmatch(
-          raw_err_msg
-      ):
-        err_hash = _error_digest(raw_err_msg)
-        err_hash_is_real = bool(err_hash)
-      elif is_failed and ec_val is not None and ec_val != 0:
-        err_hash = _error_digest(f"Command exited with code {ec_val}")
-      else:
-        err_hash = ""
+    if row_is_meta:
+      err_hash = ""
+    elif raw_err_msg:
+      err_hash = _error_digest(raw_err_msg)
+      err_hash_is_real = bool(err_hash)
+    elif is_failed and ec_val is not None and ec_val != 0:
+      err_hash = _error_digest(f"Command exited with code {ec_val}")
     else:
       err_hash = ""
     from_hook = not bool(attrs.get("step_type"))
