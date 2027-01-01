@@ -21147,6 +21147,38 @@ def _is_sq_quoted_key(text: str, val_start: int) -> bool:
   )
 
 
+_SQ_CONT_PREFIX_RE = re.compile(r"\$|[rR][bBfF]?|[bBfF][rR]?|[uU]")
+
+
+def _closes_enclosing_json_quote(
+    text: str,
+    pos: int,
+    anchor: int,
+    stop: int,
+    opened: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> bool:
+  if text[pos] == '"':
+    return (
+        bool(opened & 1)
+        and _starts_json_string(text, anchor, 0, memo)
+        and _ends_json_string(text, pos, 0, stop)
+    )
+  if text[pos] != "\\":
+    return False
+  after_bs = _backslash_run_end(text, pos, stop)
+  bs_run = after_bs - pos
+  if bs_run % 2 == 1 and after_bs < stop and text[after_bs] == '"':
+    lvl = _quote_open_bs_level(bs_run)
+    return (
+        bs_run == lvl
+        and bool(opened & (lvl + 1))
+        and _starts_json_string(text, anchor, lvl, memo)
+        and _ends_json_string(text, after_bs, lvl, stop)
+    )
+  return False
+
+
 def _is_sq_quoted_key_boundary(
     text: str,
     after: int,
@@ -21158,46 +21190,81 @@ def _is_sq_quoted_key_boundary(
   double quotes) is a genuine delimiter rather than a glued secret payload."""
   if after >= stop:
     return True
+  anchor = after - 1
   ch = text[after]
-  if ch in " \t":
-    return True
   if ch in ",}])":
     nxt = after + 1
     while nxt < stop and text[nxt] in ",}])":
       nxt += 1
-    if nxt >= stop:
-      return True
-    if (
-        text[nxt] == '"'
-        and (opened & 1)
-        and _starts_json_string(text, after - 1, 0, memo)
-        and _ends_json_string(text, nxt, 0, stop)
+    if nxt >= stop or (
+        (text[nxt] == '"' or text[nxt - 1] in "}])")
+        and _closes_enclosing_json_quote(text, nxt, anchor, stop, opened, memo)
     ):
       return True
-    if text[nxt] == "\\":
+    if not (
+        text[nxt - 1] in "}])"
+        and text[nxt] == "\\"
+        and _backslash_run_end(text, nxt, stop) - nxt == 1
+        and nxt + 1 < stop
+        and text[nxt + 1] in "rn"
+    ):
+      return False
+    nxt += 2
+  elif ch == "\\":
+    after_bs = _backslash_run_end(text, after, stop)
+    if after_bs - after != 1 or after_bs >= stop or text[after_bs] not in "rn":
+      return False
+    nxt = after_bs + 1
+  elif ch in " \t":
+    nxt = after + 1
+  else:
+    return False
+  while nxt < stop:
+    c = text[nxt]
+    if c in " \t":
+      nxt += 1
+    elif c == "\\":
       after_bs = _backslash_run_end(text, nxt, stop)
       bs_run = after_bs - nxt
-      if bs_run % 2 == 1 and after_bs < stop and text[nxt - 1] in "}])":
-        if text[after_bs] in "rn":
-          return True
-        if text[after_bs] == '"':
-          lvl = _quote_open_bs_level(bs_run)
-          if (
-              bs_run == lvl
-              and (opened & (lvl + 1))
-              and _starts_json_string(text, after - 1, lvl, memo)
-              and _ends_json_string(text, after_bs, lvl, stop)
-          ):
-            return True
+      if bs_run == 1 and after_bs < stop and text[after_bs] in "rnt":
+        nxt = after_bs + 1
+      else:
+        return (
+            after_bs < stop
+            and text[after_bs] == '"'
+            and _closes_enclosing_json_quote(
+                text,
+                nxt if bs_run % 2 == 1 else after_bs,
+                anchor,
+                stop,
+                opened,
+                memo,
+            )
+        )
+    else:
+      break
+  if nxt >= stop:
+    return True
+  c = text[nxt]
+  if c in "'`#":
     return False
-  if ch == "\\":
-    after_bs = _backslash_run_end(text, after, stop)
-    return (
-        (after_bs - after) % 2 == 1
-        and after_bs < stop
-        and text[after_bs] in "rn"
-    )
-  return False
+  if c == '"':
+    return _closes_enclosing_json_quote(text, nxt, anchor, stop, opened, memo)
+  m = _SQ_CONT_PREFIX_RE.match(text, nxt, stop)
+  if m is None or m.end() >= stop:
+    return True
+  q = m.end()
+  if text[q] == "'":
+    return False
+  if text[q] != "\\":
+    return True
+  after_bs = _backslash_run_end(text, q, stop)
+  return not (
+      (after_bs - q) % 2 == 1
+      and after_bs < stop
+      and text[after_bs] == '"'
+      and not _closes_enclosing_json_quote(text, q, anchor, stop, opened, memo)
+  )
 
 
 def _find_quote_outside_prior(

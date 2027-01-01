@@ -2778,6 +2778,148 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                     self.assertEqual(got, expected)
                     self.assertEqual(fn(got), got)
 
+    def test_sq_quoted_key_json_line_continuation_and_quoted_literal_continuation(
+        self,
+    ) -> None:
+        # JSON-encoded shell line continuations and whitespace-separated quoted
+        # literals after a single-quoted key must redact across depths 1-3.
+        secret = "Zz9SecretToken42"
+        leak_payloads = (
+            json.dumps(
+                {
+                    "cmd": (
+                        "kubectl --from-literal='password='\\\n"
+                        f"{secret} --host db"
+                    )
+                }
+            ),
+            json.dumps(
+                {
+                    "cmd": (
+                        "kubectl --from-literal='password='\\\r\n"
+                        f"{secret} --host db"
+                    )
+                }
+            ),
+            json.dumps(
+                {
+                    "cmd": (
+                        "kubectl --from-literal='password=']\\\n"
+                        f"{secret} --host db"
+                    )
+                }
+            ),
+            json.dumps(
+                {
+                    "cmd": (
+                        "kubectl --from-literal='password=' \\\n"
+                        f"{secret} --host db"
+                    )
+                }
+            ),
+            json.dumps(
+                {
+                    "outer": json.dumps(
+                        {
+                            "cmd": (
+                                "kubectl --from-literal='password='\\\n"
+                                f"{secret} --host db"
+                            )
+                        }
+                    )
+                }
+            ),
+            json.dumps({"cmd": f"['--password=' \"{secret}\"]"}),
+            json.dumps({"cmd": f"['--password=' \"{secret}\", \"--host\", \"db\"]"}),
+            json.dumps(
+                {"cmd": f"['--password=' \"{secret}\", \"--host\", \"db\"]"},
+                indent=2,
+            ),
+            json.dumps({"cmd": f"['--password='\n\"{secret}\", \"--host\", \"db\"]"}),
+            json.dumps(
+                {"cmd": f"['--password='\r\n  \"{secret}\", \"--host\", \"db\"]"}
+            ),
+            json.dumps({"cmd": f"['--password=' \\\n\"{secret}\"]"}),
+            json.dumps({"cmd": f"['--password=' \t \"{secret}\"]"}),
+            json.dumps({"cmd": f"['--password=' \"\" \"{secret}\"]"}),
+            json.dumps({"cmd": f"['--password=' b\"{secret}\"]"}),
+            json.dumps({"cmd": f"['--password=' f\"{secret}\"]"}),
+            json.dumps({"cmd": f"['--password=' rb\"{secret}\"]"}),
+            json.dumps({"cmd": f"['--password=' $\"{secret}\"]"}),
+            json.dumps({"cmd": f"['--password=' # c\n  \"{secret}\"]"}),
+            json.dumps(
+                {
+                    "outer": json.dumps(
+                        {"cmd": f"['--password=' \"{secret}\", \"--host\", \"db\"]"}
+                    )
+                }
+            ),
+            json.dumps(
+                {
+                    "outer": json.dumps(
+                        {"cmd": f"['--password=' f\"{secret}\", \"--host\", \"db\"]"}
+                    )
+                }
+            ),
+            json.dumps(
+                {
+                    "a": json.dumps(
+                        {
+                            "outer": json.dumps(
+                                {
+                                    "cmd": (
+                                        f"['--password=' \"{secret}\", "
+                                        '"--host", "db"]'
+                                    )
+                                }
+                            )
+                        }
+                    )
+                }
+            ),
+            f"\"['--password=' \\\"{secret}\\\"]\"",
+        )
+        for payload in leak_payloads:
+            for label, fn in (
+                ("RT", sanitize.redact_text),
+                ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+            ):
+                with self.subTest(surface=label, payload=payload[:72]):
+                    got = fn(payload)
+                    self.assertNotIn(secret, got)
+                    self.assertEqual(fn(got), got)
+                    if label == "RT" and payload.startswith("{"):
+                        json.loads(got)
+            row = sanitize.sanitize_value({"cmd": payload})
+            self.assertNotIn(secret, row["cmd"])
+
+        # Genuine unquoted arguments, real newlines, and closing JSON quotes
+        # after single-quoted keys remain intact.
+        for control in (
+            json.dumps({"cmd": "grep 'token=' f"}),
+            json.dumps({"cmd": "grep 'token=' f --host db"}),
+            json.dumps({"outer": json.dumps({"cmd": "grep 'token=' f"})}),
+            json.dumps({"cmd": "grep 'token='\nnext"}),
+            json.dumps({"cmd": "grep 'token=' ", "host": "db"}),
+            json.dumps(
+                {"outer": json.dumps({"cmd": "grep 'token=' ", "host": "db"})}
+            ),
+            json.dumps({"cmd": "grep 'token='\n", "host": "db"}),
+            json.dumps({"cmd": "['token=', '--host', 'db']"}),
+            json.dumps({"outer": json.dumps({"cmd": "['token=',]"})}),
+            json.dumps(
+                {"a": json.dumps({"outer": json.dumps({"cmd": "['token=']"})})}
+            ),
+        ):
+            for label, fn in (
+                ("RT", sanitize.redact_text),
+                ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+            ):
+                with self.subTest(surface=label, control=control):
+                    got = fn(control)
+                    self.assertEqual(got, control)
+                    self.assertEqual(fn(got), got)
+
 
 if __name__ == "__main__":
     unittest.main()
