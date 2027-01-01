@@ -5006,12 +5006,30 @@ class _Run:
         pending_prefix: str | None,
         listed: _ListedRows,
         load_exec_pos: tuple[float, int] | None,
+        *,
+        envelope: Mapping[str, Any] | None = None,
+        projected_co_pending: bool = False,
+        on_purpose: bool = False,
     ) -> bool:
-        return any(
-            (f.batch["outcome"] == "uncertain" and f.shares_batch(pending_prefix))
-            or _Run._aside_postdates_load(f, load_exec_pos)
-            for f in listed.aside.get(row_id, ())
-        )
+        raw_enq = envelope.get("enqueued_at") if isinstance(envelope, Mapping) else None
+        env_enqueued_at = float(raw_enq) if _is_finite(raw_enq) else None
+        for f in listed.aside.get(row_id, ()):
+            if f.batch["outcome"] == "uncertain" and f.shares_batch(pending_prefix):
+                return True
+            if not _Run._aside_postdates_load(f, load_exec_pos):
+                continue
+            if (
+                not projected_co_pending
+                and not on_purpose
+                and pending_prefix is None
+                and f.batch["outcome"] == "uncertain"
+                and env_enqueued_at is not None
+                and _is_finite(f.batch.get("completed_at"))
+                and env_enqueued_at < float(f.batch["completed_at"])
+            ):
+                continue
+            return True
+        return False
 
     @staticmethod
     def _should_skip_projected_row(
@@ -5182,7 +5200,13 @@ class _Run:
             any_seq = listed.loaded_any_max_seq.get(row_id, -1)
             any_exec_pos = (0.0, any_seq) if any_seq >= 0 else None
             if superseded_in_envelope or not _Run._has_blocking_aside(
-                row_id, pending_prefix, listed, any_exec_pos
+                row_id,
+                pending_prefix,
+                listed,
+                any_exec_pos,
+                envelope=envelope,
+                projected_co_pending=projected_co_pending,
+                on_purpose=on_purpose,
             ):
                 return "loaded"
         quarantined_at = (
@@ -5232,10 +5256,19 @@ class _Run:
                         )
                         > proj_cut
                         if pending_prefix is not None
-                        else d_seq > proj_cut
+                        else (
+                            d_seq > proj_cut
+                            and row_digest in listed.loaded_latest_digests.get(row_id, ())
+                        )
                     )
                     if loaded_after_proj and not _Run._has_blocking_aside(
-                        row_id, pending_prefix, listed, digest_exec_pos
+                        row_id,
+                        pending_prefix,
+                        listed,
+                        digest_exec_pos,
+                        envelope=envelope,
+                        projected_co_pending=True,
+                        on_purpose=on_purpose,
                     ):
                         return "loaded"
                 elif (
@@ -5248,7 +5281,13 @@ class _Run:
                 ) and (
                     superseded_in_envelope
                     or not _Run._has_blocking_aside(
-                        row_id, pending_prefix, listed, digest_exec_pos
+                        row_id,
+                        pending_prefix,
+                        listed,
+                        digest_exec_pos,
+                        envelope=envelope,
+                        projected_co_pending=projected_co_pending,
+                        on_purpose=on_purpose,
                     )
                 ):
                     return "loaded"
@@ -5259,7 +5298,13 @@ class _Run:
                 d_seq = listed.loaded_digest_max_seq.get((row_id, row_digest), -1)
                 digest_exec_pos = (0.0, d_seq) if d_seq >= 0 else None
                 if superseded_in_envelope or not _Run._has_blocking_aside(
-                    row_id, pending_prefix, listed, digest_exec_pos
+                    row_id,
+                    pending_prefix,
+                    listed,
+                    digest_exec_pos,
+                    envelope=envelope,
+                    projected_co_pending=projected_co_pending,
+                    on_purpose=on_purpose,
                 ):
                     return "loaded"
         outbox_allowed = (
@@ -8131,6 +8176,14 @@ class _Run:
                     kept_delegate.append(path)
                 continue
             if envelope.get("dry_run"):
+                dry_dest = self._destination(envelope)
+                dry_rows = envelope.get("rows")
+                if dry_dest is None or not isinstance(dry_rows, list):
+                    released.clear()
+                elif dry_rows:
+                    dry_table = (str(dry_dest[0]), str(dry_dest[1]), str(dry_dest[2]))
+                    dry_lines = _lines(dry_rows)
+                    _discard_released(dry_table, _row_ids(dry_dest, dry_rows, dry_lines))
                 if name not in seen_delegate:
                     seen_delegate.add(name)
                     kept_delegate.append(path)
@@ -8563,10 +8616,12 @@ class _Run:
         if kept is _DEFERRED or kept is _BATCH_FULL or isinstance(
             kept, (_DeferredPath, _BatchFullPath)
         ):
-            if deferred_ids is not None:
+            if deferred_ids is not None and (
+                kept is _DEFERRED or isinstance(kept, _DeferredPath)
+            ):
                 def_rows = (
                     self._last_screened_env.get("rows")
-                    if isinstance(kept, (_DeferredPath, _BatchFullPath))
+                    if isinstance(kept, _DeferredPath)
                     and isinstance(self._last_screened_env, Mapping)
                     else rows
                 )

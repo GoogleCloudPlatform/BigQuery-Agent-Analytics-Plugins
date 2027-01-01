@@ -28750,6 +28750,107 @@ class ChangedContentTest(_ExporterTestBase):
         self.assertEqual(rep_env.get("projected_co_pending_ids"), ["a" * batch_exporter.ROW_ID_HEX])
         self.assertEqual(rep_env.get("projected_after_job_id"), "job_prev_1")
 
+    def test_projected_copending_dead_letter_replay_survives_intervening_load(self) -> None:
+        """Replaying a dead-lettered marked correction keeps it after an intervening ERROR load."""
+        for native_meta in (False, True):
+            with self.subTest(native_meta=native_meta):
+                self._fresh()
+                ev = "ev-proj-intervening-load"
+                row_a = _row(
+                    ev,
+                    status="OK",
+                    content=None,
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                )
+                row_b0 = _row(
+                    ev,
+                    status="ERROR",
+                    content=None,
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                )
+                row_b1 = _row(
+                    ev,
+                    status="ERROR",
+                    content=json.dumps({"text": "b1-err"}),
+                    attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                )
+                if native_meta:
+                    row_c1 = _row(
+                        ev,
+                        status="OK",
+                        content=None,
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                    )
+                    row_c2 = _row(
+                        ev,
+                        status="OK",
+                        content=None,
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                    )
+                else:
+                    row_c1 = _row(
+                        ev,
+                        status="OK",
+                        content=json.dumps({"text": "c-first!"}),
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    )
+                    row_c2 = _row(
+                        ev,
+                        status="OK",
+                        content=json.dumps({"text": "c-final!"}),
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    )
+                self._envelope(f"20261231T120001Z-p1-b000-{'1' * 16}.json", [row_a])
+                self.assertEqual(self._run(force=True), _DONE)
+
+                fb0 = self._envelope(
+                    f"20261231T120002Z-p2-b000-{'2' * 16}.json", [row_b0], attempts=1
+                )
+                self._envelope(f"20261231T120003Z-p3-b000-{'3' * 16}.json", [row_c1])
+                self._envelope(f"20261231T120004Z-p4-b000-{'4' * 16}.json", [row_b1])
+                fc2 = self._envelope(f"20261231T120005Z-p5-b000-{'5' * 16}.json", [row_c2])
+                r1 = self._run(force=True)
+                self.assertIn(fb0, r1.delegate)
+                fb0.unlink()
+
+                # Quarantine C2 with its stamped marker, load C1 and B1, then replay C2.
+                c2_env = json.loads(fc2.read_bytes())
+                self.assertTrue(c2_env.get("projected_co_pending_ids"))
+                spool.quarantine_rows(
+                    self.dest, c2_env, c2_env["rows"], reason="invalid", row_errors={0: "bad"}
+                )
+                fc2.unlink()
+                self.assertEqual(self._run(force=True), _DONE)
+
+                spool.replay_dead_letters(self.dest)
+                r_final = self._run(force=True)
+                self.assertEqual(r_final.rows_already_loaded, 0)
+                with self.server.lock:
+                    self.assertEqual(
+                        [r["status"] for r in self.server.table], ["OK", "OK", "ERROR", "OK"]
+                    )
+                    self.assertFalse(
+                        any("c-final!" in json.dumps(r) for r in self.server.table)
+                    )
+
+    def test_dry_run_delegate_invalidates_matching_event_in_duplicate_shedding(self) -> None:
+        """A dry_run delegate with the same event_id prevents shedding a subsequent revision."""
+        self._fresh()
+        row_ok = _row("ev-dry-shed", status="OK", content=json.dumps({"text": "ok"}))
+        row_err = _row("ev-dry-shed", status="ERROR", content=json.dumps({"text": "err"}))
+        f1 = self._envelope(
+            f"20261231T120101Z-z1-b000-{'1' * 16}.json", [row_ok], attempts=1
+        )
+        f2 = self._envelope(
+            f"20261231T120102Z-z2-b000-{'2' * 16}.json", [row_err], dry_run=True
+        )
+        f3 = self._envelope(
+            f"20261231T120103Z-z3-b000-{'3' * 16}.json", [row_ok], attempts=1
+        )
+        res = self._run(force=True)
+        self.assertEqual(res.delegate, (f1, f2))
+        self.assertTrue(f3.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
