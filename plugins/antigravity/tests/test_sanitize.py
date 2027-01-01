@@ -29524,6 +29524,42 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"docker run --rm --entrypoint=sshpass corp/tools:1 -p {red} ssh ops@db sudo -n ./redis-cli -a {red} PING",
         ),
         (
+            "docker run --rm --entrypoint=sshpass corp/tools:1 -p PassOne9 ssh -q ops@db -t sudo -n redis-cli -a PassTwo9 PING",
+            f"docker run --rm --entrypoint=sshpass corp/tools:1 -p {red} ssh -q ops@db -t sudo -n redis-cli -a {red} PING",
+        ),
+        (
+            "docker run --rm --entrypoint=sshpass corp/tools:1 -p PassOne9 ssh -qt ops@db -t sudo -n redis-cli -a PassTwo9 PING",
+            f"docker run --rm --entrypoint=sshpass corp/tools:1 -p {red} ssh -qt ops@db -t sudo -n redis-cli -a {red} PING",
+        ),
+        (
+            "docker run --rm --entrypoint=sshpass corp/tools:1 -p PassOne9 ssh -qp 2222 ops@db -t sudo -n redis-cli -a PassTwo9 PING",
+            f"docker run --rm --entrypoint=sshpass corp/tools:1 -p {red} ssh -qp 2222 ops@db -t sudo -n redis-cli -a {red} PING",
+        ),
+        (
+            "docker run --rm --entrypoint=sshpass corp/tools:1 -p PassOne9 ssh -i/tmp/k -oFoo=bar ops@db sudo -u root redis-cli -a PassTwo9 PING",
+            f"docker run --rm --entrypoint=sshpass corp/tools:1 -p {red} ssh -i/tmp/k -oFoo=bar ops@db sudo -u root redis-cli -a {red} PING",
+        ),
+        (
+            "docker run --rm --entrypoint=sshpass corp/tools:1 -p PassOne9 ssh -i /path/to/redis-cli ops@db -a not_a_secret",
+            f"docker run --rm --entrypoint=sshpass corp/tools:1 -p {red} ssh -i /path/to/redis-cli ops@db -a not_a_secret",
+        ),
+        (
+            "ssh -q ops@db env -i redis-cli -a PassTwo9 PING",
+            f"ssh -q ops@db env -i redis-cli -a {red} PING",
+        ),
+        (
+            "ssh -p2222 -i/tmp/k ops@db sudo -u root redis-cli -a PassTwo9 PING",
+            f"ssh -p2222 -i/tmp/k ops@db sudo -u root redis-cli -a {red} PING",
+        ),
+        (
+            "ssh -i /path/to/redis-cli ops@db -a not_a_secret",
+            "ssh -i /path/to/redis-cli ops@db -a not_a_secret",
+        ),
+        (
+            "ssh -l mysql ops@db -p /data",
+            "ssh -l mysql ops@db -p /data",
+        ),
+        (
             "podman --identity /k login -u bob -p S3cr3t1 r.example",
             f"podman --identity /k login -u bob -p {red} r.example",
         ),
@@ -29734,6 +29770,66 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             'docker run --rm --platform linux/amd64 mysql:8 "." --init-file /tmp/redis-cli -a public_arg',
             'docker run --rm --platform linux/amd64 mysql:8 "." --init-file /tmp/redis-cli -a public_arg',
+        ),
+        (
+            "docker run --rm --entrypoint mysqladmin mysql ping -h db -u root -pS3cr3t1",
+            f"docker run --rm --entrypoint mysqladmin mysql ping -h db -u root -p{red}",
+        ),
+        (
+            "docker run --rm --entrypoint=mysqladmin mysql:8 ping -h db -u root -pS3cr3t1",
+            f"docker run --rm --entrypoint=mysqladmin mysql:8 ping -h db -u root -p{red}",
+        ),
+        (
+            "docker run --rm --entrypoint mysqlcheck mysql mydb -h db -u root -pS3cr3t1",
+            f"docker run --rm --entrypoint mysqlcheck mysql mydb -h db -u root -p{red}",
+        ),
+        (
+            "podman run --rm --entrypoint mariadb-admin docker.io/library/mariadb:11 ping -h db -u root -pS3cr3t1",
+            f"podman run --rm --entrypoint mariadb-admin docker.io/library/mariadb:11 ping -h db -u root -p{red}",
+        ),
+        (
+            "docker run --rm --entrypoint=mysqladmin mysql:8 --unknown-flag curl -u bob:S3cr3t1 https://x",
+            f"docker run --rm --entrypoint=mysqladmin mysql:8 --unknown-flag curl -u bob:{red} https://x",
+        ),
+        (
+            "docker run --rm --entrypoint=timeout mysql:8 -k 5s 10 curl -u bob:S3cr3t1 https://x",
+            f"docker run --rm --entrypoint=timeout mysql:8 -k 5s 10 curl -u bob:{red} https://x",
+        ),
+        (
+            "docker run --rm --entrypoint=time mysql:8 mkdir -p /data",
+            "docker run --rm --entrypoint=time mysql:8 mkdir -p /data",
+        ),
+        (
+            "docker run --rm --platform linux/amd64 curlimages/curl:8 https://registry.example/v2/. Next run sudo -n docker login -u bob -p S3cr3t1 registry.example",
+            f"docker run --rm --platform linux/amd64 curlimages/curl:8 https://registry.example/v2/. Next run sudo -n docker login -u bob -p {red} registry.example",
+        ),
+        (
+            'docker run --rm --platform linux/amd64 curlimages/curl:8 "https://registry.example/v2/". Next run sudo -n docker login -u bob -p S3cr3t1 registry.example',
+            f'docker run --rm --platform linux/amd64 curlimages/curl:8 "https://registry.example/v2/". Next run sudo -n docker login -u bob -p {red} registry.example',
+        ),
+        (
+            "docker run --rm --platform linux/amd64 curlimages/curl:8 https://registry.example/v2/! Next run sudo -n docker login -u bob -p S3cr3t1 registry.example",
+            f"docker run --rm --platform linux/amd64 curlimages/curl:8 https://registry.example/v2/! Next run sudo -n docker login -u bob -p {red} registry.example",
+        ),
+        (
+            "docker run --rm --platform linux/amd64 curlimages/curl:8 https://registry.example/v2/? Next run sudo -n docker login -u bob -p S3cr3t1 registry.example",
+            f"docker run --rm --platform linux/amd64 curlimages/curl:8 https://registry.example/v2/? Next run sudo -n docker login -u bob -p {red} registry.example",
+        ),
+        (
+            "docker run --rm --platform linux/amd64 curlimages/curl:8 https://registry.example/v2/?tag=latest. Next run sudo -n docker login -u bob -p S3cr3t1 registry.example",
+            f"docker run --rm --platform linux/amd64 curlimages/curl:8 https://registry.example/v2/?tag=latest. Next run sudo -n docker login -u bob -p {red} registry.example",
+        ),
+        (
+            "docker run --rm --platform linux/amd64 curlimages/curl:8 https://registry.example/v2/repo/manifests/latest --init-file /tmp/redis-cli -a public_arg",
+            "docker run --rm --platform linux/amd64 curlimages/curl:8 https://registry.example/v2/repo/manifests/latest --init-file /tmp/redis-cli -a public_arg",
+        ),
+        (
+            "docker run --rm --platform linux/amd64 curlimages/curl:8 https://example.com/a/b.c --init-file /tmp/redis-cli -a public_arg",
+            "docker run --rm --platform linux/amd64 curlimages/curl:8 https://example.com/a/b.c --init-file /tmp/redis-cli -a public_arg",
+        ),
+        (
+            "docker run --rm --platform linux/amd64 curlimages/curl:8 https://registry.example/v2/ --init-file /tmp/redis-cli -a public_arg",
+            "docker run --rm --platform linux/amd64 curlimages/curl:8 https://registry.example/v2/ --init-file /tmp/redis-cli -a public_arg",
         ),
         (
             "curl -s https://api.example/x. ls /var/lib/mysql -p /a",

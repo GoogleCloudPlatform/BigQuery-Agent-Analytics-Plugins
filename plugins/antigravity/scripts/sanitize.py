@@ -21731,7 +21731,32 @@ _P_PASSWORD_FLAG_RES = (
     _LOGIN_PASSWORD_FLAG_RE,
     _SHORT_PASSWORD_FLAGS["sshpass"],
 )
-_CLI_IMAGE_WANTS = frozenset(("image", "entrypoint_target", "overridden_image"))
+_CLI_IMAGE_WANTS = frozenset((
+    "image",
+    "entrypoint_target",
+    "wrapper_image",
+    "overridden_image",
+))
+_CLI_WRAPPER_ENTRYPOINTS = frozenset((
+    "ash",
+    "bash",
+    "dash",
+    "doas",
+    "dumb-init",
+    "env",
+    "ksh",
+    "nice",
+    "nohup",
+    "setsid",
+    "sh",
+    "stdbuf",
+    "su",
+    "sudo",
+    "tini",
+    "time",
+    "timeout",
+    "zsh",
+))
 # Flags whose value is the next word, so that word is no command: a user or a
 # host after `sudo` and the like, and any value of docker, ssh, and sshpass.
 _NAME_VALUE_FLAG = (
@@ -21751,11 +21776,17 @@ _DOCKER_EXTRA_VALUE_FLAG = (
 _DOCKER_VALUE_FLAG_RE = re.compile(
     rf"-[Dditq]*[acefHhlmpuvw]|{_NAME_VALUE_FLAG}|{_DOCKER_EXTRA_VALUE_FLAG}"
 )
+_SSH_VALUE_FLAG_RE = re.compile(
+    r"-[46AaCfGgKkMNnqsTtVvXxYy]*[BbcDEeFIiJLlmOoPpQRSWw]"
+)
+_SSH_PASS_VALUE_FLAG_RE = re.compile(
+    rf"{_SSH_VALUE_FLAG_RE.pattern}|--[^=\s]+"
+)
 _VALUE_FLAG_RES: dict[str, re.Pattern[str]] = {
     "docker": _DOCKER_VALUE_FLAG_RE,
     "docker-compose": _DOCKER_VALUE_FLAG_RE,
     "podman": _DOCKER_VALUE_FLAG_RE,
-    "ssh": re.compile(r"-[46AaCfGgKkMNnqsTtVvXxYy]*[BbcDEeFIiJLlmOoPpQRSWw]"),
+    "ssh": _SSH_VALUE_FLAG_RE,
     "sshpass": re.compile(r"-[ev]*[fdP]"),
 }
 _ANY_FLAG_RE = re.compile(r"-.*", re.DOTALL)
@@ -21885,7 +21916,8 @@ def _collect_short_flag_spans(
       spans.append((at, end, repl, 1, 1))
 
   def _apply_entrypoint(line: _CliString, raw: str) -> None:
-    ep_m = _CLI_NAME_RE.fullmatch(raw.strip("\\\"'"))
+    raw_clean = raw.strip("\\\"'")
+    ep_m = _CLI_NAME_RE.fullmatch(raw_clean)
     ep_name = ep_m.group("name").removesuffix(".exe") if ep_m else ""
     ep_flag_re = _SHORT_PASSWORD_FLAGS.get(ep_name)
     if ep_flag_re is not None:
@@ -21893,7 +21925,16 @@ def _collect_short_flag_spans(
       line.add_flag(ep_flag_re)
       line.want = "entrypoint_target"
     else:
-      line.want = "overridden_image"
+      leaf = (
+          raw_clean.rsplit("/", 1)[-1]
+          .rsplit("\\", 1)[-1]
+          .removesuffix(".exe")
+      )
+      line.want = (
+          "wrapper_image"
+          if leaf in _CLI_WRAPPER_ENTRYPOINTS
+          else "overridden_image"
+      )
 
   def _note_phrase_end(line: _CliString) -> None:
     if line.flags:
@@ -21912,11 +21953,20 @@ def _collect_short_flag_spans(
       _, first_end, quote = parts[0]
     word = text[start:end].strip("\\\"'")
     stem = word[:-1].rstrip("\\\"'")
-    ends_phrase = word[-1:] in (",", ".", ":") and (
-        stem[-1:].isalnum()
-        or stem.endswith(REDACTED)
-        or (bool(quote) and text[end - 1] == word[-1])
+    is_url_slash = (
+        stem.endswith("/")
+        and "://" in stem
+        and stem.find("://") + 4 < len(stem)
     )
+    ends_phrase = (
+        word[-1:] in (",", ".", ":")
+        and (
+            stem[-1:].isalnum()
+            or stem.endswith(REDACTED)
+            or is_url_slash
+            or (bool(quote) and text[end - 1] == word[-1])
+        )
+    ) or (is_url_slash and word[-1:] in ("!", "?"))
     pending, line.pending = line.pending, None
     if pending is not None:
       # mysql asks for the password when a space comes after `-p`, so a flag
@@ -22044,8 +22094,11 @@ def _collect_short_flag_spans(
           line.take_args()
         return
     if want in ("port", "ssh_target"):
+      line.value_flag_re = _NAME_VALUE_FLAG_RE
       _note_phrase_end(line)
+      return
     if want == "target":
+      line.value_flag_re = _NAME_VALUE_FLAG_RE
       return
     if want == "entrypoint":
       _apply_entrypoint(line, word)
@@ -22061,8 +22114,10 @@ def _collect_short_flag_spans(
       if want == "entrypoint_target":
         line.take_args()
       if flag_re is not None:
-        if want != "overridden_image":
+        if want == "image":
           line.take_args()
+        elif want == "overridden_image":
+          line.in_args = True
         line.add_flag(flag_re)
       if ends_phrase:
         _note_phrase_end(line)
@@ -22091,8 +22146,7 @@ def _collect_short_flag_spans(
           line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
         elif name == "ssh" and _SHORT_PASSWORD_FLAGS["sshpass"] in line.flags:
           line.want = "port"
-          if line.value_flag_re is not _ANY_FLAG_RE:
-            line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
+          line.value_flag_re = _SSH_PASS_VALUE_FLAG_RE
         return
     flags = line.flags
     line.new_command()
