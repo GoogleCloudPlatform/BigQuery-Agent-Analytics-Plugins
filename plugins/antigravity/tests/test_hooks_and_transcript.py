@@ -81417,6 +81417,551 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
               self.assertNotIn("eh", item)
               self.assertNotIn("eh2", item)
 
+  def test_same_id_timeout_retry_post_tool_use_does_not_steal_disagreeing_prior_step(
+      self,
+  ) -> None:
+    """Retry PostToolUse does not steal a soft-reserved ended-timeout step whose content disagrees."""
+    for case_name, tool_name, step_type, s1_content, s1_ec, s2_content, s2_ec, delivery in (
+        (
+            "cmd_exit0_s1_at_post2",
+            "run_command",
+            "RUN_COMMAND",
+            "timed out partial\nCommand exited with code 0.",
+            0,
+            "retry ok\nCommand exited with code 0.",
+            0,
+            "split",
+        ),
+        (
+            "read_file_no_exit_s1_at_post2",
+            "read_file",
+            "VIEW_FILE",
+            "stale timed out read",
+            None,
+            "fresh retry read",
+            None,
+            "split",
+        ),
+        (
+            "cmd_exit0_both_at_post2",
+            "run_command",
+            "RUN_COMMAND",
+            "timed out partial\nCommand exited with code 0.",
+            0,
+            "retry ok\nCommand exited with code 0.",
+            0,
+            "both_at_post2",
+        ),
+        (
+            "cmd_exit0_retry_only_guard",
+            "run_command",
+            "RUN_COMMAND",
+            "",
+            0,
+            "retry ok\nCommand exited with code 0.",
+            0,
+            "retry_only",
+        ),
+    ):
+      with self.subTest(case=case_name):
+        env, tf, _ = self._make_env(f"r33_1a_{case_name}")
+        base = {
+            "conversationId": f"conv-r33-1a-{case_name}",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+        }
+
+        def fire(
+            ev: str, t_sec: float, **kw: object
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          with mock.patch("time.time", return_value=t_sec):
+            hook_entrypoint.handle_hook(
+                ev, {**base, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+            )
+          return out
+
+        tc = {"id": "cid-1a", "name": tool_name}
+        fire("PreInvocation", 1700000009.0, lastUserInput="timeout retry")
+        r_pre1 = fire("PreToolUse", 1700000010.0, stepIdx=2, toolCall=tc)
+        sp1 = [r["span_id"] for r in r_pre1 if r["event_type"] == "TOOL_STARTING"][0]
+        fire(
+            "PostToolUse",
+            1700000010.2,
+            stepIdx=2,
+            toolCall=tc,
+            error="Command timed out",
+            result="",
+        )
+        r_pre2 = fire("PreToolUse", 1700000010.5, stepIdx=2, toolCall=tc)
+        sp2 = [r["span_id"] for r in r_pre2 if r["event_type"] == "TOOL_STARTING"][0]
+        self.assertNotEqual(sp1, sp2)
+        s1_row: dict[str, object] = {
+            "step_index": 2,
+            "type": step_type,
+            "status": "DONE",
+            "tool_call_id": "cid-1a",
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": s1_content,
+        }
+        if s1_ec is not None:
+          s1_row["exit_code"] = s1_ec
+        s2_row: dict[str, object] = {
+            "step_index": 2,
+            "type": step_type,
+            "status": "DONE",
+            "tool_call_id": "cid-1a",
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": s2_content,
+        }
+        if s2_ec is not None:
+          s2_row["exit_code"] = s2_ec
+        if delivery == "split":
+          self._append(tf, s1_row)
+        elif delivery == "both_at_post2":
+          self._append(tf, s1_row)
+          self._append(tf, s2_row)
+        else:
+          self._append(tf, s2_row)
+        r_post2 = fire(
+            "PostToolUse",
+            1700000010.8,
+            stepIdx=2,
+            toolCall=tc,
+            error="",
+            result=s2_content,
+        )
+        if delivery == "split":
+          self._append(tf, s2_row)
+        r_stop = fire("Stop", 1700000012.0)
+        post2_tcs = [r for r in r_post2 if r["event_type"] == "TOOL_COMPLETED"]
+        stop_tcs = [r for r in r_stop if r["event_type"] == "TOOL_COMPLETED"]
+        if delivery == "retry_only":
+          self.assertEqual([(r["span_id"], r["status"]) for r in post2_tcs], [(sp2, "OK")])
+          self.assertEqual(stop_tcs, [])
+        elif delivery == "both_at_post2":
+          self.assertEqual(
+              [(r["span_id"], r["status"]) for r in post2_tcs],
+              [(sp1, "ERROR"), (sp2, "OK")],
+          )
+          self.assertEqual(stop_tcs, [])
+        else:
+          self.assertEqual(
+              [(r["span_id"], r["status"]) for r in post2_tcs],
+              [(sp1, "ERROR"), (sp2, "OK")],
+          )
+          self.assertEqual([(r["span_id"], r["status"]) for r in stop_tcs], [(sp2, "OK")])
+
+  def test_delayed_same_second_retry_reconciles_scrubbed_outcome_after_prior_attempt_consumed(
+      self,
+  ) -> None:
+    """Delayed same-second retry with scrubbed PostToolUse reconciles ERROR once prior attempt is accounted for, while preserving guards."""
+    for use_cid, pm, delivery in (
+        (True, "metadata_only", "retry_post"),
+        (True, "metadata_only", "stop"),
+        (True, "full", "stop"),
+        (False, "metadata_only", "retry_post"),
+        (False, "metadata_only", "stop"),
+    ):
+      with self.subTest(use_cid=use_cid, pm=pm, delivery=delivery):
+        tag = f"r33_1b_{use_cid}_{pm}_{delivery}"
+        env, tf, _ = self._make_env(tag)
+        env["BQAA_PRIVACY_MODE"] = pm
+        base = {
+            "conversationId": f"conv-{tag}",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+        }
+
+        def fire(
+            ev: str, t_sec: float, **kw: object
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          with mock.patch("time.time", return_value=t_sec):
+            hook_entrypoint.handle_hook(
+                ev, {**base, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+            )
+          return out
+
+        tc = {"id": "cid-1b", "name": "run_command"} if use_cid else {"name": "run_command"}
+        fire("PreInvocation", 1700000009.0, lastUserInput="delayed retry")
+        r_pre1 = fire("PreToolUse", 1700000010.0, stepIdx=2, toolCall=tc)
+        sp1 = [r["span_id"] for r in r_pre1 if r["event_type"] == "TOOL_STARTING"][0]
+        fire("PostToolUse", 1700000010.2, stepIdx=2, toolCall=tc, error="", result="")
+        r_pre2 = fire("PreToolUse", 1700000010.4, stepIdx=2, toolCall=tc)
+        sp2 = [r["span_id"] for r in r_pre2 if r["event_type"] == "TOOL_STARTING"][0]
+        s1_row: dict[str, object] = {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "ERROR",
+            "exit_code": 1,
+            "error": "fail 1",
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": "f1",
+        }
+        s2_row: dict[str, object] = {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "ERROR",
+            "exit_code": 2,
+            "error": "fail 2",
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": "f2",
+        }
+        if use_cid:
+          s1_row["tool_call_id"] = "cid-1b"
+          s2_row["tool_call_id"] = "cid-1b"
+        if delivery == "retry_post":
+          self._append(tf, s1_row)
+          self._append(tf, s2_row)
+        r_post2 = fire("PostToolUse", 1700000010.6, stepIdx=2, toolCall=tc, error="", result="")
+        if delivery == "stop":
+          self._append(tf, s1_row)
+          self._append(tf, s2_row)
+        r_stop = fire("Stop", 1700000012.0)
+        reconciled_tcs = [
+            r
+            for r in (*r_post2, *r_stop)
+            if r["event_type"] == "TOOL_COMPLETED" and r["status"] == "ERROR"
+        ]
+        self.assertEqual([r["span_id"] for r in reconciled_tcs], [sp1, sp2])
+        all_spans = {
+            r["span_id"]
+            for r in (*r_post2, *r_stop)
+            if r["event_type"] == "TOOL_COMPLETED"
+        }
+        self.assertTrue(all_spans.issubset({sp1, sp2}))
+
+    # Guards on _prior_attempts_accounted_for_cand and newer non-failed step preference.
+    ts_10 = 1798761610000
+    m1 = {
+        "span_id": "sp1",
+        "tool_name": "run_command",
+        "tool_call_id": "c1",
+        "trace_id": "t1",
+        "ended_ms": ts_10 + 200,
+    }
+    m2_open = {
+        "span_id": "sp2",
+        "tool_name": "run_command",
+        "tool_call_id": "c1",
+        "trace_id": "t1",
+        "reused_step": True,
+        "same_id_after_ms": ts_10 + 300,
+    }
+    m2_ended = {**m2_open, "ended_ms": ts_10 + 500}
+    m3_ended = {
+        "span_id": "sp3",
+        "tool_name": "run_command",
+        "tool_call_id": "c1",
+        "trace_id": "t1",
+        "reused_step": True,
+        "same_id_after_ms": ts_10 + 600,
+        "ended_ms": ts_10 + 800,
+    }
+    m_other_tool = {
+        "span_id": "sp_other",
+        "tool_name": "read_file",
+        "tool_call_id": "c_other",
+        "trace_id": "t1",
+        "ended_ms": ts_10 + 100,
+    }
+    # Open span never qualifies even when prior attempt was consumed.
+    self.assertFalse(
+        transcript._prior_attempts_accounted_for_cand(
+            "2", 1, m2_open, [m1, m2_open], consumed_meta_entries={("2", 0)}, consumed_spans={"sp1"}
+        )
+    )
+    # 3-attempt queue: m3 cannot skip unconsumed m2.
+    self.assertFalse(
+        transcript._prior_attempts_accounted_for_cand(
+            "2", 2, m3_ended, [m1, m2_ended, m3_ended], consumed_meta_entries={("2", 0)}, consumed_spans={"sp1"}
+        )
+    )
+    self.assertTrue(
+        transcript._prior_attempts_accounted_for_cand(
+            "2", 2, m3_ended, [m1, m2_ended, m3_ended], consumed_meta_entries={("2", 0), ("2", 1)}, consumed_spans={"sp1", "sp2"}
+        )
+    )
+    # Parallel unrelated tool cannot vouch for m2.
+    self.assertFalse(
+        transcript._prior_attempts_accounted_for_cand(
+            "2", 1, m2_ended, [m_other_tool, m2_ended], consumed_meta_entries={("2", 0)}, consumed_spans={"sp_other"}
+        )
+    )
+    # Newer non-failed step [s1(ERR), s2(ERR), s3(OK)] keeps m2 from stealing s2(ERR).
+    cfg = config.ResolvedConfig(
+        enabled=True,
+        gcp_project="demo-gcp",
+        dataset="agent_analytics",
+        table="agent_events",
+        privacy_mode="full",
+        agy_project="demo-app",
+    )
+    steps_3 = [
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "ERROR", "tool_call_id": "c1", "exit_code": 1, "error": "e1", "created_at": "2027-01-01T00:00:10Z"},
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "ERROR", "tool_call_id": "c1", "exit_code": 2, "error": "e2", "created_at": "2027-01-01T00:00:10Z"},
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "tool_call_id": "c1", "exit_code": 0, "content": "ok", "created_at": "2027-01-01T00:00:10Z"},
+    ]
+    rows_3 = transcript.steps_to_rows(
+        steps_3,
+        cfg,
+        "conv-guard-newer-ok",
+        trace_id="t1",
+        invocation_id="inv-1",
+        step_tool_meta={"2": m2_ended},
+        step_tool_meta_queue={"2": [m1]},
+    )
+    tcs_3 = [r for r in rows_3 if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(
+        [(r["span_id"], r["status"]) for r in tcs_3 if r["span_id"] in {"sp1", "sp2"}],
+        [("sp1", "ERROR"), ("sp2", "OK")],
+    )
+
+  def test_early_timeout_switch_requires_bipartite_match_for_later_nonfailed_calls(
+      self,
+  ) -> None:
+    """early_timeout_match requires a bipartite matching of all relevant non-failed metas onto later steps."""
+    cfg = config.ResolvedConfig(
+        enabled=True,
+        gcp_project="demo-gcp",
+        dataset="agent_analytics",
+        table="agent_events",
+        privacy_mode="full",
+        agy_project="demo-app",
+    )
+    ts_10 = 1798761610000
+    # Repro A: cross-second 3rd OK call (after_ms=101.5s) fits only s2 (102s), not s1 (100s).
+    m0_to = {"span_id": "sp0_to", "tool_name": "run_command", "trace_id": "t1", "failed": True, "hook_error": "Command timed out", "ended_ms": ts_10 + 200}
+    m1_ok = {"span_id": "sp1_ok", "tool_name": "run_command", "trace_id": "t1", "failed": False, "exit_code": 0, "after_ms": ts_10 + 300, "ended_ms": ts_10 + 800}
+    m2_ok = {"span_id": "sp2_ok", "tool_name": "run_command", "trace_id": "t1", "failed": False, "exit_code": 0, "after_ms": ts_10 + 1500, "ended_ms": ts_10 + 2400}
+    steps_a = [
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "content": "c1", "created_at": "2027-01-01T00:00:10Z"},
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "content": "c2", "created_at": "2027-01-01T00:00:12Z"},
+    ]
+    rows_a = transcript.steps_to_rows(
+        steps_a, cfg, "conv-2a-a", trace_id="t1", invocation_id="inv-1",
+        step_tool_meta={"2": m2_ok}, step_tool_meta_queue={"2": [m0_to, m1_ok]},
+    )
+    self.assertEqual(
+        [(r["span_id"], r["status"]) for r in rows_a if r["event_type"] == "TOOL_COMPLETED"],
+        [("sp1_ok", "OK"), ("sp2_ok", "OK")],
+    )
+
+    # Repro B: different tools at same step_index (run_command+write_file and read_file+write_file).
+    for t1_name, t1_type, t1_ec in (("run_command", "RUN_COMMAND", 0), ("read_file", "VIEW_FILE", None)):
+      with self.subTest(repro_b=t1_name):
+        mb0 = {"span_id": "sp0_to", "tool_name": t1_name, "trace_id": "t1", "failed": True, "hook_error": "timed out", "ended_ms": ts_10 + 200}
+        mb1: dict[str, object] = {"span_id": "sp1_ok", "tool_name": t1_name, "trace_id": "t1", "failed": False, "after_ms": ts_10 + 250, "ended_ms": ts_10 + 500}
+        if t1_ec is not None:
+          mb1["exit_code"] = t1_ec
+        mb2 = {"span_id": "sp2_wr", "tool_name": "write_file", "trace_id": "t1", "failed": False, "after_ms": ts_10 + 550, "ended_ms": ts_10 + 800}
+        st_b1: dict[str, object] = {"step_index": 2, "type": t1_type, "status": "DONE", "content": "ok1", "created_at": "2027-01-01T00:00:10Z"}
+        if t1_ec is not None:
+          st_b1["exit_code"] = t1_ec
+        st_b2 = {"step_index": 2, "type": "WRITE_TO_FILE", "status": "DONE", "content": "ok2", "created_at": "2027-01-01T00:00:10Z"}
+        rows_b = transcript.steps_to_rows(
+            [st_b1, st_b2], cfg, f"conv-2a-b-{t1_name}", trace_id="t1", invocation_id="inv-1",
+            step_tool_meta={"2": mb2}, step_tool_meta_queue={"2": [mb0, mb1]},
+        )
+        self.assertEqual(
+            [(r["span_id"], r["status"]) for r in rows_b if r["event_type"] == "TOOL_COMPLETED"],
+            [("sp1_ok", "OK"), ("sp2_wr", "OK")],
+        )
+
+    # Hall-marriage trap: 4 steps, 3 non-failed metas (m1 fits s1..s4, m2 & m3 both fit ONLY s4).
+    mh0 = {"span_id": "sp0_to", "tool_name": "run_command", "trace_id": "t1", "failed": True, "hook_error": "timed out", "ended_ms": ts_10 + 100}
+    mh1 = {"span_id": "sp1_ok", "tool_name": "run_command", "trace_id": "t1", "failed": False, "exit_code": 0, "after_ms": ts_10 + 200, "ended_ms": ts_10 + 400}
+    mh2 = {"span_id": "sp2_ok", "tool_name": "run_command", "trace_id": "t1", "failed": False, "exit_code": 0, "after_ms": ts_10 + 3500, "ended_ms": ts_10 + 3700}
+    mh3 = {"span_id": "sp3_ok", "tool_name": "run_command", "trace_id": "t1", "failed": False, "exit_code": 0, "after_ms": ts_10 + 3600, "ended_ms": ts_10 + 3800}
+    steps_h = [
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "content": f"h{i}", "created_at": f"2027-01-01T00:00:{10 + i}Z"}
+        for i in range(4)
+    ]
+    rows_h = transcript.steps_to_rows(
+        steps_h, cfg, "conv-2a-hall", trace_id="t1", invocation_id="inv-1",
+        step_tool_meta={"2": mh3}, step_tool_meta_queue={"2": [mh0, mh1, mh2]},
+    )
+    tcs_h = [r for r in rows_h if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual((tcs_h[0]["span_id"], tcs_h[0]["status"]), ("sp1_ok", "OK"))
+
+    # Positive guard: 2-call and 3-call genuine timeout + OK retries still switch s1 to sp0_to.
+    rows_pos2 = transcript.steps_to_rows(
+        steps_a, cfg, "conv-2a-pos2", trace_id="t1", invocation_id="inv-1",
+        step_tool_meta={"2": m1_ok}, step_tool_meta_queue={"2": [m0_to]},
+    )
+    self.assertEqual(
+        [(r["span_id"], r["status"]) for r in rows_pos2 if r["event_type"] == "TOOL_COMPLETED"],
+        [("sp0_to", "ERROR"), ("sp1_ok", "OK")],
+    )
+    steps_pos3 = [
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "content": "p1", "created_at": "2027-01-01T00:00:10Z"},
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "content": "p2", "created_at": "2027-01-01T00:00:11Z"},
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "content": "p3", "created_at": "2027-01-01T00:00:12Z"},
+    ]
+    rows_pos3 = transcript.steps_to_rows(
+        steps_pos3, cfg, "conv-2a-pos3", trace_id="t1", invocation_id="inv-1",
+        step_tool_meta={"2": m2_ok}, step_tool_meta_queue={"2": [m0_to, m1_ok]},
+    )
+    self.assertEqual(
+        [(r["span_id"], r["status"]) for r in rows_pos3 if r["event_type"] == "TOOL_COMPLETED"],
+        [("sp0_to", "ERROR"), ("sp1_ok", "OK"), ("sp2_ok", "OK")],
+    )
+
+  def test_idle_post_stop_execution_id_emits_when_stop_omitted_execution_id(
+      self,
+  ) -> None:
+    """Idle post-Stop PostToolUse with executionId emits when PreInvocation/Stop omitted executionId, while stale prior-turn execIds remain suppressed."""
+    env, tf, _ = self._make_env("r33_2b_idle")
+    base = {
+        "conversationId": "conv-r33-2b-idle",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf),
+    }
+
+    def fire(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(
+            ev, {**base, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+      return out
+
+    tc1 = {"id": "cid-2b-1", "name": "run_command"}
+    tc2 = {"id": "cid-2b-2", "name": "run_command"}
+    fire("PreInvocation", 1700000009.0, lastUserInput="turn 1")
+    fire("PreToolUse", 1700000010.0, stepIdx=1, toolCall=tc1, executionId="ex1")
+    self._append(
+        tf,
+        {
+            "step_index": 1,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:30Z",
+            "tool_call_id": "cid-2b-1",
+            "content": "ok1",
+        },
+    )
+    fire(
+        "PostToolUse",
+        1700000010.2,
+        stepIdx=1,
+        toolCall=tc1,
+        executionId="ex1",
+        error="",
+        result="ok1",
+    )
+    fire("Stop", 1700000011.0)
+    self._append(
+        tf,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:31Z",
+            "tool_call_id": "cid-2b-2",
+            "content": "late ok2",
+        },
+    )
+    r_late1 = fire(
+        "PostToolUse",
+        1700000012.0,
+        stepIdx=2,
+        toolCall=tc2,
+        executionId="ex1",
+        error="",
+        result="late ok2",
+    )
+    tcs_late1 = [r for r in r_late1 if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs_late1), 1)
+    self.assertEqual(tcs_late1[0]["status"], "OK")
+
+    # Guard 1: after Turn 2 (also without executionId) stops, stale Turn-1 ex1 PostToolUse is suppressed.
+    fire("PreInvocation", 1700000020.0, lastUserInput="turn 2")
+    fire("PreToolUse", 1700000020.1, stepIdx=3, toolCall={"id": "cid-2b-t2", "name": "run_command"}, executionId="ex2")
+    self._append(
+        tf,
+        {
+            "step_index": 3,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:40Z",
+            "tool_call_id": "cid-2b-t2",
+            "content": "t2 ok",
+        },
+    )
+    fire(
+        "PostToolUse",
+        1700000020.2,
+        stepIdx=3,
+        toolCall={"id": "cid-2b-t2", "name": "run_command"},
+        executionId="ex2",
+        error="",
+        result="t2 ok",
+    )
+    fire("Stop", 1700000021.0)
+    r_stale = fire(
+        "PostToolUse",
+        1700000022.0,
+        stepIdx=4,
+        toolCall={"id": "cid-2b-stale", "name": "run_command"},
+        executionId="ex1",
+        error="stale boom",
+        result="",
+    )
+    self.assertEqual([r for r in r_stale if r["event_type"] == "TOOL_COMPLETED"], [])
+
+    # Guard 2: late Turn-1 ex1 arriving during active Turn 2 (without executionId) does not corrupt Turn 2.
+    env2, tf2, _ = self._make_env("r33_2b_active")
+    base2 = {
+        "conversationId": "conv-r33-2b-active",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf2),
+    }
+
+    def fire2(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(
+            ev, {**base2, **kw}, env=env2, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+      return out
+
+    fire2("PreInvocation", 1700000009.0, lastUserInput="t1")
+    r_t1_pre = fire2("PreToolUse", 1700000010.0, stepIdx=2, toolCall=tc1, executionId="ex1")
+    t1_trace = [r["trace_id"] for r in r_t1_pre if r["event_type"] == "TOOL_STARTING"][0]
+    fire2("Stop", 1700000011.0)
+    r_t2_inv = fire2("PreInvocation", 1700000020.0, lastUserInput="t2")
+    t2_trace = [r["trace_id"] for r in r_t2_inv if r["event_type"] == "INVOCATION_STARTING"][0]
+    r_t2_pre = fire2("PreToolUse", 1700000021.0, stepIdx=2, toolCall={"id": "cid-2b-2", "name": "run_command"})
+    t2_span = [r["span_id"] for r in r_t2_pre if r["event_type"] == "TOOL_STARTING"][0]
+    r_late_during_t2 = fire2(
+        "PostToolUse",
+        1700000021.5,
+        stepIdx=2,
+        toolCall=tc1,
+        executionId="ex1",
+        error="late t1 err",
+        result="",
+    )
+    for row in r_late_during_t2:
+      if row["event_type"] == "TOOL_COMPLETED":
+        self.assertNotEqual(row["span_id"], t2_span)
+        self.assertEqual(row["trace_id"], t1_trace)
+    r_t2_post = fire2(
+        "PostToolUse",
+        1700000022.0,
+        stepIdx=2,
+        toolCall={"id": "cid-2b-2", "name": "run_command"},
+        error="",
+        result="t2 ok",
+    )
+    t2_tcs = [r for r in r_t2_post if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual([(r["span_id"], r["trace_id"], r["status"]) for r in t2_tcs], [(t2_span, t2_trace, "OK")])
+
 
 if __name__ == "__main__":
   unittest.main()
