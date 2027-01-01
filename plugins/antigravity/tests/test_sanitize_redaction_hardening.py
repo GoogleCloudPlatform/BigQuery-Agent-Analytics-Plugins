@@ -3439,6 +3439,20 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             f"['--password=' T\"{secret}\", \"--host\", \"db\"]",
             f"['--password=' rt\"{secret}\", \"--host\", \"db\"]",
             f"['--password=' tr\"{secret}\", \"--host\", \"db\"]",
+            f"['--password=' if anon else \"{secret}\"]",
+            f"['--password=' env or \"{secret}\"]",
+            f"['--password=' f r \"{secret}\"]",
+            f"kubectl --from-literal='password=' f --host \"{secret}\"",
+            f"grep 'token=' -e pat + \"{secret}\"",
+            f"grep 'token=' -r -n f!{secret}Q --host db",
+            f"['--password=' a b f\"{secret}\"]",
+            f"['--password=' a b t\"{secret}\", \"--host\", \"db\"]",
+            f"['--password=' a b rt\"{secret}\", \"--host\", \"db\"]",
+            f"['--password=' f\t\"{secret}\"]",
+            f"['--password=' f \t\"{secret}\"]",
+            f"['--password=' f\n\"{secret}\"]",
+            f"['--password=' f\r\n\"{secret}\"]",
+            f"grep 'token=' f\necho \"{secret}\"",
         ):
             for payload in (
                 json.dumps({"cmd": body}),
@@ -3461,7 +3475,11 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
         for control in (
             json.dumps({"cmd": "grep 'token=' f file2"}),
             json.dumps({"cmd": "grep 'token=' f --host db"}),
+            json.dumps({"cmd": "grep 'token=' f\nnext"}),
+            json.dumps({"cmd": "grep 'token=' f\tfile2"}),
+            json.dumps({"cmd": "grep 'token=' f; echo done"}),
             json.dumps({"outer": json.dumps({"cmd": "grep 'token=' f file2"})}),
+            json.dumps({"outer": json.dumps({"cmd": "grep 'token=' f --host db"})}),
         ):
             for label, fn in (
                 ("RT", sanitize.redact_text),

@@ -21219,96 +21219,45 @@ def _is_sq_quoted_key_boundary(
     nxt = after + 1
   else:
     return False
-  while nxt < stop:
-    c = text[nxt]
-    if c in " \t":
-      nxt += 1
-    elif c == "\\":
-      after_bs = _backslash_run_end(text, nxt, stop)
-      bs_run = after_bs - nxt
-      if bs_run == 1 and after_bs < stop and text[after_bs] in "rnt":
-        nxt = after_bs + 1
+  while True:
+    while nxt < stop:
+      c = text[nxt]
+      if c in " \t":
+        nxt += 1
+      elif c == "\\":
+        after_bs = _backslash_run_end(text, nxt, stop)
+        bs_run = after_bs - nxt
+        if bs_run == 1 and after_bs < stop and text[after_bs] in "rnt":
+          nxt = after_bs + 1
+        else:
+          return (
+              after_bs < stop
+              and text[after_bs] == '"'
+              and _closes_enclosing_json_quote(
+                  text,
+                  nxt if bs_run % 2 == 1 else after_bs,
+                  anchor,
+                  stop,
+                  opened,
+                  memo,
+              )
+          )
       else:
-        return (
-            after_bs < stop
-            and text[after_bs] == '"'
-            and _closes_enclosing_json_quote(
-                text,
-                nxt if bs_run % 2 == 1 else after_bs,
-                anchor,
-                stop,
-                opened,
-                memo,
-            )
-        )
-    else:
-      break
-  if nxt >= stop:
-    return True
-  c = text[nxt]
-  if c == '"':
-    return _closes_enclosing_json_quote(text, nxt, anchor, stop, opened, memo)
-  m = _SQ_PLAIN_ARG_RE.match(text, nxt, stop)
-  if m is None:
-    return False
-  tok_end = m.end()
-  if tok_end >= stop:
-    return True
-  if text[tok_end] == ";":
-    return tok_end + 1 >= stop or text[tok_end + 1] in " \t"
-  if text[tok_end] in " \t":
-    after_sp = tok_end + 1
-    while after_sp < stop and text[after_sp] in " \t":
-      after_sp += 1
-    if after_sp >= stop:
+        break
+    if nxt >= stop:
       return True
-    nc = text[after_sp]
-    if nc == '"':
-      return _closes_enclosing_json_quote(
-          text, after_sp, anchor, stop, opened, memo
-      )
-    if nc == "\\":
-      after_bs = _backslash_run_end(text, after_sp, stop)
-      bs_run = after_bs - after_sp
-      if bs_run == 1 and after_bs < stop and text[after_bs] in "rnt":
-        return True
-      if after_bs < stop and text[after_bs] == '"':
-        return _closes_enclosing_json_quote(
-            text,
-            after_sp if bs_run % 2 == 1 else after_bs,
-            anchor,
-            stop,
-            opened,
-            memo,
-        )
+    if text[nxt] == '"':
+      return _closes_enclosing_json_quote(text, nxt, anchor, stop, opened, memo)
+    m = _SQ_PLAIN_ARG_RE.match(text, nxt, stop)
+    if m is None:
       return False
-    m2 = _SQ_PLAIN_ARG_RE.match(text, after_sp, stop)
-    if m2 is None:
+    nxt = m.end()
+    if nxt >= stop:
+      return True
+    if text[nxt] == ";":
+      return nxt + 1 >= stop or text[nxt + 1] in " \t"
+    if text[nxt] not in " \t\"\\":
       return False
-    tok_end = m2.end()
-    if tok_end >= stop or text[tok_end] in " \t":
-      return True
-    if text[tok_end] == ";":
-      return tok_end + 1 >= stop or text[tok_end + 1] in " \t"
-  if text[tok_end] == '"':
-    return _closes_enclosing_json_quote(
-        text, tok_end, anchor, stop, opened, memo
-    )
-  if text[tok_end] == "\\":
-    after_bs = _backslash_run_end(text, tok_end, stop)
-    bs_run = after_bs - tok_end
-    if bs_run == 1 and after_bs < stop and text[after_bs] in "rnt":
-      return True
-    if after_bs < stop and text[after_bs] == '"':
-      return _closes_enclosing_json_quote(
-          text,
-          tok_end if bs_run % 2 == 1 else after_bs,
-          anchor,
-          stop,
-          opened,
-          memo,
-      )
-  return False
 
 
 def _find_quote_outside_prior(
