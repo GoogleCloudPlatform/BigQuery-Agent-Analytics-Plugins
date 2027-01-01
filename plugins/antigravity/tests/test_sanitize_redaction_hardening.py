@@ -3065,6 +3065,428 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                     self.assertEqual(got, control)
                     self.assertEqual(fn(got), got)
 
+    def test_established_credential_punct_continuation_and_stray_quote_controls(
+        self,
+    ) -> None:
+        # Punctuation-starting adjacent continuations after an established
+        # credential must stay masked across quoting styles, JSON wrapping,
+        # and all three redaction surfaces.
+        for text, secret in (
+            (
+                '["curl", "--cookie", "lang=en""; sessionid=DemoSession42; '
+                'csrftoken=" + csrf, url]',
+                "DemoSession42",
+            ),
+            (
+                "['curl', '--cookie', 'lang=en''; sessionid=DemoSession42; "
+                "csrftoken=' + csrf, url]",
+                "DemoSession42",
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            '["curl", "--cookie", "lang=en""; '
+                            'sessionid=DemoSession42; csrftoken=" + csrf, url]'
+                        )
+                    }
+                ),
+                "DemoSession42",
+            ),
+            (
+                json.dumps(
+                    {
+                        "outer": json.dumps(
+                            {
+                                "cmd": (
+                                    '["curl", "--cookie", "lang=en""; '
+                                    'sessionid=DemoSession42; csrftoken=" + '
+                                    "csrf, url]"
+                                )
+                            }
+                        )
+                    }
+                ),
+                "DemoSession42",
+            ),
+            (
+                '["curl", "--cookie", "lang=en""; sessionid=DemoSession42; '
+                'csrftoken=" + csrf, "unclosed',
+                "DemoSession42",
+            ),
+            (
+                '["cmd", "--credentials", "user=alice"", role=SuperSec42, '
+                'csrftoken=" + tok, url]',
+                "SuperSec42",
+            ),
+            (
+                '["cmd", "--credentials", "user=alice"", DemoVal42; '
+                'password=" + pw, url]',
+                "DemoVal42",
+            ),
+            (
+                "['cmd', '--credentials', 'user=alice'', DemoVal42, "
+                "csrftoken=' + tok, url]",
+                "DemoVal42",
+            ),
+            (
+                json.dumps(
+                    {
+                        "c": (
+                            '["cmd", "--credentials", "user=alice"", '
+                            'DemoVal42, csrftoken=" + tok, url]'
+                        )
+                    }
+                ),
+                "DemoVal42",
+            ),
+            (
+                '["cmd", "--credentials", "user=alice""&& DemoVal42; '
+                'password=" + pw, url]',
+                "DemoVal42",
+            ),
+            (
+                '["cmd", "--credentials", "user=alice""|| DemoVal42; '
+                'password=" + pw, url]',
+                "DemoVal42",
+            ),
+            (
+                '["cmd", "--credentials", "user=alice""| DemoVal42; '
+                'password=" + pw, url]',
+                "DemoVal42",
+            ),
+        ):
+            for label, fn in self._surfaces():
+                with self.subTest(surface=label, text=text[:64]):
+                    got = fn(text)
+                    self.assertNotIn(secret, got)
+                    self.assertEqual(fn(got), got)
+                    if label == "RT" and text.startswith("{"):
+                        json.loads(got)
+            row = sanitize.sanitize_value({"cmd": text})
+            self.assertNotIn(secret, row["cmd"])
+
+        # Stray quotes before separate quoted arguments, assignments, or shell
+        # commands must still terminate the prior credential cleanly.
+        for text, secret, keep in (
+            (
+                '["--password", "x"", "--clientSecret", "Zz9SecretToken42"]',
+                "Zz9SecretToken42",
+                (),
+            ),
+            (
+                '["--password", "x"", "--clientSecret", "Zz9SecretToken42", "unclosed',
+                "Zz9SecretToken42",
+                (),
+            ),
+            (
+                '["--password", "x"", token="Zz9SecretToken42"]',
+                "Zz9SecretToken42",
+                (),
+            ),
+            (
+                '["--password", "x""; password="Zz9SecretToken42"]',
+                "Zz9SecretToken42",
+                (),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            '["--password", "part1"    ","--token", '
+                            '"Zz9SecretToken42"]'
+                        )
+                    }
+                ),
+                "Zz9SecretToken42",
+                (),
+            ),
+            (
+                '["--password", "user=alice" "" \'\'\'&& "--token", "Zz9SecretToken42"]',
+                "Zz9SecretToken42",
+                (),
+            ),
+            # Valid non-flag-first comma-prefixed continuations with trailing key=.
+            (
+                '["--password", "part1"", Zz9SecretToken42 token=", 123]',
+                "Zz9SecretToken42",
+                (),
+            ),
+            (
+                "['--password', 'part1'', Zz9SecretToken42 token=', 123]",
+                "Zz9SecretToken42",
+                (),
+            ),
+            (
+                json.dumps(
+                    {"cmd": '["--password", "part1"", Zz9SecretToken42 token=", 123]'}
+                ),
+                "Zz9SecretToken42",
+                (),
+            ),
+            (
+                '["--password", "part1"", Zz9SecretToken42 token=" && echo KeepSafeVal88',
+                "Zz9SecretToken42",
+                ("KeepSafeVal88",),
+            ),
+            (
+                "['--password', 'part1'', Zz9SecretToken42 token=' && echo KeepSafeVal88",
+                "Zz9SecretToken42",
+                ("KeepSafeVal88",),
+            ),
+            # Flag-first empty-pair step-through and whitespace-separated stray
+            # quotes must preserve the short flag and mask subsequent secrets.
+            (
+                "['--password', '-p'''' tool --token='&Zz9SecretToken42' && echo KeepSafeVal88]",
+                "Zz9SecretToken42",
+                ("'-p'", "KeepSafeVal88"),
+            ),
+            (
+                '["--password", "-p"""" tool --token="&Zz9SecretToken42" && echo KeepSafeVal88]',
+                "Zz9SecretToken42",
+                ('"-p"', "KeepSafeVal88"),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            "['--password', '-p'''' tool "
+                            "--token='&Zz9SecretToken42' && echo KeepSafeVal88]"
+                        )
+                    }
+                ),
+                "Zz9SecretToken42",
+                ("'-p'", "KeepSafeVal88"),
+            ),
+            (
+                "['--password', '-p''' ', '--token', 'Zz9SecretToken42']",
+                "Zz9SecretToken42",
+                ("'-p'",),
+            ),
+            (
+                '["--password", "-p""" ", "--token", "Zz9SecretToken42"]',
+                "Zz9SecretToken42",
+                ('"-p"',),
+            ),
+            (
+                json.dumps(
+                    {"cmd": "['--password', '-p''' ', '--token', 'Zz9SecretToken42']"}
+                ),
+                "Zz9SecretToken42",
+                ("'-p'",),
+            ),
+            (
+                "['--password', '-p' ', '--token', 'Zz9SecretToken42']",
+                "Zz9SecretToken42",
+                ("'-p'",),
+            ),
+            (
+                '["--password", "-p" ", "--token", "Zz9SecretToken42"]',
+                "Zz9SecretToken42",
+                ('"-p"',),
+            ),
+            (
+                "['--password', '-p'\n', '--token', 'Zz9SecretToken42']",
+                "Zz9SecretToken42",
+                ("'-p'",),
+            ),
+            (
+                "['--password', '-p' '; --token='&Zz9SecretToken42' && echo KeepSafeVal88]",
+                "Zz9SecretToken42",
+                ("'-p'", "KeepSafeVal88"),
+            ),
+            (
+                "['--password', '-p' ', Zz9SecretToken42', 'KeepSafeVal88']",
+                "Zz9SecretToken42",
+                ("KeepSafeVal88",),
+            ),
+            (
+                '["--password", "-p""", KeepSafeVal88"]',
+                None,
+                ('"-p"', "KeepSafeVal88"),
+            ),
+            (
+                '["--password", "-p"\'\'\' tool --token="Zz9SecretToken42" && echo KeepSafeVal88]',
+                "Zz9SecretToken42",
+                ('"-p"', "KeepSafeVal88"),
+            ),
+        ):
+            for label, fn in self._surfaces():
+                with self.subTest(surface=label, stray=text[:64]):
+                    got = fn(text)
+                    if secret is not None:
+                        self.assertNotIn(secret, got)
+                    for tok in keep:
+                        self.assertIn(tok, got)
+                    self.assertEqual(fn(got), got)
+
+    def test_escaped_sq_empty_glue_and_sq_key_allowlist_regressions(self) -> None:
+        secret = "Zz9SecretToken42"
+        # Escaped single-quote list-chunk continuations across post-string
+        # delimiter starters and glued suffixes.
+        for ch in ("&", ")", ",", ".", ";", ">", "]", "\\", "|", "}", " ", '"'):
+            payload = (
+                f"'[\\'--password\\', \\'-p\\'\\'\\'\\'{ch}{secret}\\', "
+                "\\'KeepSafeVal88\\']'"
+            )
+            for label, fn in self._surfaces():
+                with self.subTest(surface=label, ch=ch):
+                    got = fn(payload)
+                    self.assertNotIn(secret, got)
+                    self.assertIn("KeepSafeVal88", got)
+                    self.assertEqual(fn(got), got)
+            row = sanitize.sanitize_value({"cmd": payload})
+            self.assertNotIn(secret, row["cmd"])
+            self.assertIn("KeepSafeVal88", row["cmd"])
+
+        for text, keep_tokens in (
+            (
+                r"'[\'--password\', \'-p\' \' a!\'\'Zz9SecretToken42\', \'KeepSafeVal88\']'",
+                ("KeepSafeVal88",),
+            ),
+            (
+                r"'[\'--password\', \'-p\'\'\'\'&, \'--token\', \'Zz9SecretToken42\']'",
+                (),
+            ),
+            # Empty same-quote literals with glued suffixes after short flags.
+            (
+                '["--api-key", "-p" " safe""x, "--clientSecret", "Zz9SecretToken42"]',
+                ('"-p"',),
+            ),
+            (
+                '["--api-key", "-p" " safe"""x, "--clientSecret", "Zz9SecretToken42"]',
+                ('"-p"',),
+            ),
+            (
+                '["--api-key", "-p" " safe""""x, "--clientSecret", "Zz9SecretToken42"]',
+                ('"-p"',),
+            ),
+            (
+                '["--api-key", "-p" " safe"""""x, "--clientSecret", "Zz9SecretToken42"]',
+                ('"-p"',),
+            ),
+            (
+                '["--api-key", "-p"""x, "--clientSecret", "Zz9SecretToken42"]',
+                ('"-p"',),
+            ),
+            (
+                "['--api-key', '-p' ' safe'''x, '--clientSecret', 'Zz9SecretToken42']",
+                ("'-p'",),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            '["--api-key", "-p" " safe"""""x, '
+                            '"--clientSecret", "Zz9SecretToken42"]'
+                        )
+                    }
+                ),
+                (r'\"-p\"',),
+            ),
+            (
+                json.dumps(
+                    {
+                        "outer": json.dumps(
+                            {
+                                "cmd": (
+                                    '["--api-key", "-p" " safe"""""x, '
+                                    '"--clientSecret", "Zz9SecretToken42"]'
+                                )
+                            }
+                        )
+                    }
+                ),
+                (r'\\\"-p\\\"',),
+            ),
+            (
+                '["--api-key", "-p" " part1"""Zz9SecretToken42", "KeepSafeVal88"]',
+                ("KeepSafeVal88",),
+            ),
+        ):
+            for label, fn in self._surfaces():
+                with self.subTest(surface=label, text=text[:64]):
+                    got = fn(text)
+                    self.assertNotIn(secret, got)
+                    self.assertEqual(fn(got), got)
+                    for tok in keep_tokens:
+                        self.assertIn(tok, got)
+                    if label == "RT" and text.startswith("{"):
+                        json.loads(got)
+            row = sanitize.sanitize_value({"cmd": text})
+            self.assertNotIn(secret, row["cmd"])
+            for tok in keep_tokens:
+                self.assertIn(tok, row["cmd"])
+
+        # Expression operators, non-whitespace-delimited tokens, and prefixed
+        # quoted literals after single-quoted keys inside JSON strings must
+        # fail closed rather than stop redaction.
+        for body in (
+            f"['--password=' + \"{secret}\"]",
+            f"['--password=' % \"{secret}\"]",
+            f"['--password=' , \"{secret}\"]",
+            f"['--password=' (\"{secret}\")]",
+            f"['--password=' = \"{secret}\"]",
+            f"grep 'token=' f!{secret}Q --host db",
+            f"grep 'token=' f&{secret} --host db",
+            f"['--password=' ff\"{secret}\"]",
+            f"['--password=' $var\"{secret}\"]",
+            f"['--password=' f \"{secret}\"]",
+            f"['--password=' f $\"{secret}\"]",
+            f"['--password=' f b\"{secret}\"]",
+            f"['--password=' f r\"{secret}\"]",
+            f"['--password=' t\"{secret}\", \"--host\", \"db\"]",
+            f"['--password=' T\"{secret}\", \"--host\", \"db\"]",
+            f"['--password=' rt\"{secret}\", \"--host\", \"db\"]",
+            f"['--password=' tr\"{secret}\", \"--host\", \"db\"]",
+        ):
+            for payload in (
+                json.dumps({"cmd": body}),
+                json.dumps({"outer": json.dumps({"cmd": body})}),
+            ):
+                for label, fn in (
+                    ("RT", sanitize.redact_text),
+                    ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+                ):
+                    with self.subTest(surface=label, body=body[:48]):
+                        got = fn(payload)
+                        self.assertNotIn(secret, got)
+                        self.assertEqual(fn(got), got)
+                        if label == "RT":
+                            json.loads(got)
+                row = sanitize.sanitize_value({"cmd": payload})
+                self.assertNotIn(secret, row["cmd"])
+
+        # Plain multi-token controls after single-quoted keys stay intact.
+        for control in (
+            json.dumps({"cmd": "grep 'token=' f file2"}),
+            json.dumps({"cmd": "grep 'token=' f --host db"}),
+            json.dumps({"outer": json.dumps({"cmd": "grep 'token=' f file2"})}),
+        ):
+            for label, fn in (
+                ("RT", sanitize.redact_text),
+                ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+            ):
+                with self.subTest(surface=label, control=control):
+                    got = fn(control)
+                    self.assertEqual(got, control)
+                    self.assertEqual(fn(got), got)
+
+        # Standalone multiline diagnostic redaction must re-scan after line
+        # break normalization so pass 1 masks and pass 2 stays idempotent.
+        for nl in ("\n", "\r\n"):
+            multiline_payload = (
+                f"['--api-key', '--other'[\\' \\{nl}\"{secret}\"'''']"
+            )
+            for label, fn in (
+                ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+                ("ST", self._standalone),
+            ):
+                with self.subTest(surface=label, nl=repr(nl)):
+                    got = fn(multiline_payload)
+                    self.assertNotIn(secret, got)
+                    self.assertEqual(fn(got), got)
+
 
 if __name__ == "__main__":
     unittest.main()
