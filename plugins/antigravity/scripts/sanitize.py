@@ -22094,6 +22094,7 @@ def _collect_short_flag_spans(
       )
       line.blocks_cmd = line.is_value and (
           not line.after_phrase
+          or line.value_flag_re is not _ANY_FLAG_RE
           or _NAME_VALUE_FLAG_RE.fullmatch(word) is not None
       )
       return

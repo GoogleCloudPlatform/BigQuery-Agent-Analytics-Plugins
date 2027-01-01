@@ -30092,6 +30092,38 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"docker run --rm --entrypoint=mysqladmin mysql:8 --where :1 -p{red}",
         ),
         (
+            "sshpass -P prompt. -d 3 -p S3cr3tPW9 ssh user@host",
+            f"sshpass -P prompt. -d 3 -p {red} ssh user@host",
+        ),
+        (
+            "sshpass -f /etc/pw. -P assword -p S3cr3tPW9 ssh user@host",
+            f"sshpass -f /etc/pw. -P assword -p {red} ssh user@host",
+        ),
+        (
+            "Check mysql -u root -pS3cr3t1. Next docker run -e APP_HOST=db.local. -v /a:/b curlimages/curl:8 -u bob:S3cr3t2 https://x",
+            f"Check mysql -u root -p{red} Next docker run -e APP_HOST=db.local. -v /a:/b curlimages/curl:8 -u bob:{red} https://x",
+        ),
+        (
+            "Check mysql -u root -pS3cr3t1. Next podman run -e APP=x. -v /a:/b curlimages/curl:8 -u bob:S3cr3t2 https://x",
+            f"Check mysql -u root -p{red} Next podman run -e APP=x. -v /a:/b curlimages/curl:8 -u bob:{red} https://x",
+        ),
+        (
+            "Check mysql -u root -pS3cr3t1. Next docker run -l v=1. --platform linux/amd64 curlimages/curl:8 -u bob:S3cr3t2 https://x",
+            f"Check mysql -u root -p{red} Next docker run -l v=1. --platform linux/amd64 curlimages/curl:8 -u bob:{red} https://x",
+        ),
+        (
+            "docker run --entrypoint=mysql --label v=1. --platform linux/amd64 --entrypoint=curl alpine -u bob:S3cr3tPW9 https://x",
+            f"docker run --entrypoint=mysql --label v=1. --platform linux/amd64 --entrypoint=curl alpine -u bob:{red} https://x",
+        ),
+        (
+            "docker run --entrypoint=mysql --label v=1. --platform linux/amd64 --entrypoint=env alpine mkdir -p /data",
+            "docker run --entrypoint=mysql --label v=1. --platform linux/amd64 --entrypoint=env alpine mkdir -p /data",
+        ),
+        (
+            "mysql -u root -pS3cr3t0. sshpass -p S3cr3t1 ssh -F /etc/ssh/cfg. -o StrictHostKeyChecking=no -p 2222 host",
+            f"mysql -u root -p{red} sshpass -p {red} ssh -F /etc/ssh/cfg. -o StrictHostKeyChecking=no -p 2222 host",
+        ),
+        (
             "docker run --entrypoint=mysql --entrypoint curl alpine -u bob:SECRET_1 https://x",
             f"docker run --entrypoint=mysql --entrypoint curl alpine -u bob:{red} https://x",
         ),
