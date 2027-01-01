@@ -1471,10 +1471,51 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 with self.subTest(surface=label, text=text):
                     got = fn(text)
                     self.assertNotIn(secret, got)
-                    if "MyKey99" not in text:
-                        self.assertEqual(fn(got), got)
+                    self.assertEqual(fn(got), got)
             row = sanitize.sanitize_value({"cmd": text})
             self.assertNotIn(secret, row["cmd"])
+        # Glued-suffix Base64 embedded assignments must mask without leaking or
+        # losing Pass-2 idempotency across RT, RD, ST, and stored rows.
+        for text, secret, keep in (
+            (
+                "tool --password abc_token='ab+cde0='SecretSuffix99 KeepSafeVal88",
+                "SecretSuffix99",
+                "KeepSafeVal88",
+            ),
+            (
+                "tool --password abc_token='ab+Zz9SecretToken42='xy",
+                "Zz9SecretToken42",
+                "",
+            ),
+            (
+                "tool --password abc_token='ab$MyKey99='xy KeepSafeVal88",
+                "MyKey99",
+                "",
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            'tool --password abc_token="ab+Zz9SecretToken42="MyKey99 '
+                            "KeepSafeVal88"
+                        )
+                    }
+                ),
+                "Zz9SecretToken42",
+                "",
+            ),
+        ):
+            for label, fn in self._surfaces():
+                with self.subTest(surface=label, text=text):
+                    got = fn(text)
+                    self.assertNotIn(secret, got)
+                    self.assertEqual(fn(got), got)
+                    if keep:
+                        self.assertIn(keep, got)
+            row = sanitize.sanitize_value({"cmd": text})
+            self.assertNotIn(secret, row["cmd"])
+            if keep:
+                self.assertIn(keep, row["cmd"])
         # Standalone parity for pipe-tailed digit-bearing sensitive key.
         st_v2 = self._standalone(
             "tool --password abc_token='a/v2_password='my|Zz9SecretToken42"
@@ -2097,12 +2138,52 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                     row = sanitize.sanitize_value({"cmd": payload})
                     self.assertNotIn("Zz9SecretToken42", row["cmd"])
 
+        # Comma/closing-punct followed by whitespace, even-backslash \\n, or
+        # non-enclosing escaped quotes across JSON depths 1-3 must redact.
+        esc_inner = 'kubectl --from-literal=\'password=\'}" ,"x":"Zz9SecretToken42"'
+        esc_inner_compact = 'kubectl --from-literal=\'password=\'}","x":"Zz9SecretToken42"'
+        for payload in (
+            json.dumps({"cmd": "kubectl --from-literal='password=',\tZz9SecretToken42"}),
+            json.dumps({"cmd": "kubectl --from-literal='password=', Zz9SecretToken42"}),
+            json.dumps(
+                {
+                    "outer": json.dumps(
+                        {"cmd": "kubectl --from-literal='password=', Zz9SecretToken42"}
+                    )
+                }
+            ),
+            json.dumps({"cmd": "kubectl --from-literal='password=',\\\\nZz9SecretToken42"}),
+            json.dumps({"cmd": "kubectl --from-literal='password=']\\\\nZz9SecretToken42"}),
+            json.dumps({"cmd": esc_inner}),
+            json.dumps({"cmd": esc_inner_compact}),
+            json.dumps({"outer": json.dumps({"cmd": esc_inner_compact})}),
+            json.dumps(
+                {
+                    "a": json.dumps(
+                        {"outer": json.dumps({"cmd": esc_inner_compact})}
+                    )
+                }
+            ),
+            'echo \\"x; ' + json.dumps({"cmd": esc_inner_compact}),
+        ):
+            for label, fn in (
+                ("RT", sanitize.redact_text),
+                ("RD", lambda t: sanitize.redact_diagnostic(t, 0)),
+            ):
+                with self.subTest(surface=label, payload=payload[:64]):
+                    got = fn(payload)
+                    self.assertNotIn("Zz9SecretToken42", got)
+                    self.assertEqual(fn(got), got)
+            row = sanitize.sanitize_value({"cmd": payload})
+            self.assertNotIn("Zz9SecretToken42", row["cmd"])
+
         # Genuine JSON/shell closing delimiters after single-quoted keys stay intact.
         for payload in (
             json.dumps({"cmd": "grep 'token=' f"}),
             json.dumps({"cmd": "['token=', 'other']"}),
             json.dumps({"cmd": "['token=']"}),
             json.dumps({"outer": json.dumps({"cmd": "['token=']"})}),
+            json.dumps({"outer": json.dumps({"cmd": "['token=',]"})}),
             json.dumps({"outer": json.dumps({"cmd": "['token=']"}), "k": 1}),
             json.dumps(
                 {"outer": json.dumps({"inner": json.dumps({"cmd": "['token=']"})})}
@@ -2433,6 +2514,213 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 ),
                 ("KeepSafeVal88",),
             ),
+            # Adjacent string-literal continuations with padded Base64, colons,
+            # dashes, punctuation, mixed quotes, multiline, and JSON depths 1-2.
+            (
+                '["--credentials", "user=alice" " password=" "Zz9SecretToken42=", "--host", "db"]',
+                ("--host", "db"),
+            ),
+            (
+                '["--credentials", "user=alice" " password=" "Zz9SecretToken42==", "--host", "db"]',
+                ("--host", "db"),
+            ),
+            (
+                '["--credentials", "user=alice" " password:" ":Zz9SecretToken42", "--host", "db"]',
+                ("--host", "db"),
+            ),
+            (
+                '["--credentials", "user=alice" " password=" "--Zz9SecretToken42", "--host", "db"]',
+                ("--host", "db"),
+            ),
+            (
+                '["--credentials", "user=alice" " password=" "Zz9SecretToken42="]',
+                (),
+            ),
+            (
+                '["--credentials", "user=alice" " password=""Zz9SecretToken42=", "--host", "db"]',
+                ("--host", "db"),
+            ),
+            (
+                '["--credentials", "user=alice" " password="";Zz9SecretToken42", "--host", "db"]',
+                ("--host", "db"),
+            ),
+            (
+                '["--credentials", "user=alice" " password="",Zz9SecretToken42", "--host", "db"]',
+                ("--host", "db"),
+            ),
+            (
+                "['--credentials', 'user=alice' ' password=''Zz9SecretToken42=', '--host', 'db']",
+                ("--host", "db"),
+            ),
+            (
+                '["--credentials", "user=alice" " password="\'Zz9SecretToken42=\', "--host", "db"]',
+                ("--host", "db"),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            '["--credentials", "user=alice" " password=" '
+                            '"Zz9SecretToken42=", "--host", "db"]'
+                        )
+                    }
+                ),
+                ("--host", "db"),
+            ),
+            (
+                json.dumps(
+                    {
+                        "outer": json.dumps(
+                            {
+                                "cmd": (
+                                    '["--credentials", "user=alice" " password=" '
+                                    '"Zz9SecretToken42=", "--host", "db"]'
+                                )
+                            }
+                        )
+                    }
+                ),
+                ("--host", "db"),
+            ),
+            # Punctuation-prefixed and repeated adjacent empty-quote continuations
+            # (odd, even, cross-quote, 7-quote, and trailing empty before comma).
+            (
+                '["--credentials","part1"""!Zz9SecretToken42", "KeepSafeVal88"]',
+                ("KeepSafeVal88",),
+            ),
+            (
+                '["--credentials","part1"""$Zz9SecretToken42", "KeepSafeVal88"]',
+                ("KeepSafeVal88",),
+            ),
+            (
+                '["--credentials","part1"""(Zz9SecretToken42", "KeepSafeVal88"]',
+                ("KeepSafeVal88",),
+            ),
+            (
+                '["--credentials","part1"""?Zz9SecretToken42", "KeepSafeVal88"]',
+                ("KeepSafeVal88",),
+            ),
+            (
+                '["--credentials","part1"""""Zz9SecretToken42", "KeepSafeVal88"]',
+                ("KeepSafeVal88",),
+            ),
+            (
+                "['--credentials','part1'''''Zz9SecretToken42', 'KeepSafeVal88']",
+                ("KeepSafeVal88",),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": '["--credentials","part1"""""Zz9SecretToken42", "KeepSafeVal88"]'
+                    },
+                    separators=(",", ":"),
+                ),
+                ("KeepSafeVal88",),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": '["--credentials","part1"""""!Zz9SecretToken42", "KeepSafeVal88"]'
+                    },
+                    indent=2,
+                ),
+                ("KeepSafeVal88",),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token=""", "KeepSafeVal88"]',
+                ("KeepSafeVal88",),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token=""""", "KeepSafeVal88"]',
+                ("KeepSafeVal88",),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token=""""Zz9SecretToken42", "KeepSafeVal88"]',
+                ("KeepSafeVal88",),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token="\'\'"Zz9SecretToken42", "KeepSafeVal88"]',
+                ("KeepSafeVal88",),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token="""""""Zz9SecretToken42", "KeepSafeVal88"]',
+                ("KeepSafeVal88",),
+            ),
+            # Unquoted trailing args (scalars, negatives, kwargs, identifiers,
+            # containers, comments), shell operators, glued suffix, and same-quote
+            # comma-prefixed third chunks.
+            (
+                '["--password", "-p" " Zz9SecretToken42 token=", 123]',
+                ("123",),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token=", -1]',
+                ("-1",),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token=", true]',
+                ("true",),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token=", null]',
+                ("null",),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token=", {"k": 1}]',
+                ('{"k": 1}',),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token=", ["x"]]',
+                ('["x"]',),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token=", (1, 2)]',
+                ("(1, 2)",),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token=", timeout=30]',
+                ("timeout=30",),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token=", keep_arg]',
+                ("keep_arg",),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token=", # comment\n]',
+                ("# comment",),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": '["--password", "-p" " Zz9SecretToken42 token=", # comment\n]'
+                    }
+                ),
+                ("# comment",),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token="] && echo KeepSafeVal88',
+                ("KeepSafeVal88",),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token="]; echo KeepSafeVal88',
+                ("KeepSafeVal88",),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token="] | grep KeepSafeVal88',
+                ("KeepSafeVal88",),
+            ),
+            (
+                '["--password", "part1" " Zz9SecretToken42 token="_ "k"]',
+                (),
+            ),
+            (
+                '["--password", "part1" " Zz9SecretToken42 token=" ", KeepSafeVal88"]',
+                (),
+            ),
+            (
+                '["--password", "-p" " Zz9SecretToken42 token=" ", KeepSafeVal88"]',
+                (),
+            ),
         ):
             for label, fn in self._surfaces():
                 with self.subTest(surface=label, text=text[:64]):
@@ -2445,6 +2733,29 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             self.assertNotIn("Zz9SecretToken42", row["cmd"])
             for tok in keep_tokens:
                 self.assertIn(tok, row["cmd"])
+
+        # Stray-quote controls after unquoted scalar/ident/comment/empty-quote
+        # command tails must still preserve trailing commands and short flags.
+        for text, keep_tokens in (
+            (
+                "['--password', '-p'' tool --token=', 123' && echo KeepSafeVal88",
+                ("'-p'", "KeepSafeVal88"),
+            ),
+            (
+                "['--password', '-p'' tool --token=', #secret' && echo KeepSafeVal88",
+                ("'-p'", "KeepSafeVal88"),
+            ),
+            (
+                "['--password', '-p' ' tool --token=''' && echo KeepSafeVal88",
+                ("'-p'", "KeepSafeVal88"),
+            ),
+        ):
+            for label, fn in self._surfaces():
+                with self.subTest(surface=label, stray=text):
+                    got = fn(text)
+                    self.assertEqual(fn(got), got)
+                    for tok in keep_tokens:
+                        self.assertIn(tok, got)
 
     def test_safe_telemetry_key_mixed_case_plain_norm_parity(self) -> None:
         self.assertTrue(sanitize._is_safe_telemetry_key("max-TOkens"))
