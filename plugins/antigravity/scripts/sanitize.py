@@ -21731,6 +21731,7 @@ _P_PASSWORD_FLAG_RES = (
     _LOGIN_PASSWORD_FLAG_RE,
     _SHORT_PASSWORD_FLAGS["sshpass"],
 )
+_CLI_IMAGE_WANTS = frozenset(("image", "entrypoint_target", "overridden_image"))
 # Flags whose value is the next word, so that word is no command: a user or a
 # host after `sudo` and the like, and any value of docker, ssh, and sshpass.
 _NAME_VALUE_FLAG = (
@@ -21821,10 +21822,10 @@ class _CliString:
     self.in_args = False  # A command whose arguments are no commands.
     self.args_only = False  # No later word is a command, not even in prose.
     self.saw_flag = False  # If so, the end of a phrase leaves that as it is.
+    self.after_phrase = False  # A phrase or ssh target ended; next CLI may use a path.
     # What the next word is after docker or ssh: a "subcommand", an "image", an
-    # "entrypoint", an "entrypoint_target", or a "target" (a host or a
-    # container). With a "port", flags before that word may take one, as ssh is
-    # then an argument, but sshpass may run it.
+    # "entrypoint", an "entrypoint_target", an "overridden_image", a "target"
+    # (a host or a container), or a "port" / "ssh_target" (ssh under sshpass).
     self.want = ""
 
   def take_args(self) -> None:
@@ -21892,7 +21893,13 @@ def _collect_short_flag_spans(
       line.add_flag(ep_flag_re)
       line.want = "entrypoint_target"
     else:
-      line.want = "image"
+      line.want = "overridden_image"
+
+  def _note_phrase_end(line: _CliString) -> None:
+    if line.flags:
+      line.after_phrase = True
+      if line.value_flag_re is _ANY_FLAG_RE:
+        line.value_flag_re = _NAME_VALUE_FLAG_RE
 
   def _end_word(end: int) -> None:
     line = strings[-1]
@@ -21904,6 +21911,9 @@ def _collect_short_flag_spans(
     if parts and parts[0][0] == start:
       _, first_end, quote = parts[0]
     word = text[start:end].strip("\\\"'")
+    ends_phrase = word[-1:] in (",", ".", ":") and (
+        word[-2:-1].isalnum() or word[:-1].endswith(REDACTED)
+    )
     pending, line.pending = line.pending, None
     if pending is not None:
       # mysql asks for the password when a space comes after `-p`, so a flag
@@ -21919,7 +21929,7 @@ def _collect_short_flag_spans(
         is_p_flag = pending in _P_PASSWORD_FLAG_RES
         if is_p_flag and line.want == "port":
           is_port = _is_ascii_digits(word)
-          line.want = ""
+          line.want = "ssh_target"
         elif (
             is_p_flag
             and line.flags
@@ -21930,15 +21940,14 @@ def _collect_short_flag_spans(
         else:  # `docker run -p 80:80`
           is_port = (
               is_p_flag
-              and (
-                  dashes == "-"
-                  or line.want in ("image", "entrypoint_target")
-              )
+              and (dashes == "-" or line.want in _CLI_IMAGE_WANTS)
               and _CLI_PORTS_RE.fullmatch(word) is not None
           )
         if not is_port:
           _mask(pending, start, end, parts)
         line.is_value = False
+        if ends_phrase:
+          _note_phrase_end(line)
         return
     is_flag = False
     # A word may fit the flags of two clients (`-puser` is `-p -u ser` for
@@ -21963,8 +21972,9 @@ def _collect_short_flag_spans(
     if is_flag:
       line.args_only = line.saw_flag = True
       line.is_value = False
+      if ends_phrase:
+        _note_phrase_end(line)
       return
-    ends_phrase = word[-1:] in (",", ".", ":") and word[-2:-1].isalnum()
     if (
         word.lower() in ("and", "or", "then")
         or (not line.is_value and _CLI_JSON_SIGN_RE.match(word))
@@ -21975,12 +21985,14 @@ def _collect_short_flag_spans(
       line.new_command()
     elif ends_phrase and not line.is_value and not line.saw_flag:
       line.args_only = False
+    if ends_phrase:
+      _note_phrase_end(line)
     if word == "--":
       line.args_only = line.is_value = False  # `kubectl exec x -- mysql`
       return
     if (
         not line.is_value
-        and line.want in ("image", "entrypoint_target")
+        and line.want in _CLI_IMAGE_WANTS
         and word == "--entrypoint"
     ):
       line.args_only = line.saw_flag = True
@@ -21988,7 +22000,7 @@ def _collect_short_flag_spans(
       return
     if (
         not line.is_value
-        and line.want in ("image", "entrypoint_target")
+        and line.want in _CLI_IMAGE_WANTS
         and word.startswith("--entrypoint=")
     ):
       line.args_only = line.saw_flag = True
@@ -22028,23 +22040,26 @@ def _collect_short_flag_spans(
         else:
           line.take_args()
         return
+    if want in ("port", "ssh_target"):
+      _note_phrase_end(line)
     if want == "target":
       return
     if want == "entrypoint":
       _apply_entrypoint(line, word)
       return
-    if want in ("image", "entrypoint_target"):
+    if want in _CLI_IMAGE_WANTS:
       image_leaf = word.partition("@")[0].rsplit("/", 1)[-1].partition(":")[0]
       name_m = _CLI_NAME_RE.fullmatch(image_leaf)
     else:
       name_m = _CLI_NAME_RE.fullmatch(word)
     name = name_m.group("name").removesuffix(".exe") if name_m else ""
     flag_re = _SHORT_PASSWORD_FLAGS.get(name)
-    if want in ("image", "entrypoint_target"):
+    if want in _CLI_IMAGE_WANTS:
       if want == "entrypoint_target":
         line.take_args()
       if flag_re is not None:
-        line.take_args()
+        if want != "overridden_image":
+          line.take_args()
         line.add_flag(flag_re)
       return
     if not line.in_args:
@@ -22053,8 +22068,13 @@ def _collect_short_flag_spans(
       return
     if line.in_args:
       # Only prose has a command here (`Use ssh to run mysql -pPW`).
-      if name_m.group(1) and not name_m.group(1).endswith(("bin/", "bin\\")):
+      if (
+          not line.after_phrase
+          and name_m.group(1)
+          and not name_m.group(1).endswith(("bin/", "bin\\"))
+      ):
         return
+      line.after_phrase = False
       if line.args_only:
         # An argument is no new command. In prose it may be one, so its flags
         # count as well.
