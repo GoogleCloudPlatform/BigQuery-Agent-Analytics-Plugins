@@ -674,10 +674,11 @@ class _ListedRows:
     loaded_metadata_only_seq: dict[str, int] = dataclasses.field(default_factory=dict)
     loaded_non_metadata_only_seq: dict[str, int] = dataclasses.field(default_factory=dict)
     loaded_non_metadata_only_outbox_ids: set[str] = dataclasses.field(default_factory=set)
-    ended_uncertain_pos: dict[str, dict[str, tuple[float, int, bool]]] = dataclasses.field(
+    ended_uncertain_pos: dict[str, dict[str, tuple[float, int, bool, int]]] = dataclasses.field(
         default_factory=dict
     )
     ended_copy_origins: dict[str, tuple[float, int]] = dataclasses.field(default_factory=dict)
+    ended_copy_upper_seq: dict[str, int] = dataclasses.field(default_factory=dict)
     loaded_legacy_prefixes: dict[str, set[str]] = dataclasses.field(default_factory=dict)
     loaded_meta_struct_digests: dict[str, set[str]] = dataclasses.field(default_factory=dict)
     loaded_meta_without_struct: set[str] = dataclasses.field(default_factory=set)
@@ -4027,12 +4028,46 @@ class _Run:
             loaded_uncertain_privacy_prefix_without_struct: set[tuple[str, str]] = set()
             loaded_uncertain_privacy_struct_exec_pos: dict[str, dict[str, tuple[float, int]]] = {}
             aside_origin_seq: dict[tuple[str, str, float], int] = {}
-            ended_uncertain_pos: dict[str, dict[str, tuple[float, int, bool]]] = {}
+            aside_legacy_origin_seq: dict[tuple[str, float], int] = {}
+            ended_uncertain_pos: dict[str, dict[str, tuple[float, int, bool, int]]] = {}
             ended_copy_origins: dict[str, tuple[float, int]] = {}
+            ended_copy_upper_seq: dict[str, int] = {}
             loaded_file_hashes: set[tuple[str, str]] = set()
             seen_digest_prefixes: dict[tuple[str, str], set[str]] = {}
             seen_legacy_file_prefixes: dict[tuple[str, str], set[str]] = {}
             aside: dict[str, list[_Aside]] = {}
+
+            def _lookup_aside_seq(
+                row_id: str, digest: str | None, at_keys: tuple[float, ...]
+            ) -> int:
+                found_seqs: list[int] = []
+                for at_key in at_keys:
+                    seq_val = (
+                        aside_origin_seq.get((row_id, digest, at_key))
+                        if digest is not None
+                        else aside_legacy_origin_seq.get((row_id, at_key))
+                    )
+                    if seq_val is not None and seq_val >= 0:
+                        found_seqs.append(seq_val)
+                return min(found_seqs) if found_seqs else -1
+
+            def _record_aside_seq(
+                row_id: str, digest: str | None, at_keys: tuple[float, ...], seq_val: int
+            ) -> None:
+                if seq_val < 0:
+                    return
+                for at_key in at_keys:
+                    if digest is not None:
+                        key = (row_id, digest, at_key)
+                        prev_s = aside_origin_seq.get(key)
+                        if prev_s is None or seq_val < prev_s:
+                            aside_origin_seq[key] = seq_val
+                    else:
+                        lkey = (row_id, at_key)
+                        prev_s = aside_legacy_origin_seq.get(lkey)
+                        if prev_s is None or seq_val < prev_s:
+                            aside_legacy_origin_seq[lkey] = seq_val
+
             for batch_seq, batch in enumerate(self.ended):  # oldest first
                 completed_at = float(batch["completed_at"])
                 for entry in batch["files"]:
@@ -4050,10 +4085,16 @@ class _Run:
                     entry_origin = entry.get("origin_at")
                     has_entry_origin = _is_finite(entry_origin)
                     has_origin = batch["outcome"] == "loaded" and has_entry_origin
+                    entry_origin_f = float(entry_origin) if has_entry_origin else completed_at
                     effective_at = (
-                        min(completed_at, float(entry_origin))
+                        min(completed_at, entry_origin_f)
                         if has_entry_origin
                         else completed_at
+                    )
+                    origin_at_keys = (
+                        (entry_origin_f, effective_at)
+                        if has_entry_origin and entry_origin_f != effective_at
+                        else (effective_at,)
                     )
                     if entry_prefix is not None:
                         if entry_digests is None:
@@ -4087,7 +4128,12 @@ class _Run:
                                 if entry_meta_digests is None:
                                     loaded_meta_without_struct.update(entry_meta_ids)
                                 for mid in entry_meta_ids:
-                                    pos = (effective_at, -1 if has_origin else batch_seq)
+                                    eff_mid_seq = (
+                                        _lookup_aside_seq(mid, None, origin_at_keys)
+                                        if has_origin
+                                        else batch_seq
+                                    )
+                                    pos = (effective_at, eff_mid_seq)
                                     prev_pos = loaded_metadata_only_pos.get(mid)
                                     if prev_pos is None or _pos_gt_prefer_seq(pos, prev_pos):
                                         loaded_metadata_only_pos[mid] = pos
@@ -4127,10 +4173,7 @@ class _Run:
                                             digest
                                         )
                                 effective_seq = (
-                                    aside_origin_seq.get(
-                                        (row_id, digest, effective_at),
-                                        -1,
-                                    )
+                                    _lookup_aside_seq(row_id, digest, origin_at_keys)
                                     if has_origin
                                     else batch_seq
                                 )
@@ -4297,31 +4340,50 @@ class _Run:
                     if entry_digests is not None:
                         for row_id, digest in zip(ids, entry_digests):
                             orig_s = (
-                                aside_origin_seq.get((row_id, digest, effective_at), -1)
+                                _lookup_aside_seq(row_id, digest, origin_at_keys)
                                 if has_entry_origin
                                 else batch_seq
                             )
-                            if orig_s >= 0:
-                                aside_origin_seq.setdefault((row_id, digest, effective_at), orig_s)
+                            _record_aside_seq(row_id, digest, origin_at_keys, orig_s)
                             prev_rs = row_origin_seqs.get(row_id)
-                            row_origin_seqs[row_id] = (
-                                orig_s if prev_rs is None else min(prev_rs, orig_s)
-                            )
-                        min_entry_seq = (
-                            min(row_origin_seqs.values())
-                            if row_origin_seqs
-                            else (-1 if has_entry_origin else batch_seq)
-                        )
+                            if prev_rs is None or (
+                                orig_s >= 0 and (prev_rs < 0 or orig_s < prev_rs)
+                            ):
+                                row_origin_seqs[row_id] = orig_s
                     else:
-                        min_entry_seq = -1 if has_entry_origin else batch_seq
+                        for row_id in ids:
+                            orig_s = (
+                                _lookup_aside_seq(row_id, None, origin_at_keys)
+                                if has_entry_origin
+                                else batch_seq
+                            )
+                            _record_aside_seq(row_id, None, origin_at_keys, orig_s)
+                            prev_rs = row_origin_seqs.get(row_id)
+                            if prev_rs is None or (
+                                orig_s >= 0 and (prev_rs < 0 or orig_s < prev_rs)
+                            ):
+                                row_origin_seqs[row_id] = orig_s
+                    known_entry_seqs = [s for s in row_origin_seqs.values() if s >= 0]
+                    min_entry_seq = (
+                        min(known_entry_seqs)
+                        if known_entry_seqs
+                        else (-1 if has_entry_origin else batch_seq)
+                    )
                     copy_base = (
                         _uncertain_name(entry, batch["job_id"])
                         if batch["outcome"] == "uncertain"
                         else _dead_letter_name(entry)
                     )
+                    ended_copy_upper_seq.setdefault(copy_base, batch_seq)
                     cand_origin = (effective_at, min_entry_seq)
                     prev_origin = ended_copy_origins.get(copy_base)
-                    if prev_origin is None or _pos_lt_prefer_seq(cand_origin, prev_origin):
+                    if prev_origin is None or (
+                        not (prev_origin[1] >= 0 and cand_origin[1] < 0)
+                        and (
+                            (prev_origin[1] < 0 and cand_origin[1] >= 0)
+                            or _pos_lt_prefer_seq(cand_origin, prev_origin)
+                        )
+                    ):
                         ended_copy_origins[copy_base] = cand_origin
                     for row_id, found in _asides(
                         batch,
@@ -4339,19 +4401,27 @@ class _Run:
                                     effective_at,
                                     found.origin_seq,
                                     found.metadata_only,
+                                    batch_seq,
                                 )
                             else:
                                 cand_u = (effective_at, found.origin_seq)
                                 prev_u_pos = (prev_u[0], prev_u[1])
                                 best_at, best_seq = (
                                     cand_u
-                                    if _pos_lt_prefer_seq(cand_u, prev_u_pos)
+                                    if (
+                                        not (prev_u_pos[1] >= 0 and cand_u[1] < 0)
+                                        and (
+                                            (prev_u_pos[1] < 0 and cand_u[1] >= 0)
+                                            or _pos_lt_prefer_seq(cand_u, prev_u_pos)
+                                        )
+                                    )
                                     else prev_u_pos
                                 )
                                 by_job[batch["job_id"]] = (
                                     best_at,
                                     best_seq,
                                     prev_u[2] and found.metadata_only,
+                                    min(prev_u[3], batch_seq),
                                 )
 
             def is_over(row_id: str, found: _Aside) -> bool:
@@ -4425,6 +4495,7 @@ class _Run:
                 loaded_non_metadata_only_outbox_ids=loaded_non_metadata_only_outbox_ids,
                 ended_uncertain_pos=ended_uncertain_pos,
                 ended_copy_origins=ended_copy_origins,
+                ended_copy_upper_seq=ended_copy_upper_seq,
                 loaded_legacy_prefixes=loaded_legacy_prefixes,
                 loaded_meta_struct_digests=loaded_meta_struct_digests,
                 loaded_meta_without_struct=loaded_meta_without_struct,
@@ -4473,7 +4544,8 @@ class _Run:
         if envelope is None:
             return None, -1
         q_at = _envelope_quarantined_at(envelope, filename=filename)
-        best_copy: tuple[float, int] | None = None
+        best_seq_copy: tuple[float, int] | None = None
+        best_unseq_copy: tuple[float, int] | None = None
         sources = _envelope_replay_sources(envelope, filename=filename)
         if sources and self.ended:
             copy_origins = self._listed_rows().ended_copy_origins
@@ -4481,15 +4553,40 @@ class _Run:
                 base = _copy_base_name(source)
                 if base is not None:
                     origin = copy_origins.get(base)
-                    if origin is not None and (
-                        best_copy is None or _pos_lt_prefer_seq(origin, best_copy)
-                    ):
-                        best_copy = origin
-        if best_copy is None:
+                    if origin is None:
+                        continue
+                    if origin[1] >= 0:
+                        if best_seq_copy is None or _pos_lt_prefer_seq(origin, best_seq_copy):
+                            best_seq_copy = origin
+                    elif best_unseq_copy is None or origin[0] < best_unseq_copy[0]:
+                        best_unseq_copy = origin
+        if best_seq_copy is not None:
+            return best_seq_copy
+        if best_unseq_copy is None:
             return q_at, -1
-        if q_at is not None and q_at < best_copy[0]:
+        if q_at is not None and q_at < best_unseq_copy[0]:
             return q_at, -1
-        return best_copy
+        return best_unseq_copy
+
+    @staticmethod
+    def _envelope_copy_upper_seq(
+        envelope: Mapping[str, Any] | None,
+        listed: _ListedRows,
+        *,
+        filename: str | None = None,
+    ) -> int:
+        """Earliest recorded aside ``batch_seq`` for any primary copy referenced by ``envelope``."""
+        if envelope is None or not listed.ended_copy_upper_seq:
+            return -1
+        upper_seq = -1
+        for source in _envelope_replay_sources(envelope, filename=filename):
+            base = _copy_base_name(source)
+            if base is None:
+                continue
+            cand_seq = listed.ended_copy_upper_seq.get(base)
+            if cand_seq is not None and cand_seq >= 0 and (upper_seq < 0 or cand_seq < upper_seq):
+                upper_seq = cand_seq
+        return upper_seq
 
     @staticmethod
     def _matches_cross_privacy_aside(
@@ -4528,20 +4625,49 @@ class _Run:
             else None
         )
         q_pos = (quarantined_at, quarantined_seq) if quarantined_at is not None else None
+        env_upper_seq = _Run._envelope_copy_upper_seq(envelope, listed, filename=filename)
+        env_bounded_before_cross = (
+            cross_pos is not None and cross_pos[1] >= 0 and 0 <= env_upper_seq < cross_pos[1]
+        )
 
-        def _postdates_cross(cand_pos: tuple[float, int], *, allow_equal: bool = False) -> bool:
+        def _strictly_before_cross_by_batch(aside_batch_seq: int) -> bool:
+            return (
+                cross_pos is not None
+                and cross_pos[1] >= 0
+                and 0 <= aside_batch_seq < cross_pos[1]
+            )
+
+        def _postdates_cross(
+            cand_pos: tuple[float, int],
+            *,
+            allow_equal: bool = False,
+            cand_batch_seq: int = -1,
+        ) -> bool:
             if cross_pos is None:
                 return True
+            if env_bounded_before_cross or _strictly_before_cross_by_batch(cand_batch_seq):
+                return False
             cmp_val = _pos_cmp(cand_pos, cross_pos)
             return cmp_val >= 0 if allow_equal else cmp_val > 0
 
-        def _q_postdates_cross(cand_pos: tuple[float, int]) -> bool:
+        def _q_postdates_cross(
+            cand_pos: tuple[float, int], *, cand_batch_seq: int = -1
+        ) -> bool:
             if cross_pos is None:
                 return True
+            if env_bounded_before_cross:
+                return False
+            cand_before_cross = _strictly_before_cross_by_batch(cand_batch_seq)
             if q_pos is None:
-                return _pos_cmp(cand_pos, cross_pos) > 0
+                return not cand_before_cross and _pos_cmp(cand_pos, cross_pos) > 0
             q_cmp = _pos_cmp(q_pos, cross_pos)
-            return q_cmp > 0 or (q_cmp == 0 and _pos_cmp(cand_pos, cross_pos) > 0)
+            if q_cmp > 0:
+                return True
+            return (
+                q_cmp == 0
+                and not cand_before_cross
+                and _pos_cmp(cand_pos, cross_pos) > 0
+            )
 
         matched_pre_switch_dl = False
         for found in listed.aside.get(row_id, ()):
@@ -4572,7 +4698,9 @@ class _Run:
                             if _is_finite(found_origin)
                             else found_completed_at
                         )
-                        if _q_postdates_cross((found_at, found.origin_seq)):
+                        if _q_postdates_cross(
+                            (found_at, found.origin_seq), cand_batch_seq=found.batch_seq
+                        ):
                             return True, False
                         matched_pre_switch_dl = True
                         continue
@@ -4592,7 +4720,7 @@ class _Run:
                 if found_has_origin
                 else found_completed_at
             )
-            if _postdates_cross((found_at, found.origin_seq)):
+            if _postdates_cross((found_at, found.origin_seq), cand_batch_seq=found.batch_seq):
                 return True, False
             matched_pre_switch_dl = True
         uncertain_pos = listed.ended_uncertain_pos.get(row_id)
@@ -4604,9 +4732,12 @@ class _Run:
                     if pos is not None:
                         u_pos = (pos[0], pos[1])
                         if not row_is_meta and pos[2]:
-                            if cross_pos is not None and _pos_cmp(u_pos, cross_pos) <= 0:
+                            if cross_pos is not None and (
+                                _strictly_before_cross_by_batch(pos[3])
+                                or _pos_cmp(u_pos, cross_pos) <= 0
+                            ):
                                 matched_pre_switch_dl = True
-                        elif _q_postdates_cross(u_pos):
+                        elif _q_postdates_cross(u_pos, cand_batch_seq=pos[3]):
                             return True, False
                         else:
                             matched_pre_switch_dl = True
@@ -4629,24 +4760,30 @@ class _Run:
                         continue
                     u_pos = (pos[0], pos[1])
                     if not row_is_meta and pos[2] and not is_legacy_parked_lu:
-                        if cross_pos is not None and _pos_cmp(u_pos, cross_pos) <= 0:
+                        if cross_pos is not None and (
+                            _strictly_before_cross_by_batch(pos[3])
+                            or _pos_cmp(u_pos, cross_pos) <= 0
+                        ):
                             matched_pre_switch_dl = True
                         continue
                     if quarantined_at is None:
-                        if _postdates_cross(u_pos, allow_equal=True):
+                        if _postdates_cross(u_pos, allow_equal=True, cand_batch_seq=pos[3]):
                             return True, False
                         matched_pre_switch_dl = True
-                    elif _q_postdates_cross(u_pos):
+                    elif _q_postdates_cross(u_pos, cand_batch_seq=pos[3]):
                         return True, False
                     else:
                         matched_pre_switch_dl = True
         if not matched_pre_switch_dl and cross_pos is not None and sources:
-            for source in sources:
-                base = _copy_base_name(source)
-                origin = listed.ended_copy_origins.get(base) if base is not None else None
-                if origin is not None and _pos_cmp(origin, cross_pos) <= 0:
-                    matched_pre_switch_dl = True
-                    break
+            if env_bounded_before_cross:
+                matched_pre_switch_dl = True
+            else:
+                for source in sources:
+                    base = _copy_base_name(source)
+                    origin = listed.ended_copy_origins.get(base) if base is not None else None
+                    if origin is not None and _pos_cmp(origin, cross_pos) <= 0:
+                        matched_pre_switch_dl = True
+                        break
         return False, matched_pre_switch_dl
 
     @staticmethod
@@ -4893,6 +5030,7 @@ class _Run:
             else _envelope_quarantined_at(envelope, filename=filename)
         )
         quarantined_seq = origin_seq if origin_at is not None else -1
+        env_upper_seq = _Run._envelope_copy_upper_seq(envelope, listed, filename=filename)
         meta_at = listed.loaded_metadata_only_at.get(row_id)
         meta_seq = listed.loaded_metadata_only_seq.get(row_id, -1)
         non_meta_at = listed.loaded_non_metadata_only_at.get(row_id)
@@ -4926,10 +5064,15 @@ class _Run:
             )
             if exempt:
                 return "keep"
-            post_load_quarantined = quarantined_at is not None and (
-                _pos_cmp((quarantined_at, quarantined_seq), (meta_at, meta_seq)) > 0
-                if (matched_pre_switch_dl or row_id in listed.loaded_metadata_only_from_replay)
-                else _pos_cmp((quarantined_at, quarantined_seq), (meta_at, meta_seq)) >= 0
+            env_bounded_before_meta = meta_seq >= 0 and 0 <= env_upper_seq < meta_seq
+            post_load_quarantined = (
+                not env_bounded_before_meta
+                and quarantined_at is not None
+                and (
+                    _pos_cmp((quarantined_at, quarantined_seq), (meta_at, meta_seq)) > 0
+                    if (matched_pre_switch_dl or row_id in listed.loaded_metadata_only_from_replay)
+                    else _pos_cmp((quarantined_at, quarantined_seq), (meta_at, meta_seq)) >= 0
+                )
             )
             on_purpose_allowed = (
                 on_purpose
@@ -5037,10 +5180,18 @@ class _Run:
             )
             if exempt:
                 return "keep"
-            post_load_quarantined = quarantined_at is not None and (
-                _pos_cmp((quarantined_at, quarantined_seq), (non_meta_at, non_meta_seq)) > 0
-                if matched_pre_switch_dl
-                else _pos_cmp((quarantined_at, quarantined_seq), (non_meta_at, non_meta_seq)) >= 0
+            env_bounded_before_non_meta = (
+                non_meta_seq >= 0 and 0 <= env_upper_seq < non_meta_seq
+            )
+            post_load_quarantined = (
+                not env_bounded_before_non_meta
+                and quarantined_at is not None
+                and (
+                    _pos_cmp((quarantined_at, quarantined_seq), (non_meta_at, non_meta_seq)) > 0
+                    if matched_pre_switch_dl
+                    else _pos_cmp((quarantined_at, quarantined_seq), (non_meta_at, non_meta_seq))
+                    >= 0
+                )
             )
             on_purpose_allowed = (
                 on_purpose
@@ -6674,25 +6825,15 @@ class _Run:
                 set[tuple[tuple[str, str, str], str]],
             ]
         ] = []
-        def _meta_order_key(
-            origin_at: float | None, origin_seq: int
-        ) -> tuple[float, int, int] | None:
-            if origin_at is None:
-                return None
-            return (
-                origin_at,
-                1 if origin_seq < 0 else 0,
-                0 if origin_seq < 0 else origin_seq,
-            )
-
-        # Downgrade comparison keys are 3-tuples ``(origin_at, unseq_rank, seq)``.
-        # Unsequenced external ``metadata_only`` replays (``origin_seq < 0``) get
-        # ``unseq_rank = 1`` so same-tick ambiguity with sequenced load-job dead-letters
-        # (``unseq_rank = 0, origin_seq >= 0``) or other unsequenced copies fails closed
-        # toward privacy, while same-tick sequenced upgrades (``0 <= m_seq < v_seq``)
-        # and same-batch pairs (``0 <= m_seq == v_seq``) keep ``v_key >= m_key``.
-        co_meta_by_row: dict[
-            tuple[tuple[str, str, str], str], list[tuple[tuple[float, int, int], int]]
+        # Split co-pending metadata_only replays into sequenced (``origin_seq >= 0``,
+        # compared sequence-first against sequenced consumers and timestamp-first against
+        # unsequenced consumers) and unsequenced (``origin_seq < 0``, compared by
+        # timestamp with same-tick ties failing closed toward privacy).
+        co_seq_meta_by_row: dict[
+            tuple[tuple[str, str, str], str], list[tuple[int, float, int]]
+        ] = {}
+        co_unseq_meta_by_row: dict[
+            tuple[tuple[str, str, str], str], list[tuple[float, int]]
         ] = {}
         for slot_idx, path in enumerate(todo):
             if not _safe_name(path.name):
@@ -6724,15 +6865,21 @@ class _Run:
             entry_idx = len(entries)
             seen_meta_rows: set[tuple[tuple[str, str, str], str]] = set()
             row_infos: list[tuple[tuple[str, str, str], str, bool, bool]] = []
-            meta_key = _meta_order_key(origin_at, origin_seq)
             for row, line, row_id in zip(rows, lines, ids):
                 if not row_id:
                     continue
                 is_meta = _row_privacy_mode(row) == "metadata_only"
                 row_key = (dest_table, row_id)
-                if is_meta and meta_key is not None and row_key not in seen_meta_rows:
+                if is_meta and origin_at is not None and row_key not in seen_meta_rows:
                     seen_meta_rows.add(row_key)
-                    co_meta_by_row.setdefault(row_key, []).append((meta_key, entry_idx))
+                    if origin_seq >= 0:
+                        co_seq_meta_by_row.setdefault(row_key, []).append(
+                            (origin_seq, origin_at, entry_idx)
+                        )
+                    else:
+                        co_unseq_meta_by_row.setdefault(row_key, []).append(
+                            (origin_at, entry_idx)
+                        )
                 authorizes_active_uncertain = False
                 if not is_meta:
                     digest = _row_digest(line) if line is not None else None
@@ -6765,7 +6912,24 @@ class _Run:
         if n < 2:
             return todo
 
-        def _priority(idx: int) -> tuple[int, float, int, int, int]:
+        # Monotonize sequenced timestamps by prefix max over sorted origin_seq so
+        # sequenced pairs always order sequence-first even under backward clock steps,
+        # while forward-clock mixed sequenced/unsequenced pairs stay chronological.
+        mono_at_by_seq: dict[int, float] = {}
+        if not downgrade_only:
+            max_at_by_seq: dict[int, float] = {}
+            for _slot, _path, o_at, o_seq, _pk, _ri, _om in entries:
+                if o_at is not None and o_seq >= 0:
+                    prev_at = max_at_by_seq.get(o_seq)
+                    if prev_at is None or o_at > prev_at:
+                        max_at_by_seq[o_seq] = o_at
+            running_max = -math.inf
+            for seq_val in sorted(max_at_by_seq):
+                if max_at_by_seq[seq_val] > running_max:
+                    running_max = max_at_by_seq[seq_val]
+                mono_at_by_seq[seq_val] = running_max
+
+        def _priority(idx: int) -> tuple[int, float, int, float, int, int]:
             (
                 slot_idx,
                 _path,
@@ -6776,15 +6940,16 @@ class _Run:
                 _own_meta,
             ) = entries[idx]
             if downgrade_only:
-                return (0, 0.0, 0, 0, slot_idx)
+                return (0, 0.0, 0, 0.0, 0, slot_idx)
             if origin_at is None:
-                return (1, 0.0, -1, 0, slot_idx)
-            return (0, origin_at, origin_seq, parked_order, slot_idx)
+                return (1, 0.0, -1, 0.0, 0, slot_idx)
+            eff_mono_at = mono_at_by_seq[origin_seq] if origin_seq >= 0 else origin_at
+            return (0, eff_mono_at, origin_seq, origin_at, parked_order, slot_idx)
 
         # Group non-meta consumers by (dest_table, row_id) so we only allocate
         # suffix-chain virtual nodes for rows with at least one downgrade edge.
         consumers_by_row: dict[
-            tuple[tuple[str, str, str], str], list[tuple[tuple[float, int, int], int]]
+            tuple[tuple[str, str, str], str], list[tuple[float | None, int, bool, int]]
         ] = {}
         for idx, (
             _slot,
@@ -6795,61 +6960,102 @@ class _Run:
             row_infos,
             own_meta_rows,
         ) in enumerate(entries):
-            own_key = (
-                (origin_at, 0, origin_seq) if origin_at is not None else (-math.inf, 0, -1)
-            )
-            own_meta_key = _meta_order_key(origin_at, origin_seq)
             seen_consumer_rows: set[tuple[tuple[str, str, str], str]] = set()
             for dest_table, row_id, is_meta, authorizes_active_uncertain in row_infos:
                 if is_meta or authorizes_active_uncertain:
                     continue
                 row_key = (dest_table, row_id)
-                if row_key in co_meta_by_row and row_key not in seen_consumer_rows:
+                if (
+                    (row_key in co_seq_meta_by_row or row_key in co_unseq_meta_by_row)
+                    and row_key not in seen_consumer_rows
+                ):
                     seen_consumer_rows.add(row_key)
-                    # A file carrying both metadata_only and full for the same row
-                    # must not depend on itself, while still waiting for strictly newer
-                    # co-pending metadata_only replays.
-                    consumer_key = (
-                        own_meta_key
-                        if own_meta_key is not None and row_key in own_meta_rows
-                        else own_key
+                    consumers_by_row.setdefault(row_key, []).append(
+                        (origin_at, origin_seq, row_key in own_meta_rows, idx)
                     )
-                    consumers_by_row.setdefault(row_key, []).append((consumer_key, idx))
 
         adj: list[list[int]] = [[] for _ in range(n)]
         in_deg: list[int] = [0] * n
-        for row_key, consumers in consumers_by_row.items():
-            meta_list = sorted(co_meta_by_row[row_key])
-            meta_keys = [m_key for m_key, _ in meta_list]
-            max_meta_key = meta_keys[-1]
-            active_consumers = [
-                (v_key, v_idx) for v_key, v_idx in consumers if v_key < max_meta_key
-            ]
-            if not active_consumers:
-                continue
-            m = len(meta_list)
+
+        def _add_suffix_chain(
+            node_indices: Sequence[int], consumer_links: Sequence[tuple[int, int]]
+        ) -> None:
+            if not node_indices or not consumer_links:
+                return
+            m = len(node_indices)
             base_vid = len(adj)
             adj.extend([] for _ in range(m))
             in_deg.extend(0 for _ in range(m))
-            for i, (_m_key, u_idx) in enumerate(meta_list):
+            for i, u_idx in enumerate(node_indices):
                 vid = base_vid + i
                 adj[u_idx].append(vid)
                 in_deg[vid] += 1
                 if i + 1 < m:
                     adj[vid + 1].append(vid)
                     in_deg[vid] += 1
-            for v_key, v_idx in active_consumers:
-                pos = bisect.bisect_right(meta_keys, v_key)
-                if pos < m:
-                    vid = base_vid + pos
-                    adj[vid].append(v_idx)
-                    in_deg[v_idx] += 1
+            for pos, v_idx in consumer_links:
+                vid = base_vid + pos
+                adj[vid].append(v_idx)
+                in_deg[v_idx] += 1
+
+        for row_key, consumers in consumers_by_row.items():
+            seq_metas = sorted(co_seq_meta_by_row.get(row_key, ()))
+            unseq_metas = sorted(co_unseq_meta_by_row.get(row_key, ()))
+            seq_keys = [(m_seq, m_at) for m_seq, m_at, _ in seq_metas]
+            unseq_ats = [m_at for m_at, _ in unseq_metas]
+            seq_by_at: list[tuple[float, int]] | None = None
+            seq_by_at_ats: list[float] | None = None
+
+            seq_links: list[tuple[int, int]] = []
+            unseq_links: list[tuple[int, int]] = []
+            seq_at_links: list[tuple[int, int]] = []
+
+            for v_at, v_seq, is_own_meta, v_idx in consumers:
+                if v_at is None:
+                    if seq_metas:
+                        seq_links.append((0, v_idx))
+                    if unseq_metas:
+                        unseq_links.append((0, v_idx))
+                    continue
+                if v_seq >= 0:
+                    if seq_metas:
+                        pos = bisect.bisect_right(seq_keys, (v_seq, v_at))
+                        if pos < len(seq_metas):
+                            seq_links.append((pos, v_idx))
+                    if unseq_metas:
+                        pos = bisect.bisect_left(unseq_ats, v_at)
+                        if pos < len(unseq_metas):
+                            unseq_links.append((pos, v_idx))
+                else:
+                    if seq_metas:
+                        if seq_by_at is None:
+                            seq_by_at = sorted(
+                                (m_at, u_idx) for _m_seq, m_at, u_idx in seq_metas
+                            )
+                            seq_by_at_ats = [m_at for m_at, _ in seq_by_at]
+                        assert seq_by_at_ats is not None
+                        pos = bisect.bisect_left(seq_by_at_ats, v_at)
+                        if pos < len(seq_by_at):
+                            seq_at_links.append((pos, v_idx))
+                    if unseq_metas:
+                        pos = (
+                            bisect.bisect_right(unseq_ats, v_at)
+                            if is_own_meta
+                            else bisect.bisect_left(unseq_ats, v_at)
+                        )
+                        if pos < len(unseq_metas):
+                            unseq_links.append((pos, v_idx))
+
+            _add_suffix_chain([u_idx for _, _, u_idx in seq_metas], seq_links)
+            _add_suffix_chain([u_idx for _, u_idx in unseq_metas], unseq_links)
+            if seq_by_at is not None and seq_at_links:
+                _add_suffix_chain([u_idx for _, u_idx in seq_by_at], seq_at_links)
 
         if downgrade_only and len(adj) == n:
             return todo
 
         priorities = [_priority(idx) for idx in range(n)]
-        heap: list[tuple[tuple[int, float, int, int, int], int]] = [
+        heap: list[tuple[tuple[int, float, int, float, int, int], int]] = [
             (priorities[idx], idx) for idx in range(n) if in_deg[idx] == 0
         ]
         heapq.heapify(heap)
@@ -7399,10 +7605,10 @@ class _Run:
         row_ids = _row_ids(destination, rows, lines)
         pending_prefix = _outbox_batch_prefix(path.name)
         on_purpose = "replayed_from" in envelope or "quarantined_at" in envelope
-        origin_at = (
-            self._envelope_origin(envelope, filename=path.name)[0]
+        origin_at, origin_seq = (
+            self._envelope_origin(envelope, filename=path.name)
             if on_purpose
-            else None
+            else (None, -1)
         )
         return tuple(
             row_id
@@ -7417,6 +7623,7 @@ class _Run:
                 on_purpose=on_purpose,
                 envelope=envelope,
                 origin_at=origin_at,
+                origin_seq=origin_seq,
                 filename=path.name,
             )
         )

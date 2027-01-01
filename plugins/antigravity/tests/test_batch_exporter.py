@@ -22367,11 +22367,25 @@ class ChangedContentTest(_ExporterTestBase):
             "replayed_origins": [dl_base_b],
             "quarantined_at": 1050.0,
         }
-        self.assertEqual(runner._envelope_origin(env_both), (1050.0, -1))
+        self.assertEqual(runner._envelope_origin(env_both), (1100.0, 0))
         env_earlier_q = {"replayed_from": dl_base_b, "quarantined_at": 900.0}
-        self.assertEqual(runner._envelope_origin(env_earlier_q), (900.0, -1))
+        self.assertEqual(runner._envelope_origin(env_earlier_q), (1000.0, 1))
         env_same_q = {"replayed_from": dl_base_b, "quarantined_at": 1000.0}
         self.assertEqual(runner._envelope_origin(env_same_q), (1000.0, 1))
+        # Unsequenced dead-letter copy (recorded with external origin_at) keeps seq=-1 and
+        # takes an earlier quarantined_at timestamp.
+        runner._index(
+            [
+                {
+                    "job_id": _JOB1,
+                    "outcome": "dead_letter",
+                    "completed_at": 1000.0,
+                    "files": [dict(entry_1, origin_at=950.0)],
+                },
+            ]
+        )
+        self.assertEqual(runner._envelope_origin(env_earlier_q), (900.0, -1))
+        self.assertEqual(runner._envelope_origin(env_same_q), (950.0, -1))
 
     def test_spill_blocked_ids_batch_full_overflow_and_streaming_origin(self) -> None:
         """Direct regressions for EPERM spill blocked_ids, _BatchFullPath, overflow, and streaming origin."""
@@ -26345,6 +26359,236 @@ class ChangedContentTest(_ExporterTestBase):
             res = self._run(force=True)
             self.assertEqual(res.rows_already_loaded, 1)
             self.assertNotIn("UNC_PRE_DOWNGRADE_SECRET", json.dumps(self.server.table))
+
+    def test_backward_clock_replay_provenance_dag_and_unloaded_row_ids(self) -> None:
+        """Backward clock steps preserve aside origin_seq, DAG downgrade order, and _unloaded_row_ids."""
+        with self.subTest(case="backward_clock_1s_post_upgrade_full_replay_survives"):
+            self._fresh()
+            self.server.reply_done = True
+            ev = "ev-bclk-upg-replay"
+            m0 = _row(ev, user_id="u-meta-old", content=None, status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}))
+            f1 = _row(ev, user_id="u-full-upgraded", content=json.dumps({"text": "UPGRADED_FULL"}), status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "full"}))
+            self._envelope("m_old.json", [m0])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            self.clock.wall -= 1.0
+            self._envelope("f_upg.json", [f1])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 2)
+            self._until_quiet(force=True, ignore_backoff=True)
+            users = sorted(r["user_id"] for r in self.server.table)
+            self.assertEqual(users, ["u-full-upgraded", "u-meta-old"])
+            self.assertIn("UPGRADED_FULL", json.dumps(self.server.table))
+
+        with self.subTest(case="backward_clock_1s_streaming_co_pending_pre_downgrade_secret_suppressed"):
+            self._fresh()
+            self.server.reply_done = True
+            ev = "ev-bclk-stream-dag"
+            f0 = _row(ev, user_id="u-full-pre", content=json.dumps({"text": "STREAMING_PRE_DOWNGRADE_SECRET"}), status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "full"}))
+            m1 = _row(ev, user_id="u-meta-post", content=None, status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}))
+            self._envelope("f_pre.json", [f0])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            self.clock.wall -= 1.0
+            self._envelope("m_post.json", [m1])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 2)
+            replays = sorted(self.dest.glob("replay-*.json"))
+            full_rep = next(p for p in replays if json.loads(p.read_bytes())["rows"][0]["user_id"] == "u-full-pre")
+            meta_rep = next(p for p in replays if p != full_rep)
+            # Name full_rep lexicographically before meta_rep to prove downgrade_only reorders it.
+            full_first = self.dest / "replay-00000000000000000000-0-00000001.json"
+            meta_second = self.dest / "replay-11111111111111111111-0-00000002.json"
+            full_rep.rename(full_first)
+            meta_rep.rename(meta_second)
+            res = self._run(enabled=False, force=True)
+            self.assertEqual([p.name for p in res.delegate], [meta_second.name, full_first.name])
+
+        with self.subTest(case="backward_clock_1s_double_dead_letter_pre_downgrade_secret_suppressed"):
+            self._fresh()
+            self.server.reply_done = True
+            ev = "ev-bclk-double-dl"
+            f0 = _row(ev, user_id="u-full-dl", content=json.dumps({"text": "DOUBLE_DL_PRE_DOWNGRADE_SECRET"}), status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "full"}))
+            m2 = _row(ev, user_id="u-meta-ok", content=None, status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}))
+            self._envelope("f_dl0.json", [f0])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            self.clock.wall -= 0.5
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            self.clock.wall -= 0.5
+            self._envelope("m_dl2.json", [m2])
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            res = self._run(force=True)
+            self.assertEqual(res.rows_already_loaded, 1)
+            self.assertNotIn("DOUBLE_DL_PRE_DOWNGRADE_SECRET", json.dumps(self.server.table))
+
+        with self.subTest(case="backward_clock_parked_pre_downgrade_replay_behind_uncertain_meta_suppressed"):
+            self._fresh()
+            self.server.reply_done = True
+            ev = "ev-bclk-parked-pre"
+            f0 = _row(ev, user_id="u-full-park", content=json.dumps({"text": "PARKED_PRE_DOWNGRADE_SECRET"}), status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "full"}))
+            m1 = _row(ev, user_id="u-meta-unc", content=None, status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}))
+            self.clock.advance(100)
+            self._envelope("f_park0.json", [f0])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            # Step clock back 4000s before uncertain metadata_only batch 1
+            # (_end_uncertain advances clock by 2800s).
+            self.clock.wall -= 4000.0
+            self._end_uncertain(self._envelope("m_unc1.json", [m1]))
+            # Advance clock 200s (still 1000s earlier than f_park0's completed_at!).
+            self.clock.advance(200)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            self._run(force=True)
+            unc_files = sorted(batch_exporter.uncertain_dir(self.dest).iterdir())
+            self.assertGreaterEqual(len(unc_files), 2)
+            # Release primary uncertain metadata_only first so it loads cleanly.
+            primary_meta = next(
+                p for p in unc_files if json.loads(p.read_bytes())["rows"][0]["user_id"] == "u-meta-unc"
+            )
+            parked_full = next(
+                p for p in unc_files if json.loads(p.read_bytes())["rows"][0]["user_id"] == "u-full-park"
+            )
+            dl_dir = spool.dead_letter_dir(self.dest)
+            spool.ensure_secure_dir(dl_dir, root_boundary=self.dest)
+            os.replace(primary_meta, dl_dir / primary_meta.name)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            self._until_quiet(force=True, ignore_backoff=True)
+            self.assertEqual([r["user_id"] for r in self.server.table], ["u-meta-unc"])
+            # Now release the parked pre-downgrade full copy; must be suppressed!
+            os.replace(parked_full, dl_dir / parked_full.name)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            res = self._run(force=True)
+            self.assertEqual(res.rows_already_loaded, 1)
+            self.assertNotIn("PARKED_PRE_DOWNGRADE_SECRET", json.dumps(self.server.table))
+
+        with self.subTest(case="backward_clock_external_insertall_then_batch0_dl_suppressed_by_batch1_meta"):
+            self._fresh()
+            self.server.reply_done = True
+            ev = "ev-bclk-ext-dl0"
+            f0 = _row(ev, user_id="u-ext-dl0", content=json.dumps({"text": "EXT_THEN_DL0_SECRET"}), status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "full"}))
+            m1 = _row(ev, user_id="u-meta-b1", content=None, status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}))
+            t0 = self.clock.wall
+            t_ext = t0 + 50.0
+            with (
+                mock.patch.object(spool.time, "time", return_value=t_ext),
+                mock.patch.object(spool.time, "time_ns", return_value=int(t_ext * 1_000_000_000)),
+            ):
+                spool.quarantine_rows(
+                    self.dest,
+                    self._envelope_dict([f0]),
+                    [f0],
+                    "insertAll_rejected",
+                )
+            self.clock.advance(100)  # t0 + 100
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            # Clock steps back to t0 before metadata_only loads as batch_seq=1.
+            self.clock.wall = t0
+            self._envelope("m_b1.json", [m1])
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            res = self._run(force=True)
+            self.assertEqual(res.rows_already_loaded, 1)
+            self.assertNotIn("EXT_THEN_DL0_SECRET", json.dumps(self.server.table))
+
+        with self.subTest(case="backward_clock_unloaded_row_ids_forwards_origin_seq"):
+            self._fresh()
+            self.server.reply_done = True
+            ev = "ev-bclk-unloaded"
+            f0 = _row(ev, user_id="u-f0", content=json.dumps({"text": "UNLOADED_SECRET"}), status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "full"}))
+            m1 = _row(ev, user_id="u-m1", content=None, status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}))
+            self.clock.advance(100)
+            self._envelope("f_u0.json", [f0])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            self.clock.wall -= 100.0
+            self._envelope("m_u1.json", [m1])
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            rep_path = next(self.dest.glob("replay-*.json"))
+            rep_env = json.loads(rep_path.read_bytes())
+            comp = json.loads((self.dest / batch_exporter.COMPLETED_FILENAME).read_text(encoding="utf-8"))
+            runner = batch_exporter._Run(
+                [],
+                self.dest,
+                self.cfg,
+                self.client,
+                enabled=True,
+                extract_destination=_extract,
+                deadline=self.clock.mono + 60.0,
+                max_retry_age_s=60.0,
+                stats={},
+                force=True,
+                ignore_backoff=True,
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+                sleep=self.clock.sleep,
+                new_seal_id=lambda: "seal-unloaded",
+            )
+            runner._index(comp["batches"])
+            dest_tuple = runner._destination(rep_env)
+            self.assertIsNotNone(dest_tuple)
+            assert dest_tuple is not None
+            self.assertEqual(runner._unloaded_row_ids(rep_path, rep_env, dest_tuple), ())
+
+        with self.subTest(case="backward_clock_mixed_seq_unseq_order_replays_cycle_safe"):
+            self._fresh()
+            self.server.reply_done = True
+            ev_a, ev_b = "ev-cyc-a", "ev-cyc-b"
+            fa = _row(ev_a, user_id="fa", content=json.dumps({"text": "FA"}), status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "full"}))
+            ma = _row(ev_a, user_id="ma", content=None, status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}))
+            fb = _row(ev_b, user_id="fb", content=json.dumps({"text": "FB"}), status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "full"}))
+            mb = _row(ev_b, user_id="mb", content=None, status="OK", attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}))
+            # Create a mixed sequenced + unsequenced cross-row cycle:
+            # p0 (seq=0, t=1000): [fa, mb]; p1 (seq=1, t=999): [ma, fb]; p2 (unseq, t=999.5): [ma, fb].
+            # p1 -> p0 on ev_a (seq 1 > 0), p0 -> p2 on ev_b (t 1000 > 999.5), p2 -> p0 on ev_a (not edge since 999.5 < 1000),
+            # plus p2 -> p1 on ev_a (t 999.5 > 999) creates p1 -> p0 -> p2 -> p1 cycle!
+            self._envelope("cyc0.json", [fa, mb])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            self.clock.wall -= 1.0
+            self._envelope("cyc1.json", [ma, fb])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 4)
+            replays = sorted(self.dest.glob("replay-*.json"))
+            p2 = self._envelope(
+                "replay-zz-unseq.json",
+                [ma, fb],
+                replayed_from=f"dl-{int((self.clock.wall + 0.5) * 1_000_000_000):020d}-1-00000009.json",
+                quarantined_at=self.clock.wall + 0.5,
+            )
+            todo = [*replays, p2]
+            comp = json.loads((self.dest / batch_exporter.COMPLETED_FILENAME).read_text(encoding="utf-8"))
+            runner = batch_exporter._Run(
+                [],
+                self.dest,
+                self.cfg,
+                self.client,
+                enabled=True,
+                extract_destination=_extract,
+                deadline=self.clock.mono + 60.0,
+                max_retry_age_s=60.0,
+                stats={},
+                force=True,
+                ignore_backoff=True,
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+                sleep=self.clock.sleep,
+                new_seal_id=lambda: "seal-cyc",
+            )
+            runner._index(comp["batches"])
+            for downgrade_only in (False, True):
+                ordered = runner._order_replays(todo, downgrade_only=downgrade_only)
+                self.assertEqual(sorted(ordered), sorted(todo))
+                self.assertEqual(len(ordered), len(todo))
 
     def test_preview_depth1_scanner_and_make_row_metadata_only_retention(self) -> None:
         """Depth-1 JSON preview scanner ignores nested keys; schema.make_row keeps metadata_only marker."""
