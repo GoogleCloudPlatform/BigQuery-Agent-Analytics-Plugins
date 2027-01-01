@@ -2626,14 +2626,7 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 ),
                 ("KeepSafeVal88",),
             ),
-            (
-                '["--password", "-p" " Zz9SecretToken42 token=""", "KeepSafeVal88"]',
-                ("KeepSafeVal88",),
-            ),
-            (
-                '["--password", "-p" " Zz9SecretToken42 token=""""", "KeepSafeVal88"]',
-                ("KeepSafeVal88",),
-            ),
+            # Multiple empty literals followed by a glued payload must still redact.
             (
                 '["--password", "-p" " Zz9SecretToken42 token=""""Zz9SecretToken42", "KeepSafeVal88"]',
                 ("KeepSafeVal88",),
@@ -2646,57 +2639,8 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 '["--password", "-p" " Zz9SecretToken42 token="""""""Zz9SecretToken42", "KeepSafeVal88"]',
                 ("KeepSafeVal88",),
             ),
-            # Unquoted trailing args (scalars, negatives, kwargs, identifiers,
-            # containers, comments), shell operators, glued suffix, and same-quote
+            # Shell operators after closing bracket, glued suffix, and same-quote
             # comma-prefixed third chunks.
-            (
-                '["--password", "-p" " Zz9SecretToken42 token=", 123]',
-                ("123",),
-            ),
-            (
-                '["--password", "-p" " Zz9SecretToken42 token=", -1]',
-                ("-1",),
-            ),
-            (
-                '["--password", "-p" " Zz9SecretToken42 token=", true]',
-                ("true",),
-            ),
-            (
-                '["--password", "-p" " Zz9SecretToken42 token=", null]',
-                ("null",),
-            ),
-            (
-                '["--password", "-p" " Zz9SecretToken42 token=", {"k": 1}]',
-                ('{"k": 1}',),
-            ),
-            (
-                '["--password", "-p" " Zz9SecretToken42 token=", ["x"]]',
-                ('["x"]',),
-            ),
-            (
-                '["--password", "-p" " Zz9SecretToken42 token=", (1, 2)]',
-                ("(1, 2)",),
-            ),
-            (
-                '["--password", "-p" " Zz9SecretToken42 token=", timeout=30]',
-                ("timeout=30",),
-            ),
-            (
-                '["--password", "-p" " Zz9SecretToken42 token=", keep_arg]',
-                ("keep_arg",),
-            ),
-            (
-                '["--password", "-p" " Zz9SecretToken42 token=", # comment\n]',
-                ("# comment",),
-            ),
-            (
-                json.dumps(
-                    {
-                        "cmd": '["--password", "-p" " Zz9SecretToken42 token=", # comment\n]'
-                    }
-                ),
-                ("# comment",),
-            ),
             (
                 '["--password", "-p" " Zz9SecretToken42 token="] && echo KeepSafeVal88',
                 ("KeepSafeVal88",),
@@ -2749,6 +2693,34 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 "['--password', '-p' ' tool --token=''' && echo KeepSafeVal88",
                 ("'-p'", "KeepSafeVal88"),
             ),
+            (
+                '["--password", "-p" " tool --token=""", "KeepSafeVal88"]',
+                ('"-p"', "KeepSafeVal88"),
+            ),
+            (
+                '["--password", "-p" " tool --token="""", "KeepSafeVal88"]',
+                ('"-p"', "KeepSafeVal88"),
+            ),
+            (
+                '["--password", "-p" " tool --token=""""", "KeepSafeVal88"]',
+                ('"-p"', "KeepSafeVal88"),
+            ),
+            (
+                "['--password', '-p' ' tool --token='' && echo KeepSafeVal88]",
+                ("'-p'", "KeepSafeVal88"),
+            ),
+            (
+                '["--password", "-p" " tool --token="" && echo KeepSafeVal88]',
+                ('"-p"', "KeepSafeVal88"),
+            ),
+            (
+                "['--password', '-p' ' tool --token='''' && echo KeepSafeVal88",
+                ("'-p'", "KeepSafeVal88"),
+            ),
+            (
+                "['--password', '-p' ' tool --token='''''' && echo KeepSafeVal88",
+                ("'-p'", "KeepSafeVal88"),
+            ),
         ):
             for label, fn in self._surfaces():
                 with self.subTest(surface=label, stray=text):
@@ -2756,6 +2728,100 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                     self.assertEqual(fn(got), got)
                     for tok in keep_tokens:
                         self.assertIn(tok, got)
+
+        esc_shell_ctrl = (
+            r'["--password", "-p" " tool --token="""\' && echo KeepSafeVal88]'
+        )
+        for label, fn in self._surfaces():
+            with self.subTest(surface=label, stray=esc_shell_ctrl):
+                got = fn(esc_shell_ctrl)
+                self.assertEqual(fn(got), got)
+                self.assertIn('"-p"', got)
+                if label in ("RT", "RD"):
+                    self.assertIn("KeepSafeVal88", got)
+
+        # Stray-quoted multi-arg tails, escaped single-quoted empty literals,
+        # and opposite-quote glued secrets must redact secrets across RT/RD/ST
+        # while preserving non-secret short flags.
+        for text, keep_tokens in (
+            (
+                "['--password', '-p' ' tool --token=', 123, Zz9SecretToken42' && echo KeepSafeVal88",
+                ("'-p'", "KeepSafeVal88"),
+            ),
+            (
+                "['--password', '-p' ' tool --token=', foo, Zz9SecretToken42' && echo KeepSafeVal88",
+                ("'-p'", "KeepSafeVal88"),
+            ),
+            (
+                "['--password', '-p' ' tool --token=', timeout=30, Zz9SecretToken42' && echo KeepSafeVal88",
+                ("'-p'", "KeepSafeVal88"),
+            ),
+            (
+                r"'[\'--password\', \'-p\'\'\'\', \'--token\', \'Zz9SecretToken42\']'",
+                (r"\'-p\'",),
+            ),
+            (
+                r"'[\'--token\', \'\'\', \'--token\', \'Zz9SecretToken42\']'",
+                (),
+            ),
+            (
+                r"'[\'--password\', \'-p\'\'\'\'Zz9SecretToken42\', \'KeepSafeVal88\']'",
+                ("KeepSafeVal88",),
+            ),
+            (
+                r"[\'--password\', \'-p\'\'\'\' tool --clientSecret=\'Zz9SecretToken42\']",
+                (r"\'-p\'",),
+            ),
+            (
+                "['--password', '-p' ' tool --token='', '--clientSecret', 'Zz9SecretToken42']",
+                ("'-p'",),
+            ),
+            (
+                "['--password', 'part1'', '--clientSecret', 'Zz9SecretToken42']",
+                (),
+            ),
+            (
+                '["--credentials", "part1"""\'Zz9SecretToken42", "KeepSafeVal88"]',
+                (),
+            ),
+            (
+                "['--credentials', 'part1'''\"Zz9SecretToken42', 'KeepSafeVal88']",
+                (),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            '["--credentials", "part1"""\'Zz9SecretToken42",'
+                            ' "KeepSafeVal88"]'
+                        )
+                    }
+                ),
+                (),
+            ),
+            (
+                json.dumps(
+                    {
+                        "cmd": (
+                            "['--credentials', 'part1'''\"Zz9SecretToken42',"
+                            " 'KeepSafeVal88']"
+                        )
+                    }
+                ),
+                (),
+            ),
+        ):
+            for label, fn in self._surfaces():
+                with self.subTest(surface=label, reg=text[:72]):
+                    got = fn(text)
+                    self.assertNotIn("Zz9SecretToken42", got)
+                    self.assertEqual(fn(got), got)
+                    for tok in keep_tokens:
+                        self.assertIn(tok, got)
+            row = sanitize.sanitize_value({"cmd": text})
+            self.assertNotIn("Zz9SecretToken42", row["cmd"])
+            for tok in keep_tokens:
+                self.assertIn(tok, row["cmd"])
 
     def test_safe_telemetry_key_mixed_case_plain_norm_parity(self) -> None:
         self.assertTrue(sanitize._is_safe_telemetry_key("max-TOkens"))

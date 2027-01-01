@@ -22927,20 +22927,12 @@ def _list_string_end(
 
 
 _AFTER_PUNCT_STRAY_RE = re.compile(
-    r"[,)\]}](?:[\s)\]}]|\\+[rnt]|\Z)|;(?:[\s]|\\+[rnt]|\Z)"
+    r"[,)\]}](?:[\s)\]}]|\\+[rnt]|\Z)|[ \t]*(?:&&|\|\||[;|])(?:[\s]|\\+[rnt]|\Z)"
     r"|[ \t]+(?:[\w.-]{1,64}[=:]|--)"
 )
 _LIST_CHUNK_CLOSE_SEP_RE = re.compile(
-    r"(?:,[ \t]*(?:['\"\\\[{(\]})\r\n]"
-    r"|(?:[+-]?\d+(?:\.\d+)?|[A-Za-z_][A-Za-z0-9_.]*"
-    r"(?:[ \t]*=[ \t]*(?:[+-]?\d+(?:\.\d+)?|[A-Za-z_][A-Za-z0-9_.]*))?)"
-    r"(?=[ \t]*(?:[,\]})]|#[^'\"\r\n\\]*(?:[\r\n]|\\+[rn]|\Z)|\\+[rn]|[\r\n]))"
-    r"|[A-Za-z_][A-Za-z0-9_.]*[ \t]*=[ \t]*['\"\[{(]"
-    r"|#[^'\"\r\n\\]*(?:[\r\n]|\\+[rn]|\Z)"
-    r"|\Z)"
-    r"|[\]})](?:[\s\]}),;|&\\'\"]|\Z))"
+    r"(?:,[ \t]*(?:['\"\\\]})\r\n]|\Z)|[\]})](?:[\s\]}),;|&\\'\"]|\Z))"
 )
-_LIST_CHUNK_SHELL_OP_RE = re.compile(r"(?:&&|\|\||[;|])(?:[\s]|\\+[rnt]|\Z)")
 
 
 def _is_adj_empty_continuation(
@@ -22953,8 +22945,8 @@ def _is_adj_empty_continuation(
 ) -> bool:
   """True when ``quote_at`` (immediately following a closed list chunk) opens one
   or more adjacent empty same-quote literals followed by a glued continuation
-  payload (word or punctuation) rather than a delimiter or stray quote. This is
-  bigquery_rest._diag_is_adj_empty_continuation."""
+  payload (word, punctuation, or opposite-quoted fragment) rather than a
+  delimiter or stray quote. This is bigquery_rest._diag_is_adj_empty_continuation."""
   key = (quote, run)
   cached = cache.get(key)
   if cached is not None and cached[0] <= quote_at < cached[1]:
@@ -22962,6 +22954,7 @@ def _is_adj_empty_continuation(
   probe = quote_at
   count = 0
   pos_after = quote_at
+  has_trailing = False
   while True:
     after_nq = _backslash_run_end(text, probe + 1, stop)
     if (
@@ -22972,6 +22965,7 @@ def _is_adj_empty_continuation(
       break
     count += 1
     pos_after = after_nq + 1
+    has_trailing = False
     next_open = _backslash_run_end(text, pos_after, stop)
     if (
         next_open < stop
@@ -22979,17 +22973,25 @@ def _is_adj_empty_continuation(
         and next_open - pos_after == run
     ):
       probe = next_open
+      has_trailing = True
       continue
     break
   if count == 0:
     return False
-  res = (
-      pos_after < stop and _AFTER_STRING_RE.match(text, pos_after, stop) is None
-  ) or (
-      probe > quote_at
-      and probe + 1 < stop
-      and _AFTER_STRING_RE.match(text, probe + 1, stop) is None
-  )
+  check_at = probe + 1 if has_trailing else pos_after
+  if check_at >= stop:
+    res = False
+  elif _AFTER_STRING_RE.match(text, check_at, stop) is None:
+    res = True
+  else:
+    opp = "'" if quote == '"' else '"'
+    opp_at = _backslash_run_end(text, check_at, stop)
+    res = (
+        opp_at < stop
+        and text[opp_at] == opp
+        and opp_at + 1 < stop
+        and _AFTER_STRING_RE.match(text, opp_at + 1, stop) is None
+    )
   cache[key] = (quote_at, pos_after, res)
   return res
 
@@ -23004,12 +23006,10 @@ def _continues_list_chunk(
     stop: int,
     pair_memo: dict[tuple[int, int, int, bool], bool],
     end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]],
-    empty_cache: dict[tuple[str, int], tuple[int, int, bool]],
 ) -> bool:
   """True when ``end`` (right after a closed continuation chunk) is followed by
-  end-of-input, a list separator, a shell operator, or another quoted fragment
-  that the list-flag loop will continue into rather than reject as a stray
-  quote."""
+  end-of-input, a list separator, or another quoted fragment that the list-flag
+  loop will continue into rather than reject as a stray quote."""
   cur = end
   while cur < stop:
     q_open = _backslash_run_end(text, cur, stop)
@@ -23027,16 +23027,20 @@ def _continues_list_chunk(
     ):
       break
     cur = q_close + 1
-  if cur > end and _AFTER_STRING_RE.match(text, cur, stop) is None:
+  if (
+      cur > end
+      and _AFTER_STRING_RE.match(text, cur, stop) is None
+      and not (
+          text[cur : cur + 1] == "\\"
+          and text[(esc_q := _backslash_run_end(text, cur, stop)) : esc_q + 1]
+          in ("'", '"')
+      )
+  ):
     return True
   next_start = _LINE_GAP_RE.match(text, cur, stop).end()
-  if (
+  if cur == end and (
       next_start >= stop
       or _LIST_CHUNK_CLOSE_SEP_RE.match(text, next_start, stop) is not None
-      or (
-          cur == end
-          and _LIST_CHUNK_SHELL_OP_RE.match(text, next_start, stop) is not None
-      )
   ):
     return True
   next_q_at = _backslash_run_end(text, next_start, stop)
@@ -23053,10 +23057,6 @@ def _continues_list_chunk(
   )
   if raw_ends_json and not (same_dq and next_start > cur):
     return False
-  if next_start == cur and _is_adj_empty_continuation(
-      text, next_q_at, next_q, next_run, stop, empty_cache
-  ):
-    return True
   if next_q == '"' and (list_opened & (next_run + 1)):
     if not _is_word_char(text, next_q_at + 1, stop):
       if not same_dq:
@@ -23086,29 +23086,19 @@ def _continues_list_chunk(
       next_start == cur
       and _AFTER_STRING_RE.match(text, next_q_at + 1, stop) is not None
   ):
-    q_opened = (around & next_run) if next_q == '"' else around
-    q_unit = next_run + 1 if next_q == '"' else 1 << around.bit_length()
     _, next_closed = _list_string_end(text, next_q_at, around, stop, end_cache)
     if next_closed:
-      after_empty = _backslash_run_end(text, next_q_at + 1, stop)
-      next_is_empty = (
-          after_empty < stop
-          and text[after_empty] == next_q
-          and after_empty - (next_q_at + 1) == next_run
-      )
-      return not (
-          next_is_empty
-          and (next_q == '"' or next_run == 0)
-          and _quotes_pair_up(
-              text,
-              next_q_at + 1,
-              q_unit,
-              q_opened,
-              False,
-              stop,
-              pair_memo,
-          )
-      )
+      if (next_q == '"' or next_run == 0) and _quotes_pair_up(
+          text,
+          next_q_at + 1,
+          next_run + 1 if next_q == '"' else 1 << around.bit_length(),
+          (around & next_run) if next_q == '"' else around,
+          False,
+          stop,
+          pair_memo,
+      ):
+        return False
+      return True
     return _AFTER_PUNCT_STRAY_RE.match(text, next_q_at + 1, stop) is None
   return True
 
@@ -23131,7 +23121,6 @@ def _list_chunk_state(
     around: int,
     pair_memo: dict[tuple[int, int, int, bool], bool],
     end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]],
-    empty_cache: dict[tuple[str, int], tuple[int, int, bool]],
 ) -> tuple[bool, bool]:
   """Returns ``(closed, clean)`` for a quoted continuation chunk at ``quote_at``:
   whether a matching quote closes it before a valid post-string delimiter, and whether
@@ -23171,18 +23160,16 @@ def _list_chunk_state(
             stop,
             pair_memo,
             end_cache,
-            empty_cache,
         )
     ):
       has_delimited_key = True
       break
-    if _AFTER_STRING_RE.match(text, end, stop) is None:
-      if content_end <= quote_at + 1 or not _is_word_char(
-          text, content_end - 1, stop
-      ):
-        has_delimited_key = True
-        break
-      continue
+    if _AFTER_STRING_RE.match(text, end, stop) is not None:
+      break
+    if content_end <= quote_at + 1 or not _is_word_char(
+        text, content_end - 1, stop
+    ):
+      has_delimited_key = True
     break
   limit = end - 1 if closed else end
   if not has_delimited_key:
@@ -23327,7 +23314,6 @@ def _collect_list_flag_spans(
                     around,
                     pair_memo,
                     end_cache,
-                    empty_cache,
                 )
                 is_stray_quote = not chunk_clean or (
                     not chunk_closed
@@ -23339,8 +23325,22 @@ def _collect_list_flag_spans(
           elif (
               next_q in ("'", '"')
               and next_start == end
-              and _AFTER_STRING_RE.match(text, next_quote_at + 1, stop)
-              is not None
+              and (
+                  _AFTER_STRING_RE.match(text, next_quote_at + 1, stop)
+                  is not None
+                  or (
+                      next_q == "'"
+                      and next_run > 0
+                      and (
+                          after_em := _backslash_run_end(
+                              text, next_quote_at + 1, stop
+                          )
+                      )
+                      < stop
+                      and text[after_em] == "'"
+                      and after_em - (next_quote_at + 1) == next_run
+                  )
+              )
           ):
             q_opened = (around & next_run) if next_q == '"' else around
             q_unit = (
@@ -23361,24 +23361,25 @@ def _collect_list_flag_spans(
                 around,
                 pair_memo,
                 end_cache,
-                empty_cache,
+            )
+            is_empty_next = (
+                (after_em := _backslash_run_end(text, next_quote_at + 1, stop))
+                < stop
+                and text[after_em] == next_q
+                and after_em - (next_quote_at + 1) == next_run
+            )
+            punct_stray = (
+                _AFTER_PUNCT_STRAY_RE.match(text, next_quote_at + 1, stop)
+                is not None
+            )
+            closed_punct_stray = (
+                punct_stray
+                and text[next_quote_at + 1 : next_quote_at + 2] not in " \t"
             )
             if chunk_closed and (
-                (is_flag_first and not chunk_clean)
+                ((is_flag_first or closed_punct_stray) and not chunk_clean)
                 or (
-                    (
-                        is_flag_first
-                        or (
-                            (
-                                after_em := _backslash_run_end(
-                                    text, next_quote_at + 1, stop
-                                )
-                            )
-                            < stop
-                            and text[after_em] == next_q
-                            and after_em - (next_quote_at + 1) == next_run
-                        )
-                    )
+                    (is_flag_first or closed_punct_stray or is_empty_next)
                     and (next_q == '"' or next_run == 0)
                     and _quotes_pair_up(
                         text,
@@ -23389,13 +23390,21 @@ def _collect_list_flag_spans(
                         stop,
                         pair_memo,
                     )
+                    and (
+                        not is_empty_next
+                        or (
+                            is_flag_first
+                            and _AFTER_PUNCT_STRAY_RE.match(
+                                text, after_em + 1, stop
+                            )
+                            is not None
+                        )
+                    )
                 )
             ):
               is_stray_quote = True
             elif not chunk_closed and (
-                (is_flag_first and not chunk_clean)
-                or _AFTER_PUNCT_STRAY_RE.match(text, next_quote_at + 1, stop)
-                is not None
+                (is_flag_first and not chunk_clean) or punct_stray
             ):
               is_stray_quote = True
           elif (
@@ -23423,7 +23432,6 @@ def _collect_list_flag_spans(
                 around,
                 pair_memo,
                 end_cache,
-                empty_cache,
             )
             if not chunk_clean:
               is_stray_quote = True
