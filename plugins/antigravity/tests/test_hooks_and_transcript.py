@@ -77549,6 +77549,226 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
         if sp_m2:
           self.assertEqual(auth_m[0]["span_id"], sp_m2)
 
+  def test_cross_batch_repeated_prompt_rewind_resets_stale_planner_slots(
+      self,
+  ) -> None:
+    """Cross-batch step_index=0 rewinds on repeated prompts reset stale used_planner_slots."""
+    cfg = config.ResolvedConfig(
+        enabled=True,
+        gcp_project="demo-gcp",
+        dataset="agent_analytics",
+        table="agent_events",
+        privacy_mode="full",
+        agy_project="demo-app",
+    )
+    prompt_hash = transcript.user_input_hash("check status")
+    old_sig = transcript.tool_step_signature(
+        {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "old file"},
+        privacy_mode="full",
+    )
+
+    # (a) Live handle_hook: repeated prompt + identical PLANNER_RESPONSE(1) reconciles slot 0.
+    env_a, tf_a, _ = self._make_env("xbatch_same_planner")
+    ca = {
+        "conversationId": "conv-xbatch-same-planner",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_a),
+    }
+
+    def fire_a(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**ca, **kw}, env=env_a, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    self._append(
+        tf_a,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "check status"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "read_file"}, {"name": "run_command"}],
+        },
+        {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "old file"},
+    )
+    fire_a("PreInvocation", lastUserInput="check status")
+    fire_a("PreToolUse", stepIdx=2, toolCall={"name": "read_file"})
+    fire_a("PostToolUse", stepIdx=2, toolCall={"name": "read_file"}, result="old file")
+    fire_a("PreInvocation", lastUserInput="check status")
+    self._append(
+        tf_a,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "check status"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "read_file"}, {"name": "run_command"}],
+        },
+        {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "new file 2"},
+    )
+    sp_a2 = fire_a("PreToolUse", stepIdx=2, toolCall={"name": "read_file"})[-1]["span_id"]
+    r_a2 = fire_a("PostToolUse", stepIdx=2, toolCall={"name": "read_file"}, result="new file 2")
+    tcs_a = [r for r in r_a2 if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs_a), 1)
+    self.assertEqual(tcs_a[0]["span_id"], sp_a2)
+    attrs_a = json.loads(str(tcs_a[0]["attributes"]))
+    self.assertEqual(attrs_a.get("tool_name"), "read_file")
+    self.assertFalse(bool(attrs_a.get("transcript_pending")))
+
+    # (b) Live handle_hook: repeated prompt + omitted PLANNER_RESPONSE(1) clears stale slot.
+    env_b, tf_b, _ = self._make_env("xbatch_omit_planner")
+    cb = {
+        "conversationId": "conv-xbatch-omit-planner",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_b),
+    }
+
+    def fire_b(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**cb, **kw}, env=env_b, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    self._append(
+        tf_b,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "check status"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "read_file"}, {"name": "run_command"}],
+        },
+        {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "old file"},
+    )
+    fire_b("PreInvocation", lastUserInput="check status")
+    fire_b("PreToolUse", stepIdx=2, toolCall={"name": "read_file"})
+    fire_b("PostToolUse", stepIdx=2, toolCall={"name": "read_file"}, result="old file")
+    fire_b("PreInvocation", lastUserInput="check status")
+    self._append(
+        tf_b,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "check status"},
+        {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "wrote file 2"},
+    )
+    sp_b2 = fire_b("PreToolUse", stepIdx=2, toolCall={"name": "write_file"})[-1]["span_id"]
+    r_b2 = fire_b("PostToolUse", stepIdx=2, toolCall={"name": "write_file"}, result="wrote file 2")
+    tcs_b = [r for r in r_b2 if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs_b), 1)
+    self.assertEqual(tcs_b[0]["span_id"], sp_b2)
+    attrs_b = json.loads(str(tcs_b[0]["attributes"]))
+    self.assertEqual(attrs_b.get("tool_name"), "write_file")
+    self.assertFalse(bool(attrs_b.get("transcript_pending")))
+
+    # (c) Live incremental preview with two step_index=2 candidates aligns slot 0 and slot 1.
+    env_c, tf_c, _ = self._make_env("xbatch_preview_cand")
+    cc = {
+        "conversationId": "conv-xbatch-preview-cand",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_c),
+    }
+
+    def fire_c(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev, {**cc, **kw}, env=env_c, enqueue_fn=lambda _c, r: out.extend(r)
+      )
+      return out
+
+    self._append(
+        tf_c,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "check status"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "read_file"}, {"name": "write_file"}],
+        },
+        {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "old file"},
+    )
+    fire_c("PreInvocation", lastUserInput="check status")
+    fire_c("PreToolUse", stepIdx=2, toolCall={"name": "read_file"})
+    fire_c("PostToolUse", stepIdx=2, toolCall={"name": "read_file"}, result="old file")
+    fire_c("PreInvocation", lastUserInput="check status")
+    self._append(
+        tf_c,
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "check status"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [{"name": "read_file"}, {"name": "write_file"}],
+        },
+        {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "new file 2"},
+        {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "wrote file 2"},
+    )
+    sp_c2 = fire_c("PreToolUse", stepIdx=2, toolCall={"name": "read_file"})[-1]["span_id"]
+    r_c2 = fire_c("PostToolUse", stepIdx=2, toolCall={"name": "read_file"}, result="new file 2")
+    tcs_c = [r for r in r_c2 if r["event_type"] == "TOOL_COMPLETED"]
+    by_tool_c = {
+        json.loads(str(r["attributes"])).get("tool_name"): (
+            r["span_id"],
+            json.loads(str(r["content"])).get("result"),
+        )
+        for r in tcs_c
+    }
+    self.assertEqual(len(tcs_c), 2)
+    self.assertEqual(by_tool_c.get("read_file"), (sp_c2, "new file 2"))
+    self.assertIsNotNone(by_tool_c.get("write_file"))
+    self.assertEqual(by_tool_c["write_file"][1], "wrote file 2")
+
+    # (d) Direct steps_to_rows cross-batch: identical PLANNER_RESPONSE(1) and omitted PLANNER_RESPONSE(1).
+    rows_d1 = transcript.steps_to_rows(
+        [
+            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "check status"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "read_file"}, {"name": "run_command"}],
+            },
+            {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "new file 2"},
+        ],
+        cfg,
+        "conv-xbatch-d1",
+        invocation_id="conv-xbatch-d1:inv-2",
+        trace_id="t2",
+        parent_span_id="p2",
+        emitted_steps={0, 1, 2},
+        emitted_user_input_hashes={prompt_hash},
+        planner_tool_calls={"1": [{"name": "read_file"}, {"name": "run_command"}]},
+        used_planner_slots={"1": [0]},
+        emitted_tool_steps={2},
+        emitted_tool_sigs={"2": old_sig},
+    )
+    tcs_d1 = [r for r in rows_d1 if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs_d1), 1)
+    self.assertEqual(json.loads(str(tcs_d1[0]["attributes"])).get("tool_name"), "read_file")
+
+    rows_d2 = transcript.steps_to_rows(
+        [
+            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "check status"},
+            {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "new write 2"},
+        ],
+        cfg,
+        "conv-xbatch-d2",
+        invocation_id="conv-xbatch-d2:inv-2",
+        trace_id="t2",
+        parent_span_id="p2",
+        emitted_steps={0, 1, 2},
+        emitted_user_input_hashes={prompt_hash},
+        planner_tool_calls={"1": [{"name": "read_file"}, {"name": "run_command"}]},
+        used_planner_slots={"1": [0]},
+        emitted_tool_steps={2},
+        emitted_tool_sigs={"2": old_sig},
+    )
+    tcs_d2 = [r for r in rows_d2 if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs_d2), 1)
+    self.assertNotEqual(
+        json.loads(str(tcs_d2[0]["attributes"])).get("tool_name"), "run_command"
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

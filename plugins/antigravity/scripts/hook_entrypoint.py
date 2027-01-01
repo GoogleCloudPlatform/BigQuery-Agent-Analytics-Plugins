@@ -12475,9 +12475,31 @@ def handle_hook(
             out_p.append((c_idx, cand))
           return out_p
 
+        def _preview_active_meta(
+            s_key_p: str,
+        ) -> list[tuple[int, Mapping[str, Any]]]:
+          if not s_key_p:
+            return []
+          out_a: list[tuple[int, Mapping[str, Any]]] = []
+          for c_idx, cand in enumerate(
+              transcript_mod._step_meta_candidates(
+                  step_tool_meta, step_tool_meta_queue, s_key_p
+              )
+          ):
+            c_span = str(cand.get("span_id") or "")
+            if (
+                cand.get("reconciled") is True
+                or (bool(c_span) and c_span in eff_consumed_spans_inc)
+                or (s_key_p, c_idx) in eff_consumed_meta_inc
+            ):
+              continue
+            out_a.append((c_idx, cand))
+          return out_a
+
         def _advance_batch_preview_to(upto_pos: int) -> None:
           nonlocal preview_cursor, preview_max_step_idx
           while preview_cursor < upto_pos:
+            prev_pos = preview_cursor
             prev_s = new_steps[preview_cursor]
             preview_cursor += 1
             prev_idx = prev_s.get("step_index")
@@ -12513,7 +12535,21 @@ def handle_hook(
                     transcript_mod.user_input_hash(u_text_p) if u_text_p else ""
                 )
                 rewound_p = bool(
-                    prev_max_p is not None and prev_idx <= prev_max_p
+                    (prev_max_p is not None and prev_idx <= prev_max_p)
+                    or not transcript_mod._user_input_reuses_same_turn_prefix(
+                        new_steps,
+                        prev_pos,
+                        prev_idx,
+                        emitted_steps=eff_emitted_steps_inc,
+                        turn_planner_steps=eff_turn_planner_steps_inc,
+                        planner_tool_calls=eff_planner_inc,
+                        used_planner_slots=eff_used_inc,
+                        emitted_tool_steps=eff_emitted_inc,
+                        emitted_tool_sigs=eff_emitted_sigs_inc,
+                        privacy_mode=eff_sig_pm_inc,
+                        unconsumed_meta_for_step=_preview_active_meta,
+                        trace_id=trace_id,
+                    )
                 )
                 if (
                     not rewound_p
