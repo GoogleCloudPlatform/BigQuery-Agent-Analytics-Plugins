@@ -1712,6 +1712,8 @@ python3 -B plugins/antigravity/scripts/bqaa_agy.py backfill
 python3 -B plugins/antigravity/scripts/bqaa_agy.py flush --wait --timeout 60
 
 # Import historical transcript_full.jsonl files (dry-run or flush to BigQuery)
+# To override the inferred ID, pass --conversation-id with a nonblank value.
+# The override requires exactly one transcript. Omit it for batch imports.
 python3 -B plugins/antigravity/scripts/bqaa_agy.py import /path/to/transcript_full.jsonl --dry-run
 python3 -B plugins/antigravity/scripts/bqaa_agy.py import ~/.gemini/antigravity/brain --flush
 
