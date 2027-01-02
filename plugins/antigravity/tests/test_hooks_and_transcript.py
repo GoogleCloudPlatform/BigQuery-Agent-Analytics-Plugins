@@ -82362,6 +82362,168 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
     tcs2 = [r for r in r_stop2 if r["event_type"] == "TOOL_COMPLETED"]
     self.assertEqual([(r["span_id"], r["status"]) for r in tcs2], [(sp1_p, "ERROR"), (sp2_p, "OK")])
 
+  def test_prior_stopped_only_meta_excluded_from_early_timeout_bipartite_cands(
+      self,
+  ) -> None:
+    """Prior-turn stopped_ms-only meta must not poison early_timeout_match other_nonfailed_cands."""
+    # Turn 1 cancels stepIdx=2 at 11.0s; Turn 2 runs same-second timeout + retry at stepIdx=2 flushed at Stop.
+    env, tf, _ = self._make_env("prior_stopped_bipartite")
+    base = {
+        "conversationId": "conv-prior-stopped-bipartite",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf),
+    }
+
+    def fire(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(
+            ev, {**base, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+      return out
+
+    fire("PreInvocation", 1700000010.0, lastUserInput="turn 1", executionId="ex1")
+    sp1_t1 = [
+        r["span_id"]
+        for r in fire(
+            "PreToolUse",
+            1700000010.2,
+            stepIdx=2,
+            toolCall={"id": "c1", "name": "run_command"},
+            executionId="ex1",
+        )
+        if r["event_type"] == "TOOL_STARTING"
+    ][0]
+    fire("Stop", 1700000011.0, executionId="ex1")
+
+    r_inv2 = fire("PreInvocation", 1700000011.1, lastUserInput="turn 2", executionId="ex2")
+    inv2 = [r["invocation_id"] for r in r_inv2 if r["event_type"] == "INVOCATION_STARTING"][0]
+    sp2_to = [
+        r["span_id"]
+        for r in fire(
+            "PreToolUse",
+            1700000011.2,
+            stepIdx=2,
+            toolCall={"id": "c2", "name": "run_command"},
+            executionId="ex2",
+        )
+        if r["event_type"] == "TOOL_STARTING"
+    ][0]
+    fire(
+        "PostToolUse",
+        1700000011.3,
+        stepIdx=2,
+        toolCall={"id": "c2", "name": "run_command"},
+        executionId="ex2",
+        error="Command timed out",
+        result="",
+    )
+    sp3_ok = [
+        r["span_id"]
+        for r in fire(
+            "PreToolUse",
+            1700000011.4,
+            stepIdx=2,
+            toolCall={"id": "c3", "name": "run_command"},
+            executionId="ex2",
+        )
+        if r["event_type"] == "TOOL_STARTING"
+    ][0]
+    fire(
+        "PostToolUse",
+        1700000011.5,
+        stepIdx=2,
+        toolCall={"id": "c3", "name": "run_command"},
+        executionId="ex2",
+        error="",
+        result="retry ok\nCommand exited with code 0.",
+    )
+    self._append(
+        tf,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "created_at": "2023-11-14T22:13:31Z",
+            "content": "timed out partial",
+        },
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:31Z",
+            "content": "retry ok\nCommand exited with code 0.",
+        },
+    )
+    r_stop = fire("Stop", 1700000012.0, executionId="ex2")
+    tcs = [r for r in r_stop if r["event_type"] == "TOOL_COMPLETED"]
+    actual = [
+        (
+            r["invocation_id"],
+            r["span_id"],
+            r["status"],
+            json.loads(str(r["attributes"])).get("tool_call_id"),
+        )
+        for r in tcs
+    ]
+    self.assertEqual(
+        actual,
+        [(inv2, sp2_to, "ERROR", "c2"), (inv2, sp3_ok, "OK", "c3")],
+    )
+    self.assertFalse(any(r["span_id"] == sp1_t1 for r in tcs))
+
+    # Positive control: a genuine same-turn non-failed candidate still blocks early_timeout_match.
+    env2, tf2, _ = self._make_env("same_turn_bipartite_ctrl")
+    base2 = {
+        "conversationId": "conv-same-turn-bipartite-ctrl",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf2),
+    }
+
+    def fire2(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(
+            ev, {**base2, **kw}, env=env2, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+      return out
+
+    fire2("PreInvocation", 1700000011.0, lastUserInput="ctrl", executionId="ex-ctrl")
+    sp_a = [
+        r["span_id"]
+        for r in fire2(
+            "PreToolUse", 1700000011.1, stepIdx=2, toolCall={"id": "ca", "name": "run_command"}, executionId="ex-ctrl"
+        )
+        if r["event_type"] == "TOOL_STARTING"
+    ][0]
+    fire2("PostToolUse", 1700000011.2, stepIdx=2, toolCall={"id": "ca", "name": "run_command"}, executionId="ex-ctrl", error="", result="ok a\nCommand exited with code 0.")
+    sp_to_c = [
+        r["span_id"]
+        for r in fire2(
+            "PreToolUse", 1700000011.3, stepIdx=2, toolCall={"id": "ct", "name": "run_command"}, executionId="ex-ctrl"
+        )
+        if r["event_type"] == "TOOL_STARTING"
+    ][0]
+    fire2("PostToolUse", 1700000011.4, stepIdx=2, toolCall={"id": "ct", "name": "run_command"}, executionId="ex-ctrl", error="Command timed out", result="")
+    sp_b = [
+        r["span_id"]
+        for r in fire2(
+            "PreToolUse", 1700000011.5, stepIdx=2, toolCall={"id": "cb", "name": "run_command"}, executionId="ex-ctrl"
+        )
+        if r["event_type"] == "TOOL_STARTING"
+    ][0]
+    fire2("PostToolUse", 1700000011.6, stepIdx=2, toolCall={"id": "cb", "name": "run_command"}, executionId="ex-ctrl", error="", result="ok b\nCommand exited with code 0.")
+    self._append(
+        tf2,
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "created_at": "2023-11-14T22:13:31Z", "content": "ok a\nCommand exited with code 0."},
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "created_at": "2023-11-14T22:13:31Z", "content": "ok b\nCommand exited with code 0."},
+    )
+    r_stop_c = fire2("Stop", 1700000012.0, executionId="ex-ctrl")
+    tcs_c = [r for r in r_stop_c if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual([(r["span_id"], r["status"]) for r in tcs_c], [(sp_a, "OK"), (sp_b, "OK")])
+    self.assertFalse(any(r["span_id"] == sp_to_c for r in tcs_c))
+
 
 if __name__ == "__main__":
   unittest.main()

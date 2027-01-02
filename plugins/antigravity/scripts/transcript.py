@@ -2869,7 +2869,9 @@ def steps_to_rows(
 
           other_nonfailed_cands = [
               (o_idx, o_cand) for o_idx, o_cand in unconsumed_candidates
-              if o_idx not in (matched_cand_idx, early_timeout_match[0]) and o_cand.get("failed") is not True
+              if o_idx not in (matched_cand_idx, early_timeout_match[0])
+              and o_cand.get("failed") is not True
+              and not _is_prior_stopped_only_meta(o_cand, t_id)
           ]
           comp_cands: list[Mapping[str, Any]] = [meta]
           seen_cands: set[int] = {matched_cand_idx}
