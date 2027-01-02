@@ -81417,6 +81417,1113 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
               self.assertNotIn("eh", item)
               self.assertNotIn("eh2", item)
 
+  def test_same_id_timeout_retry_post_tool_use_does_not_steal_disagreeing_prior_step(
+      self,
+  ) -> None:
+    """Retry PostToolUse does not steal a soft-reserved ended-timeout step whose content disagrees."""
+    for case_name, tool_name, step_type, s1_content, s1_ec, s2_content, s2_ec, delivery in (
+        (
+            "cmd_exit0_s1_at_post2",
+            "run_command",
+            "RUN_COMMAND",
+            "timed out partial\nCommand exited with code 0.",
+            0,
+            "retry ok\nCommand exited with code 0.",
+            0,
+            "split",
+        ),
+        (
+            "read_file_no_exit_s1_at_post2",
+            "read_file",
+            "VIEW_FILE",
+            "stale timed out read",
+            None,
+            "fresh retry read",
+            None,
+            "split",
+        ),
+        (
+            "cmd_exit0_both_at_post2",
+            "run_command",
+            "RUN_COMMAND",
+            "timed out partial\nCommand exited with code 0.",
+            0,
+            "retry ok\nCommand exited with code 0.",
+            0,
+            "both_at_post2",
+        ),
+        (
+            "cmd_exit0_retry_only_guard",
+            "run_command",
+            "RUN_COMMAND",
+            "",
+            0,
+            "retry ok\nCommand exited with code 0.",
+            0,
+            "retry_only",
+        ),
+    ):
+      with self.subTest(case=case_name):
+        env, tf, _ = self._make_env(f"r33_1a_{case_name}")
+        base = {
+            "conversationId": f"conv-r33-1a-{case_name}",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+        }
+
+        def fire(
+            ev: str, t_sec: float, **kw: object
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          with mock.patch("time.time", return_value=t_sec):
+            hook_entrypoint.handle_hook(
+                ev, {**base, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+            )
+          return out
+
+        tc = {"id": "cid-1a", "name": tool_name}
+        fire("PreInvocation", 1700000009.0, lastUserInput="timeout retry")
+        r_pre1 = fire("PreToolUse", 1700000010.0, stepIdx=2, toolCall=tc)
+        sp1 = [r["span_id"] for r in r_pre1 if r["event_type"] == "TOOL_STARTING"][0]
+        fire(
+            "PostToolUse",
+            1700000010.2,
+            stepIdx=2,
+            toolCall=tc,
+            error="Command timed out",
+            result="",
+        )
+        r_pre2 = fire("PreToolUse", 1700000010.5, stepIdx=2, toolCall=tc)
+        sp2 = [r["span_id"] for r in r_pre2 if r["event_type"] == "TOOL_STARTING"][0]
+        self.assertNotEqual(sp1, sp2)
+        s1_row: dict[str, object] = {
+            "step_index": 2,
+            "type": step_type,
+            "status": "DONE",
+            "tool_call_id": "cid-1a",
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": s1_content,
+        }
+        if s1_ec is not None:
+          s1_row["exit_code"] = s1_ec
+        s2_row: dict[str, object] = {
+            "step_index": 2,
+            "type": step_type,
+            "status": "DONE",
+            "tool_call_id": "cid-1a",
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": s2_content,
+        }
+        if s2_ec is not None:
+          s2_row["exit_code"] = s2_ec
+        if delivery == "split":
+          self._append(tf, s1_row)
+        elif delivery == "both_at_post2":
+          self._append(tf, s1_row)
+          self._append(tf, s2_row)
+        else:
+          self._append(tf, s2_row)
+        r_post2 = fire(
+            "PostToolUse",
+            1700000010.8,
+            stepIdx=2,
+            toolCall=tc,
+            error="",
+            result=s2_content,
+        )
+        if delivery == "split":
+          self._append(tf, s2_row)
+        r_stop = fire("Stop", 1700000012.0)
+        post2_tcs = [r for r in r_post2 if r["event_type"] == "TOOL_COMPLETED"]
+        stop_tcs = [r for r in r_stop if r["event_type"] == "TOOL_COMPLETED"]
+        if delivery == "retry_only":
+          self.assertEqual([(r["span_id"], r["status"]) for r in post2_tcs], [(sp2, "OK")])
+          self.assertEqual(stop_tcs, [])
+        elif delivery == "both_at_post2":
+          self.assertEqual(
+              [(r["span_id"], r["status"]) for r in post2_tcs],
+              [(sp1, "ERROR"), (sp2, "OK")],
+          )
+          self.assertEqual(stop_tcs, [])
+        else:
+          self.assertEqual(
+              [(r["span_id"], r["status"]) for r in post2_tcs],
+              [(sp1, "ERROR"), (sp2, "OK")],
+          )
+          self.assertEqual([(r["span_id"], r["status"]) for r in stop_tcs], [(sp2, "OK")])
+
+  def test_delayed_same_second_retry_reconciles_scrubbed_outcome_after_prior_attempt_consumed(
+      self,
+  ) -> None:
+    """Delayed same-second retry with scrubbed PostToolUse reconciles ERROR once prior attempt is accounted for, while preserving guards."""
+    for use_cid, pm, delivery in (
+        (True, "metadata_only", "retry_post"),
+        (True, "metadata_only", "stop"),
+        (True, "full", "stop"),
+        (False, "metadata_only", "retry_post"),
+        (False, "metadata_only", "stop"),
+    ):
+      with self.subTest(use_cid=use_cid, pm=pm, delivery=delivery):
+        tag = f"r33_1b_{use_cid}_{pm}_{delivery}"
+        env, tf, _ = self._make_env(tag)
+        env["BQAA_PRIVACY_MODE"] = pm
+        base = {
+            "conversationId": f"conv-{tag}",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+        }
+
+        def fire(
+            ev: str, t_sec: float, **kw: object
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          with mock.patch("time.time", return_value=t_sec):
+            hook_entrypoint.handle_hook(
+                ev, {**base, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+            )
+          return out
+
+        tc = {"id": "cid-1b", "name": "run_command"} if use_cid else {"name": "run_command"}
+        fire("PreInvocation", 1700000009.0, lastUserInput="delayed retry")
+        r_pre1 = fire("PreToolUse", 1700000010.0, stepIdx=2, toolCall=tc)
+        sp1 = [r["span_id"] for r in r_pre1 if r["event_type"] == "TOOL_STARTING"][0]
+        fire("PostToolUse", 1700000010.2, stepIdx=2, toolCall=tc, error="", result="")
+        r_pre2 = fire("PreToolUse", 1700000010.4, stepIdx=2, toolCall=tc)
+        sp2 = [r["span_id"] for r in r_pre2 if r["event_type"] == "TOOL_STARTING"][0]
+        s1_row: dict[str, object] = {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "ERROR",
+            "exit_code": 1,
+            "error": "fail 1",
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": "f1",
+        }
+        s2_row: dict[str, object] = {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "ERROR",
+            "exit_code": 2,
+            "error": "fail 2",
+            "created_at": "2023-11-14T22:13:30Z",
+            "content": "f2",
+        }
+        if use_cid:
+          s1_row["tool_call_id"] = "cid-1b"
+          s2_row["tool_call_id"] = "cid-1b"
+        if delivery == "retry_post":
+          self._append(tf, s1_row)
+          self._append(tf, s2_row)
+        r_post2 = fire("PostToolUse", 1700000010.6, stepIdx=2, toolCall=tc, error="", result="")
+        if delivery == "stop":
+          self._append(tf, s1_row)
+          self._append(tf, s2_row)
+        r_stop = fire("Stop", 1700000012.0)
+        reconciled_tcs = [
+            r
+            for r in (*r_post2, *r_stop)
+            if r["event_type"] == "TOOL_COMPLETED" and r["status"] == "ERROR"
+        ]
+        self.assertEqual([r["span_id"] for r in reconciled_tcs], [sp1, sp2])
+        all_spans = {
+            r["span_id"]
+            for r in (*r_post2, *r_stop)
+            if r["event_type"] == "TOOL_COMPLETED"
+        }
+        self.assertTrue(all_spans.issubset({sp1, sp2}))
+
+    # Guards on _prior_attempts_accounted_for_cand and newer non-failed step preference.
+    ts_10 = 1798761610000
+    m1 = {
+        "span_id": "sp1",
+        "tool_name": "run_command",
+        "tool_call_id": "c1",
+        "trace_id": "t1",
+        "ended_ms": ts_10 + 200,
+    }
+    m2_open = {
+        "span_id": "sp2",
+        "tool_name": "run_command",
+        "tool_call_id": "c1",
+        "trace_id": "t1",
+        "reused_step": True,
+        "same_id_after_ms": ts_10 + 300,
+    }
+    m2_ended = {**m2_open, "ended_ms": ts_10 + 500}
+    m3_ended = {
+        "span_id": "sp3",
+        "tool_name": "run_command",
+        "tool_call_id": "c1",
+        "trace_id": "t1",
+        "reused_step": True,
+        "same_id_after_ms": ts_10 + 600,
+        "ended_ms": ts_10 + 800,
+    }
+    m_other_tool = {
+        "span_id": "sp_other",
+        "tool_name": "read_file",
+        "tool_call_id": "c_other",
+        "trace_id": "t1",
+        "ended_ms": ts_10 + 100,
+    }
+    # Open span never qualifies even when prior attempt was consumed.
+    self.assertFalse(
+        transcript._prior_attempts_accounted_for_cand(
+            "2", 1, m2_open, [m1, m2_open], consumed_meta_entries={("2", 0)}, consumed_spans={"sp1"}
+        )
+    )
+    # 3-attempt queue: m3 cannot skip unconsumed m2.
+    self.assertFalse(
+        transcript._prior_attempts_accounted_for_cand(
+            "2", 2, m3_ended, [m1, m2_ended, m3_ended], consumed_meta_entries={("2", 0)}, consumed_spans={"sp1"}
+        )
+    )
+    self.assertTrue(
+        transcript._prior_attempts_accounted_for_cand(
+            "2", 2, m3_ended, [m1, m2_ended, m3_ended], consumed_meta_entries={("2", 0), ("2", 1)}, consumed_spans={"sp1", "sp2"}
+        )
+    )
+    # Parallel unrelated tool cannot vouch for m2.
+    self.assertFalse(
+        transcript._prior_attempts_accounted_for_cand(
+            "2", 1, m2_ended, [m_other_tool, m2_ended], consumed_meta_entries={("2", 0)}, consumed_spans={"sp_other"}
+        )
+    )
+    # Newer non-failed step [s1(ERR), s2(ERR), s3(OK)] keeps m2 from stealing s2(ERR).
+    cfg = config.ResolvedConfig(
+        enabled=True,
+        gcp_project="demo-gcp",
+        dataset="agent_analytics",
+        table="agent_events",
+        privacy_mode="full",
+        agy_project="demo-app",
+    )
+    steps_3 = [
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "ERROR", "tool_call_id": "c1", "exit_code": 1, "error": "e1", "created_at": "2027-01-01T00:00:10Z"},
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "ERROR", "tool_call_id": "c1", "exit_code": 2, "error": "e2", "created_at": "2027-01-01T00:00:10Z"},
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "tool_call_id": "c1", "exit_code": 0, "content": "ok", "created_at": "2027-01-01T00:00:10Z"},
+    ]
+    rows_3 = transcript.steps_to_rows(
+        steps_3,
+        cfg,
+        "conv-guard-newer-ok",
+        trace_id="t1",
+        invocation_id="inv-1",
+        step_tool_meta={"2": m2_ended},
+        step_tool_meta_queue={"2": [m1]},
+    )
+    tcs_3 = [r for r in rows_3 if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(
+        [(r["span_id"], r["status"]) for r in tcs_3 if r["span_id"] in {"sp1", "sp2"}],
+        [("sp1", "ERROR"), ("sp2", "OK")],
+    )
+
+  def test_early_timeout_switch_requires_bipartite_match_for_later_nonfailed_calls(
+      self,
+  ) -> None:
+    """early_timeout_match requires a bipartite matching of all relevant non-failed metas onto later steps."""
+    cfg = config.ResolvedConfig(
+        enabled=True,
+        gcp_project="demo-gcp",
+        dataset="agent_analytics",
+        table="agent_events",
+        privacy_mode="full",
+        agy_project="demo-app",
+    )
+    ts_10 = 1798761610000
+    # Repro A: cross-second 3rd OK call (after_ms=101.5s) fits only s2 (102s), not s1 (100s).
+    m0_to = {"span_id": "sp0_to", "tool_name": "run_command", "trace_id": "t1", "failed": True, "hook_error": "Command timed out", "ended_ms": ts_10 + 200}
+    m1_ok = {"span_id": "sp1_ok", "tool_name": "run_command", "trace_id": "t1", "failed": False, "exit_code": 0, "after_ms": ts_10 + 300, "ended_ms": ts_10 + 800}
+    m2_ok = {"span_id": "sp2_ok", "tool_name": "run_command", "trace_id": "t1", "failed": False, "exit_code": 0, "after_ms": ts_10 + 1500, "ended_ms": ts_10 + 2400}
+    steps_a = [
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "content": "c1", "created_at": "2027-01-01T00:00:10Z"},
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "content": "c2", "created_at": "2027-01-01T00:00:12Z"},
+    ]
+    rows_a = transcript.steps_to_rows(
+        steps_a, cfg, "conv-2a-a", trace_id="t1", invocation_id="inv-1",
+        step_tool_meta={"2": m2_ok}, step_tool_meta_queue={"2": [m0_to, m1_ok]},
+    )
+    self.assertEqual(
+        [(r["span_id"], r["status"]) for r in rows_a if r["event_type"] == "TOOL_COMPLETED"],
+        [("sp1_ok", "OK"), ("sp2_ok", "OK")],
+    )
+
+    # Repro B: different tools at same step_index (run_command+write_file and read_file+write_file).
+    for t1_name, t1_type, t1_ec in (("run_command", "RUN_COMMAND", 0), ("read_file", "VIEW_FILE", None)):
+      with self.subTest(repro_b=t1_name):
+        mb0 = {"span_id": "sp0_to", "tool_name": t1_name, "trace_id": "t1", "failed": True, "hook_error": "timed out", "ended_ms": ts_10 + 200}
+        mb1: dict[str, object] = {"span_id": "sp1_ok", "tool_name": t1_name, "trace_id": "t1", "failed": False, "after_ms": ts_10 + 250, "ended_ms": ts_10 + 500}
+        if t1_ec is not None:
+          mb1["exit_code"] = t1_ec
+        mb2 = {"span_id": "sp2_wr", "tool_name": "write_file", "trace_id": "t1", "failed": False, "after_ms": ts_10 + 550, "ended_ms": ts_10 + 800}
+        st_b1: dict[str, object] = {"step_index": 2, "type": t1_type, "status": "DONE", "content": "ok1", "created_at": "2027-01-01T00:00:10Z"}
+        if t1_ec is not None:
+          st_b1["exit_code"] = t1_ec
+        st_b2 = {"step_index": 2, "type": "WRITE_TO_FILE", "status": "DONE", "content": "ok2", "created_at": "2027-01-01T00:00:10Z"}
+        rows_b = transcript.steps_to_rows(
+            [st_b1, st_b2], cfg, f"conv-2a-b-{t1_name}", trace_id="t1", invocation_id="inv-1",
+            step_tool_meta={"2": mb2}, step_tool_meta_queue={"2": [mb0, mb1]},
+        )
+        self.assertEqual(
+            [(r["span_id"], r["status"]) for r in rows_b if r["event_type"] == "TOOL_COMPLETED"],
+            [("sp1_ok", "OK"), ("sp2_wr", "OK")],
+        )
+
+    # Hall-marriage trap: 4 steps, 3 non-failed metas (m1 fits s1..s4, m2 & m3 both fit ONLY s4).
+    mh0 = {"span_id": "sp0_to", "tool_name": "run_command", "trace_id": "t1", "failed": True, "hook_error": "timed out", "ended_ms": ts_10 + 100}
+    mh1 = {"span_id": "sp1_ok", "tool_name": "run_command", "trace_id": "t1", "failed": False, "exit_code": 0, "after_ms": ts_10 + 200, "ended_ms": ts_10 + 400}
+    mh2 = {"span_id": "sp2_ok", "tool_name": "run_command", "trace_id": "t1", "failed": False, "exit_code": 0, "after_ms": ts_10 + 3500, "ended_ms": ts_10 + 3700}
+    mh3 = {"span_id": "sp3_ok", "tool_name": "run_command", "trace_id": "t1", "failed": False, "exit_code": 0, "after_ms": ts_10 + 3600, "ended_ms": ts_10 + 3800}
+    steps_h = [
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "content": f"h{i}", "created_at": f"2027-01-01T00:00:{10 + i}Z"}
+        for i in range(4)
+    ]
+    rows_h = transcript.steps_to_rows(
+        steps_h, cfg, "conv-2a-hall", trace_id="t1", invocation_id="inv-1",
+        step_tool_meta={"2": mh3}, step_tool_meta_queue={"2": [mh0, mh1, mh2]},
+    )
+    tcs_h = [r for r in rows_h if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual((tcs_h[0]["span_id"], tcs_h[0]["status"]), ("sp1_ok", "OK"))
+
+    # Positive guard: 2-call and 3-call genuine timeout + OK retries still switch s1 to sp0_to.
+    rows_pos2 = transcript.steps_to_rows(
+        steps_a, cfg, "conv-2a-pos2", trace_id="t1", invocation_id="inv-1",
+        step_tool_meta={"2": m1_ok}, step_tool_meta_queue={"2": [m0_to]},
+    )
+    self.assertEqual(
+        [(r["span_id"], r["status"]) for r in rows_pos2 if r["event_type"] == "TOOL_COMPLETED"],
+        [("sp0_to", "ERROR"), ("sp1_ok", "OK")],
+    )
+    steps_pos3 = [
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "content": "p1", "created_at": "2027-01-01T00:00:10Z"},
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "content": "p2", "created_at": "2027-01-01T00:00:11Z"},
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "content": "p3", "created_at": "2027-01-01T00:00:12Z"},
+    ]
+    rows_pos3 = transcript.steps_to_rows(
+        steps_pos3, cfg, "conv-2a-pos3", trace_id="t1", invocation_id="inv-1",
+        step_tool_meta={"2": m2_ok}, step_tool_meta_queue={"2": [m0_to, m1_ok]},
+    )
+    self.assertEqual(
+        [(r["span_id"], r["status"]) for r in rows_pos3 if r["event_type"] == "TOOL_COMPLETED"],
+        [("sp0_to", "ERROR"), ("sp1_ok", "OK"), ("sp2_ok", "OK")],
+    )
+
+  def test_idle_post_stop_execution_id_emits_when_stop_omitted_execution_id(
+      self,
+  ) -> None:
+    """Idle post-Stop PostToolUse with executionId emits when PreInvocation/Stop omitted executionId, while stale prior-turn execIds remain suppressed."""
+    env, tf, _ = self._make_env("r33_2b_idle")
+    base = {
+        "conversationId": "conv-r33-2b-idle",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf),
+    }
+
+    def fire(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(
+            ev, {**base, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+      return out
+
+    tc1 = {"id": "cid-2b-1", "name": "run_command"}
+    tc2 = {"id": "cid-2b-2", "name": "run_command"}
+    r_inv1 = fire("PreInvocation", 1700000009.0, lastUserInput="turn 1")
+    t1_inv_id = [r["invocation_id"] for r in r_inv1 if r["event_type"] == "INVOCATION_STARTING"][0]
+    t1_trace_id = [r["trace_id"] for r in r_inv1 if r["event_type"] == "INVOCATION_STARTING"][0]
+    fire("PreToolUse", 1700000010.0, stepIdx=1, toolCall=tc1, executionId="ex1")
+    self._append(
+        tf,
+        {
+            "step_index": 1,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:30Z",
+            "tool_call_id": "cid-2b-1",
+            "content": "ok1",
+        },
+    )
+    fire(
+        "PostToolUse",
+        1700000010.2,
+        stepIdx=1,
+        toolCall=tc1,
+        executionId="ex1",
+        error="",
+        result="ok1",
+    )
+    fire("Stop", 1700000011.0)
+    self._append(
+        tf,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:31Z",
+            "tool_call_id": "cid-2b-2",
+            "content": "late ok2",
+        },
+    )
+    r_late1 = fire(
+        "PostToolUse",
+        1700000012.0,
+        stepIdx=2,
+        toolCall=tc2,
+        executionId="ex1",
+        error="",
+        result="late ok2",
+    )
+    tcs_late1 = [r for r in r_late1 if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tcs_late1), 1)
+    self.assertEqual(tcs_late1[0]["status"], "OK")
+
+    # Guard 1: after Turn 2 (also without executionId) stops, a genuinely
+    # start-less late Turn-1 ex1 callback routes back to Turn 1's own
+    # attribution (zero Turn-2 leakage), while a callback reusing Turn 2's
+    # tool_call_id is suppressed.
+    r_inv2 = fire("PreInvocation", 1700000020.0, lastUserInput="turn 2")
+    t2_inv_id = [r["invocation_id"] for r in r_inv2 if r["event_type"] == "INVOCATION_STARTING"][0]
+    fire("PreToolUse", 1700000020.1, stepIdx=3, toolCall={"id": "cid-2b-t2", "name": "run_command"}, executionId="ex2")
+    self._append(
+        tf,
+        {
+            "step_index": 3,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:40Z",
+            "tool_call_id": "cid-2b-t2",
+            "content": "t2 ok",
+        },
+    )
+    fire(
+        "PostToolUse",
+        1700000020.2,
+        stepIdx=3,
+        toolCall={"id": "cid-2b-t2", "name": "run_command"},
+        executionId="ex2",
+        error="",
+        result="t2 ok",
+    )
+    fire("Stop", 1700000021.0)
+    r_stale = fire(
+        "PostToolUse",
+        1700000022.0,
+        stepIdx=4,
+        toolCall={"id": "cid-2b-stale", "name": "run_command"},
+        executionId="ex1",
+        error="stale boom",
+        result="",
+    )
+    stale_tcs = [r for r in r_stale if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(stale_tcs), 1)
+    self.assertEqual(stale_tcs[0]["invocation_id"], t1_inv_id)
+    self.assertEqual(stale_tcs[0]["trace_id"], t1_trace_id)
+    self.assertNotEqual(stale_tcs[0]["invocation_id"], t2_inv_id)
+    self.assertEqual(stale_tcs[0]["status"], "ERROR")
+    r_reused = fire(
+        "PostToolUse",
+        1700000022.5,
+        stepIdx=3,
+        toolCall={"id": "cid-2b-t2", "name": "run_command"},
+        executionId="ex1",
+        error="reused cid boom",
+        result="",
+    )
+    self.assertEqual([r for r in r_reused if r["event_type"] == "TOOL_COMPLETED"], [])
+
+    # Guard 2: late Turn-1 ex1 arriving during active Turn 2 (without executionId) does not corrupt Turn 2.
+    env2, tf2, _ = self._make_env("r33_2b_active")
+    base2 = {
+        "conversationId": "conv-r33-2b-active",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf2),
+    }
+
+    def fire2(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(
+            ev, {**base2, **kw}, env=env2, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+      return out
+
+    fire2("PreInvocation", 1700000009.0, lastUserInput="t1")
+    r_t1_pre = fire2("PreToolUse", 1700000010.0, stepIdx=2, toolCall=tc1, executionId="ex1")
+    t1_trace = [r["trace_id"] for r in r_t1_pre if r["event_type"] == "TOOL_STARTING"][0]
+    fire2("Stop", 1700000011.0)
+    r_t2_inv = fire2("PreInvocation", 1700000020.0, lastUserInput="t2")
+    t2_trace = [r["trace_id"] for r in r_t2_inv if r["event_type"] == "INVOCATION_STARTING"][0]
+    r_t2_pre = fire2("PreToolUse", 1700000021.0, stepIdx=2, toolCall={"id": "cid-2b-2", "name": "run_command"})
+    t2_span = [r["span_id"] for r in r_t2_pre if r["event_type"] == "TOOL_STARTING"][0]
+    r_late_during_t2 = fire2(
+        "PostToolUse",
+        1700000021.5,
+        stepIdx=2,
+        toolCall=tc1,
+        executionId="ex1",
+        error="late t1 err",
+        result="",
+    )
+    for row in r_late_during_t2:
+      if row["event_type"] == "TOOL_COMPLETED":
+        self.assertNotEqual(row["span_id"], t2_span)
+        self.assertEqual(row["trace_id"], t1_trace)
+    r_t2_post = fire2(
+        "PostToolUse",
+        1700000022.0,
+        stepIdx=2,
+        toolCall={"id": "cid-2b-2", "name": "run_command"},
+        error="",
+        result="t2 ok",
+    )
+    t2_tcs = [r for r in r_t2_post if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual([(r["span_id"], r["trace_id"], r["status"]) for r in t2_tcs], [(t2_span, t2_trace, "OK")])
+
+  def test_prior_stopped_turns_state_cap_dedup_privacy_scrub_and_checkpoint(
+      self,
+  ) -> None:
+    """prior_stopped_turns is initialized, deduplicated, capped at 8, privacy-scrubbed, and checkpoint-safe."""
+    conv = "conv-r33b-pst"
+    self.assertEqual(state._default_state(conv)["prior_stopped_turns"], [])
+    raw_items = []
+    for n in range(1, 11):
+      raw_items.append({
+          "i": f"{conv}:inv-{n}",
+          "t": f"{n:032x}",
+          "s": f"{n:016x}",
+          "x": f"{n:012x}",
+          "has_x": True,
+          "rh": f"{n:016x}",
+          "tl": [{
+              "st": n,
+              "id": f"cid-{n}",
+              "sp": f"{n:016x}",
+              "n": "run_command",
+              "f": True,
+              "ec": 1,
+              "eh": f"{n:016x}",
+              "eh2": f"{n + 100:016x}",
+          }],
+      })
+    # Duplicate inv-5 with updated tl; cap=8 keeps newest 8 unique turns.
+    dup5 = dict(raw_items[4])
+    dup5["tl"] = [{**raw_items[4]["tl"][0], "ec": 2}]
+    sanitized = state._sanitize_prior_stopped_turns(
+        raw_items + [dup5], privacy_mode="full"
+    )
+    self.assertEqual(len(sanitized), state._MAX_PRIOR_STOPPED_TURNS)
+    self.assertEqual(
+        [x["i"] for x in sanitized],
+        [f"{conv}:inv-{k}" for k in (3, 4, 6, 7, 8, 9, 10, 5)],
+    )
+    self.assertEqual(sanitized[-1]["tl"][0]["ec"], 2)
+    self.assertEqual(sanitized[-1]["tl"][0]["eh"], f"{5:016x}")
+    self.assertEqual(sanitized[-1]["tl"][0]["eh2"], f"{105:016x}")
+
+    # Persist -> load -> privacy downgrade scrubs rh and tl eh/eh2.
+    st_dir = self.root / "st_r33b_pst"
+    with state.locked_conversation_state(st_dir, conv, privacy_mode="full") as doc:
+      doc["privacy_mode"] = "full"
+      doc["prior_stopped_turns"] = raw_items + [dup5]
+    with state.locked_conversation_state(st_dir, conv, privacy_mode="full") as doc:
+      self.assertEqual(len(doc["prior_stopped_turns"]), state._MAX_PRIOR_STOPPED_TURNS)
+      self.assertIn("eh", doc["prior_stopped_turns"][-1]["tl"][0])
+    with state.locked_conversation_state(
+        st_dir, conv, privacy_mode="metadata_only"
+    ) as doc:
+      self.assertEqual(len(doc["prior_stopped_turns"]), state._MAX_PRIOR_STOPPED_TURNS)
+      for entry in doc["prior_stopped_turns"]:
+        self.assertEqual(entry.get("rh"), "")
+        for tl_e in entry.get("tl", []):
+          self.assertNotIn("eh", tl_e)
+          self.assertNotIn("eh2", tl_e)
+
+    # Checkpoint serialize/restore keeps prior_stopped_turns (with inv_n) and scrubs under metadata_only.
+    env, _, _ = self._make_env("r33b_pst_ckpt")
+    only_pst = state._default_state(conv)
+    only_pst["prior_stopped_turns"] = sanitized[:2]
+    ckpt_full = state._build_replay_checkpoint(only_pst, privacy_mode="full", env=env)
+    self.assertIsNotNone(ckpt_full)
+    assert ckpt_full is not None
+    self.assertEqual(len(ckpt_full["prior_stopped_turns"]), 2)
+    self.assertNotIn("i", ckpt_full["prior_stopped_turns"][0])
+    self.assertEqual(ckpt_full["prior_stopped_turns"][0]["inv_n"], 3)
+    rp_path = self.root / "replay_r33b_pst.json"
+    rp_path.write_text(json.dumps(ckpt_full), encoding="utf-8")
+    restored = state._read_replay_file(rp_path, conv, privacy_mode="full", env=env)
+    self.assertEqual(
+        [x["i"] for x in restored["prior_stopped_turns"]],
+        [f"{conv}:inv-3", f"{conv}:inv-4"],
+    )
+    ckpt_meta = state._build_replay_checkpoint(
+        only_pst, privacy_mode="metadata_only", env=env
+    )
+    assert ckpt_meta is not None
+    for entry in ckpt_meta["prior_stopped_turns"]:
+      self.assertEqual(entry.get("rh"), "")
+      for tl_e in entry.get("tl", []):
+        self.assertNotIn("eh", tl_e)
+        self.assertNotIn("eh2", tl_e)
+
+  def test_late_earlier_exec_callbacks_route_to_prior_stopped_turn(self) -> None:
+    """Late failure-after-OK and start-less callbacks route to Turn 1's archived identity while suppressing cancelled/reused-cid calls."""
+    # 1) Late failure after OK across t+1/t+2, active/stopped, with/without transcript + replay dedup.
+    for turns_later in (1, 2):
+      for newer_state in ("active", "stopped"):
+        for with_tx in (True, False):
+          tag = f"r33b_3a_fail_t{turns_later}_{newer_state}_tx{int(with_tx)}"
+          with self.subTest(case=tag):
+            env, tf, st_dir = self._make_env(tag)
+            base: dict[str, object] = {
+                "conversationId": f"conv-{tag}",
+                "workspacePaths": [str(self.ws)],
+            }
+            if with_tx:
+              base["transcriptPath"] = str(tf)
+
+            def fire(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+              out: list[dict[str, object]] = []
+              with mock.patch("time.time", return_value=t_sec):
+                hook_entrypoint.handle_hook(
+                    ev, {**base, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+                )
+              return out
+
+            r_i1 = fire("PreInvocation", 1700000010.0, lastUserInput="turn 1", executionId="exec-1")
+            inv1 = [r["invocation_id"] for r in r_i1 if r["event_type"] == "INVOCATION_STARTING"][0]
+            tr1 = [r["trace_id"] for r in r_i1 if r["event_type"] == "INVOCATION_STARTING"][0]
+            r_pre1 = fire("PreToolUse", 1700000010.1, stepIdx=2, toolCall={"id": "c1", "name": "run_command"}, executionId="exec-1")
+            sp1 = [r["span_id"] for r in r_pre1 if r["event_type"] == "TOOL_STARTING"][0]
+            if with_tx:
+              self._append(tf, {
+                  "step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0,
+                  "created_at": "2023-11-14T22:13:30Z", "tool_call_id": "c1",
+                  "content": "ok1\nCommand exited with code 0.",
+              })
+            fire("PostToolUse", 1700000010.2, stepIdx=2, toolCall={"id": "c1", "name": "run_command"}, executionId="exec-1", error="", result="ok1\nCommand exited with code 0.")
+            fire("Stop", 1700000011.0, executionId="exec-1")
+
+            fire("PreInvocation", 1700000020.0, lastUserInput="turn 2", executionId="exec-2")
+            if turns_later == 2:
+              fire("Stop", 1700000021.0, executionId="exec-2")
+              fire("PreInvocation", 1700000030.0, lastUserInput="turn 3", executionId="exec-3")
+            if newer_state == "stopped":
+              fire("Stop", 1700000031.0 if turns_later == 2 else 1700000021.0, executionId=f"exec-{1 + turns_later}")
+
+            r_late = fire(
+                "PostToolUse", 1700000035.0, stepIdx=2,
+                toolCall={"id": "c1", "name": "run_command"}, executionId="exec-1",
+                error="late boom", result="Command exited with code 1.",
+            )
+            tcs = [r for r in r_late if r["event_type"] == "TOOL_COMPLETED"]
+            self.assertEqual(len(tcs), 1)
+            self.assertEqual((tcs[0]["invocation_id"], tcs[0]["trace_id"], tcs[0]["span_id"], tcs[0]["status"]), (inv1, tr1, sp1, "ERROR"))
+            # Replay of identical late failure is deduplicated.
+            r_dup = fire(
+                "PostToolUse", 1700000036.0, stepIdx=2,
+                toolCall={"id": "c1", "name": "run_command"}, executionId="exec-1",
+                error="late boom", result="Command exited with code 1.",
+            )
+            self.assertEqual([r for r in r_dup if r["event_type"] == "TOOL_COMPLETED"], [])
+            # Downgrading to metadata_only scrubs archived tl error digests on disk.
+            if turns_later == 1 and newer_state == "active" and not with_tx:
+              with state.locked_conversation_state(st_dir, str(base["conversationId"]), privacy_mode="metadata_only") as doc:
+                for pst in doc["prior_stopped_turns"]:
+                  for tl_e in pst.get("tl", []):
+                    self.assertNotIn("eh", tl_e)
+                    self.assertNotIn("eh2", tl_e)
+
+    # 2) Late start-less PostToolUse (missed PreToolUse, unique cid) + replay dedup + OK->ERROR upgrade.
+    for turns_later in (1, 2):
+      for newer_state in ("active", "stopped"):
+        tag = f"r33b_3a_sl_t{turns_later}_{newer_state}"
+        with self.subTest(case=tag):
+          env, tf, _ = self._make_env(tag)
+          base_sl: dict[str, object] = {
+              "conversationId": f"conv-{tag}",
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+          }
+
+          def fire_sl(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+            out: list[dict[str, object]] = []
+            with mock.patch("time.time", return_value=t_sec):
+              hook_entrypoint.handle_hook(
+                  ev, {**base_sl, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+              )
+            return out
+
+          r_i1 = fire_sl("PreInvocation", 1700000010.0, lastUserInput="turn 1", executionId="exec-1")
+          inv1 = [r["invocation_id"] for r in r_i1 if r["event_type"] == "INVOCATION_STARTING"][0]
+          tr1 = [r["trace_id"] for r in r_i1 if r["event_type"] == "INVOCATION_STARTING"][0]
+          fire_sl("Stop", 1700000011.0, executionId="exec-1")
+          fire_sl("PreInvocation", 1700000020.0, lastUserInput="turn 2", executionId="exec-2")
+          if turns_later == 2:
+            fire_sl("Stop", 1700000021.0, executionId="exec-2")
+            fire_sl("PreInvocation", 1700000030.0, lastUserInput="turn 3", executionId="exec-3")
+          if newer_state == "stopped":
+            fire_sl("Stop", 1700000031.0 if turns_later == 2 else 1700000021.0, executionId=f"exec-{1 + turns_later}")
+
+          r_sl = fire_sl(
+              "PostToolUse", 1700000035.0, stepIdx=9,
+              toolCall={"id": "c-missed-unique", "name": "run_command"}, executionId="exec-1",
+              error="missed fail", result="Command exited with code 1.",
+          )
+          tcs_sl = [r for r in r_sl if r["event_type"] == "TOOL_COMPLETED"]
+          self.assertEqual(len(tcs_sl), 1)
+          self.assertEqual((tcs_sl[0]["invocation_id"], tcs_sl[0]["trace_id"], tcs_sl[0]["status"]), (inv1, tr1, "ERROR"))
+          # Replay is deduplicated.
+          r_sl_dup = fire_sl(
+              "PostToolUse", 1700000036.0, stepIdx=9,
+              toolCall={"id": "c-missed-unique", "name": "run_command"}, executionId="exec-1",
+              error="missed fail", result="Command exited with code 1.",
+          )
+          self.assertEqual([r for r in r_sl_dup if r["event_type"] == "TOOL_COMPLETED"], [])
+
+    # 3) Cancelled/uncompleted prior-turn PreToolUse (ended_ms=None, open span expired) and reused-cid callbacks stay suppressed.
+    env_c, tf_c, st_dir_c = self._make_env("r33b_3a_cancel_supp")
+    base_c = {"conversationId": "conv-r33b-3a-cancel", "workspacePaths": [str(self.ws)], "transcriptPath": str(tf_c)}
+
+    def fire_c(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(ev, {**base_c, **kw}, env=env_c, enqueue_fn=lambda _c, r: out.extend(r))
+      return out
+
+    fire_c("PreInvocation", 1700000010.0, lastUserInput="turn 1", executionId="exec-1")
+    fire_c("PreToolUse", 1700000010.1, stepIdx=2, toolCall={"id": "cid-cancelled", "name": "run_command"}, executionId="exec-1")
+    fire_c("Stop", 1700000011.0, executionId="exec-1")
+    fire_c("PreInvocation", 1700000020.0, lastUserInput="turn 2", executionId="exec-2")
+    fire_c("PreToolUse", 1700000020.1, stepIdx=3, toolCall={"id": "cid-t2-owned", "name": "run_command"}, executionId="exec-2")
+    fire_c("PostToolUse", 1700000020.2, stepIdx=3, toolCall={"id": "cid-t2-owned", "name": "run_command"}, executionId="exec-2", error="", result="ok")
+    fire_c("Stop", 1700000021.0, executionId="exec-2")
+    with state.locked_conversation_state(st_dir_c, "conv-r33b-3a-cancel") as doc:
+      doc["open_tool_spans"] = {}
+    r_canc = fire_c("PostToolUse", 1700000022.0, stepIdx=2, toolCall={"id": "cid-cancelled", "name": "run_command"}, executionId="exec-1", error="cancelled err", result="")
+    self.assertEqual([r for r in r_canc if r["event_type"] == "TOOL_COMPLETED"], [])
+    r_reused_c = fire_c("PostToolUse", 1700000022.5, stepIdx=3, toolCall={"id": "cid-t2-owned", "name": "run_command"}, executionId="exec-1", error="reused err", result="")
+    self.assertEqual([r for r in r_reused_c if r["event_type"] == "TOOL_COMPLETED"], [])
+
+  def test_prior_turn_stopped_ms_does_not_steal_same_second_next_turn_step(
+      self,
+  ) -> None:
+    """Prior-turn stopped_ms must not steal Turn 2's same-second step during read-while-open or timeout, while preserving sole-candidate reconciliation."""
+    # 1) Read-while-open matrix (11.0->11.2, 11.5->11.6) x (OK, ERROR) x (id-less, cid).
+    for t1_stop, t2_start in ((1700000011.0, 1700000011.2), (1700000011.5, 1700000011.6)):
+      for t2_fail in (False, True):
+        for use_cid in (False, True):
+          tag = f"r33b_3b_rwo_{t1_stop:.1f}_{int(t2_fail)}_{int(use_cid)}"
+          with self.subTest(case=tag):
+            env, tf, _ = self._make_env(tag)
+            base = {"conversationId": f"conv-{tag}", "workspacePaths": [str(self.ws)], "transcriptPath": str(tf)}
+
+            def fire(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+              out: list[dict[str, object]] = []
+              with mock.patch("time.time", return_value=t_sec):
+                hook_entrypoint.handle_hook(ev, {**base, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r))
+              return out
+
+            fire("PreInvocation", 1700000010.0, lastUserInput="t1", executionId="ex-1")
+            sp1 = [r["span_id"] for r in fire("PreToolUse", 1700000010.1, stepIdx=2, toolCall={"id": "turn1-call", "name": "run_command"}, executionId="ex-1") if r["event_type"] == "TOOL_STARTING"][0]
+            fire("Stop", t1_stop, executionId="ex-1")
+
+            fire("PreInvocation", t2_start, lastUserInput="t2", executionId="ex-2")
+            tc2 = {"id": "turn2-call", "name": "run_command"} if use_cid else {"name": "run_command"}
+            sp2 = [r["span_id"] for r in fire("PreToolUse", t2_start + 0.05, stepIdx=2, toolCall=tc2, executionId="ex-2") if r["event_type"] == "TOOL_STARTING"][0]
+            step_obj: dict[str, object] = {
+                "step_index": 2, "type": "RUN_COMMAND",
+                "status": "ERROR" if t2_fail else "DONE", "exit_code": 1 if t2_fail else 0,
+                "created_at": "2023-11-14T22:13:31Z",
+                "content": "t2 fail\nCommand exited with code 1." if t2_fail else "t2 ok\nCommand exited with code 0.",
+            }
+            if t2_fail:
+              step_obj["error"] = "t2 boom"
+            self._append(tf, step_obj)
+            fire("PreToolUse", t2_start + 0.08, stepIdx=3, toolCall={"id": "sib", "name": "read_file"}, executionId="ex-2")
+            r_read = fire("PostToolUse", t2_start + 0.1, stepIdx=3, toolCall={"id": "sib", "name": "read_file"}, executionId="ex-2", error="", result="sib ok")
+            tcs = [r for r in r_read if r["event_type"] == "TOOL_COMPLETED"]
+            self.assertFalse(any(r["span_id"] == sp1 for r in tcs))
+            sp2_rows = [r for r in tcs if r["span_id"] == sp2]
+            self.assertEqual(len(sp2_rows), 1)
+            self.assertEqual(sp2_rows[0]["status"], "ERROR" if t2_fail else "OK")
+
+    # 2) Same-second PostToolUse timeout (11.0->11.2, 11.5->11.6, control 11.0->13.2) x (id-less, cid)
+    #    plus flushed-at-Stop timeout.
+    for label, t1_stop, t2_start, step_ts in (
+        ("11.0_11.2", 1700000011.0, 1700000011.2, "2023-11-14T22:13:31Z"),
+        ("11.5_11.6", 1700000011.5, 1700000011.6, "2023-11-14T22:13:31Z"),
+        ("ctrl_11.0_13.2", 1700000011.0, 1700000013.2, "2023-11-14T22:13:33Z"),
+    ):
+      for use_cid in (False, True):
+        tag = f"r33b_3b_to_{label}_{int(use_cid)}"
+        with self.subTest(case=tag):
+          env, tf, _ = self._make_env(tag)
+          base = {"conversationId": f"conv-{tag}", "workspacePaths": [str(self.ws)], "transcriptPath": str(tf)}
+
+          def fire_to(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+            out: list[dict[str, object]] = []
+            with mock.patch("time.time", return_value=t_sec):
+              hook_entrypoint.handle_hook(ev, {**base, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r))
+            return out
+
+          fire_to("PreInvocation", 1700000010.0, lastUserInput="t1", executionId="ex-1")
+          sp1 = [r["span_id"] for r in fire_to("PreToolUse", 1700000010.1, stepIdx=2, toolCall={"id": "turn1-call", "name": "run_command"}, executionId="ex-1") if r["event_type"] == "TOOL_STARTING"][0]
+          fire_to("Stop", t1_stop, executionId="ex-1")
+          fire_to("PreInvocation", t2_start, lastUserInput="t2", executionId="ex-2")
+          tc2 = {"id": "turn2-call", "name": "run_command"} if use_cid else {"name": "run_command"}
+          sp2 = [r["span_id"] for r in fire_to("PreToolUse", t2_start + 0.05, stepIdx=2, toolCall=tc2, executionId="ex-2") if r["event_type"] == "TOOL_STARTING"][0]
+          self._append(tf, {
+              "step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0,
+              "created_at": step_ts, "content": "partial\nCommand exited with code 0.",
+          })
+          r_p2 = fire_to("PostToolUse", t2_start + 0.1, stepIdx=2, toolCall=tc2, executionId="ex-2", error="Command timed out", result="")
+          tcs = [r for r in r_p2 if r["event_type"] == "TOOL_COMPLETED"]
+          self.assertFalse(any(r["span_id"] == sp1 for r in tcs))
+          self.assertEqual([(r["span_id"], r["status"]) for r in tcs], [(sp2, "ERROR")])
+
+    # 3) Sole-candidate R31 guard: cancelled Turn 1 at 11.5s still reconciles GENERIC step at PreInvocation.
+    env_g, tf_g, _ = self._make_env("r33b_3b_sole_guard")
+    base_g = {"conversationId": "conv-r33b-3b-sole", "workspacePaths": [str(self.ws)], "transcriptPath": str(tf_g)}
+
+    def fire_g(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(ev, {**base_g, **kw}, env=env_g, enqueue_fn=lambda _c, r: out.extend(r))
+      return out
+
+    fire_g("PreInvocation", 1700000010.0, lastUserInput="t1", executionId="ex-1")
+    sp1_g = [r["span_id"] for r in fire_g("PreToolUse", 1700000010.1, stepIdx=2, toolCall={"id": "cid-sole", "name": "run_command"}, executionId="ex-1") if r["event_type"] == "TOOL_STARTING"][0]
+    fire_g("Stop", 1700000011.5, executionId="ex-1")
+    self._append(tf_g, {
+        "step_index": 2, "type": "GENERIC", "status": "DONE",
+        "created_at": "2023-11-14T22:13:31Z",
+        "content": "cancelled output\nCommand exited with code 1.",
+    })
+    r_next_g = fire_g("PreInvocation", 1700000020.0, lastUserInput="t2", executionId="ex-2")
+    tcs_g = [r for r in r_next_g if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual([(r["span_id"], r["status"]) for r in tcs_g], [(sp1_g, "ERROR")])
+
+  def test_early_timeout_match_requires_step_floor_not_after_ended_ms(
+      self,
+  ) -> None:
+    """early_timeout_match must not assign a step whose created_at floor is strictly after e_ended."""
+    # Negative case: c1 times out at 10.5s (no step), c2 OK at 11.2s, steps at 11Z & 12Z.
+    env, tf, _ = self._make_env("r33b_3c_neg")
+    base = {"conversationId": "conv-r33b-3c-neg", "workspacePaths": [str(self.ws)], "transcriptPath": str(tf)}
+
+    def fire(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(ev, {**base, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r))
+      return out
+
+    fire("PreInvocation", 1700000010.0, lastUserInput="3c neg")
+    sp1 = [r["span_id"] for r in fire("PreToolUse", 1700000010.1, stepIdx=2, toolCall={"id": "c1", "name": "run_command"}) if r["event_type"] == "TOOL_STARTING"][0]
+    fire("PostToolUse", 1700000010.5, stepIdx=2, toolCall={"id": "c1", "name": "run_command"}, error="Command timed out", result="")
+    sp2 = [r["span_id"] for r in fire("PreToolUse", 1700000011.0, stepIdx=2, toolCall={"id": "c2", "name": "run_command"}) if r["event_type"] == "TOOL_STARTING"][0]
+    fire("PostToolUse", 1700000011.2, stepIdx=2, toolCall={"id": "c2", "name": "run_command"}, error="", result="ok c2\nCommand exited with code 0.")
+    self._append(
+        tf,
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "created_at": "2023-11-14T22:13:31Z", "content": "step11\nCommand exited with code 0."},
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "created_at": "2023-11-14T22:13:32Z", "content": "step12\nCommand exited with code 0."},
+    )
+    r_stop = fire("Stop", 1700000013.0)
+    tcs = [r for r in r_stop if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertFalse(any(r["span_id"] == sp1 for r in tcs))
+    sp2_rows = [r for r in tcs if r["span_id"] == sp2]
+    self.assertEqual(len(sp2_rows), 1)
+    self.assertEqual(sp2_rows[0]["status"], "OK")
+
+    # Positive control: step1 at 10Z (floor 10.0s <= 10.5s) and step2 at 11Z -> c1 claims 10Z, c2 claims 11Z.
+    env2, tf2, _ = self._make_env("r33b_3c_pos")
+    base2 = {"conversationId": "conv-r33b-3c-pos", "workspacePaths": [str(self.ws)], "transcriptPath": str(tf2)}
+
+    def fire2(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(ev, {**base2, **kw}, env=env2, enqueue_fn=lambda _c, r: out.extend(r))
+      return out
+
+    fire2("PreInvocation", 1700000010.0, lastUserInput="3c pos")
+    sp1_p = [r["span_id"] for r in fire2("PreToolUse", 1700000010.1, stepIdx=2, toolCall={"id": "c1", "name": "run_command"}) if r["event_type"] == "TOOL_STARTING"][0]
+    fire2("PostToolUse", 1700000010.5, stepIdx=2, toolCall={"id": "c1", "name": "run_command"}, error="Command timed out", result="")
+    sp2_p = [r["span_id"] for r in fire2("PreToolUse", 1700000011.0, stepIdx=2, toolCall={"id": "c2", "name": "run_command"}) if r["event_type"] == "TOOL_STARTING"][0]
+    fire2("PostToolUse", 1700000011.2, stepIdx=2, toolCall={"id": "c2", "name": "run_command"}, error="", result="ok c2\nCommand exited with code 0.")
+    self._append(
+        tf2,
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "created_at": "2023-11-14T22:13:30Z", "content": "step10\nCommand exited with code 0."},
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "created_at": "2023-11-14T22:13:31Z", "content": "step11\nCommand exited with code 0."},
+    )
+    r_stop2 = fire2("Stop", 1700000013.0)
+    tcs2 = [r for r in r_stop2 if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual([(r["span_id"], r["status"]) for r in tcs2], [(sp1_p, "ERROR"), (sp2_p, "OK")])
+
+  def test_prior_stopped_only_meta_excluded_from_early_timeout_bipartite_cands(
+      self,
+  ) -> None:
+    """Prior-turn stopped_ms-only meta must not poison early_timeout_match other_nonfailed_cands."""
+    # Turn 1 cancels stepIdx=2 at 11.0s; Turn 2 runs same-second timeout + retry at stepIdx=2 flushed at Stop.
+    env, tf, _ = self._make_env("prior_stopped_bipartite")
+    base = {
+        "conversationId": "conv-prior-stopped-bipartite",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf),
+    }
+
+    def fire(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(
+            ev, {**base, **kw}, env=env, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+      return out
+
+    fire("PreInvocation", 1700000010.0, lastUserInput="turn 1", executionId="ex1")
+    sp1_t1 = [
+        r["span_id"]
+        for r in fire(
+            "PreToolUse",
+            1700000010.2,
+            stepIdx=2,
+            toolCall={"id": "c1", "name": "run_command"},
+            executionId="ex1",
+        )
+        if r["event_type"] == "TOOL_STARTING"
+    ][0]
+    fire("Stop", 1700000011.0, executionId="ex1")
+
+    r_inv2 = fire("PreInvocation", 1700000011.1, lastUserInput="turn 2", executionId="ex2")
+    inv2 = [r["invocation_id"] for r in r_inv2 if r["event_type"] == "INVOCATION_STARTING"][0]
+    sp2_to = [
+        r["span_id"]
+        for r in fire(
+            "PreToolUse",
+            1700000011.2,
+            stepIdx=2,
+            toolCall={"id": "c2", "name": "run_command"},
+            executionId="ex2",
+        )
+        if r["event_type"] == "TOOL_STARTING"
+    ][0]
+    fire(
+        "PostToolUse",
+        1700000011.3,
+        stepIdx=2,
+        toolCall={"id": "c2", "name": "run_command"},
+        executionId="ex2",
+        error="Command timed out",
+        result="",
+    )
+    sp3_ok = [
+        r["span_id"]
+        for r in fire(
+            "PreToolUse",
+            1700000011.4,
+            stepIdx=2,
+            toolCall={"id": "c3", "name": "run_command"},
+            executionId="ex2",
+        )
+        if r["event_type"] == "TOOL_STARTING"
+    ][0]
+    fire(
+        "PostToolUse",
+        1700000011.5,
+        stepIdx=2,
+        toolCall={"id": "c3", "name": "run_command"},
+        executionId="ex2",
+        error="",
+        result="retry ok\nCommand exited with code 0.",
+    )
+    self._append(
+        tf,
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "created_at": "2023-11-14T22:13:31Z",
+            "content": "timed out partial",
+        },
+        {
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2023-11-14T22:13:31Z",
+            "content": "retry ok\nCommand exited with code 0.",
+        },
+    )
+    r_stop = fire("Stop", 1700000012.0, executionId="ex2")
+    tcs = [r for r in r_stop if r["event_type"] == "TOOL_COMPLETED"]
+    actual = [
+        (
+            r["invocation_id"],
+            r["span_id"],
+            r["status"],
+            json.loads(str(r["attributes"])).get("tool_call_id"),
+        )
+        for r in tcs
+    ]
+    self.assertEqual(
+        actual,
+        [(inv2, sp2_to, "ERROR", "c2"), (inv2, sp3_ok, "OK", "c3")],
+    )
+    self.assertFalse(any(r["span_id"] == sp1_t1 for r in tcs))
+
+    # Positive control: a genuine same-turn non-failed candidate still blocks early_timeout_match.
+    env2, tf2, _ = self._make_env("same_turn_bipartite_ctrl")
+    base2 = {
+        "conversationId": "conv-same-turn-bipartite-ctrl",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf2),
+    }
+
+    def fire2(ev: str, t_sec: float, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      with mock.patch("time.time", return_value=t_sec):
+        hook_entrypoint.handle_hook(
+            ev, {**base2, **kw}, env=env2, enqueue_fn=lambda _c, r: out.extend(r)
+        )
+      return out
+
+    fire2("PreInvocation", 1700000011.0, lastUserInput="ctrl", executionId="ex-ctrl")
+    sp_a = [
+        r["span_id"]
+        for r in fire2(
+            "PreToolUse", 1700000011.1, stepIdx=2, toolCall={"id": "ca", "name": "run_command"}, executionId="ex-ctrl"
+        )
+        if r["event_type"] == "TOOL_STARTING"
+    ][0]
+    fire2("PostToolUse", 1700000011.2, stepIdx=2, toolCall={"id": "ca", "name": "run_command"}, executionId="ex-ctrl", error="", result="ok a\nCommand exited with code 0.")
+    sp_to_c = [
+        r["span_id"]
+        for r in fire2(
+            "PreToolUse", 1700000011.3, stepIdx=2, toolCall={"id": "ct", "name": "run_command"}, executionId="ex-ctrl"
+        )
+        if r["event_type"] == "TOOL_STARTING"
+    ][0]
+    fire2("PostToolUse", 1700000011.4, stepIdx=2, toolCall={"id": "ct", "name": "run_command"}, executionId="ex-ctrl", error="Command timed out", result="")
+    sp_b = [
+        r["span_id"]
+        for r in fire2(
+            "PreToolUse", 1700000011.5, stepIdx=2, toolCall={"id": "cb", "name": "run_command"}, executionId="ex-ctrl"
+        )
+        if r["event_type"] == "TOOL_STARTING"
+    ][0]
+    fire2("PostToolUse", 1700000011.6, stepIdx=2, toolCall={"id": "cb", "name": "run_command"}, executionId="ex-ctrl", error="", result="ok b\nCommand exited with code 0.")
+    self._append(
+        tf2,
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "created_at": "2023-11-14T22:13:31Z", "content": "ok a\nCommand exited with code 0."},
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "created_at": "2023-11-14T22:13:31Z", "content": "ok b\nCommand exited with code 0."},
+    )
+    r_stop_c = fire2("Stop", 1700000012.0, executionId="ex-ctrl")
+    tcs_c = [r for r in r_stop_c if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual([(r["span_id"], r["status"]) for r in tcs_c], [(sp_a, "OK"), (sp_b, "OK")])
+    self.assertFalse(any(r["span_id"] == sp_to_c for r in tcs_c))
+
 
 if __name__ == "__main__":
   unittest.main()

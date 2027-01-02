@@ -87,6 +87,7 @@ _MIN_INT64 = -(1 << 63)
 _MAX_INT64 = (1 << 63) - 1
 _MAX_ERROR_ECHOES = 4
 _MAX_LLM_REPORTS = 16
+_MAX_PRIOR_STOPPED_TURNS = 8
 _CALL_TRACKING_SCHEMA_KEYS = (
     "pending_llm_call_indices",
     "llm_call_bounds",
@@ -1941,6 +1942,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "completed_exec_calls": [],
       "last_turn_completed_calls": [],
       "last_stopped_turn": {},
+      "prior_stopped_turns": [],
       "turn_completed_tools": [],
       "deferred_turns": [],
       "stop_retry_replies": {},
@@ -2229,6 +2231,28 @@ def _sanitize_last_stopped_turn(
   if clean_tl:
     clean_lst["tl"] = clean_tl
   return clean_lst
+
+
+def _sanitize_prior_stopped_turns(
+    raw: Any, *, privacy_mode: str | None = None, conversation_id: str = ""
+) -> list[dict[str, Any]]:
+  if not isinstance(raw, list):
+    return []
+  dedup: dict[tuple[str, str], dict[str, Any]] = {}
+  for item in raw:
+    if not isinstance(item, Mapping):
+      continue
+    cand = item
+    if conversation_id and not cand.get("i"):
+      inv_n = cand.get("inv_n")
+      if isinstance(inv_n, int) and not isinstance(inv_n, bool) and inv_n > 0:
+        cand = {**cand, "i": f"{conversation_id}:inv-{inv_n}"}
+    clean = _sanitize_last_stopped_turn(cand, privacy_mode=privacy_mode)
+    if clean:
+      key = (str(clean.get("t") or ""), str(clean.get("i") or ""))
+      dedup.pop(key, None)
+      dedup[key] = clean
+  return list(dedup.values())[-_MAX_PRIOR_STOPPED_TURNS:]
 
 
 def _deferred_text(value: Any, privacy_mode: str | None) -> str:
@@ -3807,6 +3831,9 @@ def _read_replay_file(
       raw_lst,
       privacy_mode=effective_replay_pm,
   )
+  merged["prior_stopped_turns"] = _sanitize_prior_stopped_turns(
+      parsed.get("prior_stopped_turns"), privacy_mode=effective_replay_pm, conversation_id=conversation_id
+  )
   if effective_replay_pm == "metadata_only":
     _drop_text_for_privacy_mode(merged, "metadata_only", env=env)
   emitted = parsed.get("emitted_steps")
@@ -4068,6 +4095,10 @@ def _read_state_file(
   merged["last_stopped_turn"] = _sanitize_last_stopped_turn(
       merged.get("last_stopped_turn"),
       privacy_mode=merged.get("privacy_mode") or None,
+  )
+  merged["prior_stopped_turns"] = _sanitize_prior_stopped_turns(
+      merged.get("prior_stopped_turns"),
+      privacy_mode="metadata_only" if privacy_mode == "metadata_only" else (merged.get("privacy_mode") or None),
   )
   merged["oversized_line_warn"] = _sanitize_oversized_line_warn(
       merged.get("oversized_line_warn")
@@ -4405,6 +4436,8 @@ def _drop_text_for_privacy_mode(
       state["last_stopped_turn"] = _sanitize_last_stopped_turn(
           state.get("last_stopped_turn"), privacy_mode="metadata_only"
       )
+    if state.get("prior_stopped_turns"):
+      state["prior_stopped_turns"] = _sanitize_prior_stopped_turns(state.get("prior_stopped_turns"), privacy_mode="metadata_only")
     if state.get("deferred_turns"):
       state["deferred_turns"] = _sanitize_deferred_turns(
           state.get("deferred_turns"), privacy_mode="metadata_only"
@@ -4764,6 +4797,8 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
     state["last_stopped_turn"] = _sanitize_last_stopped_turn(
         state.get("last_stopped_turn"), privacy_mode="metadata_only"
     )
+  if "prior_stopped_turns" in state:
+    state["prior_stopped_turns"] = _sanitize_prior_stopped_turns(state.get("prior_stopped_turns"), privacy_mode=save_pm_records)
   if "unhooked_tool_steps" in state:
     state["unhooked_tool_steps"] = _sanitize_unhooked_tool_steps(
         state.get("unhooked_tool_steps")
@@ -8683,6 +8718,12 @@ def _build_replay_checkpoint(
           privacy_mode=effective_privacy_mode,
       )
   )
+  prior_stopped_turns = [
+      s for s in (
+          _scrub_stopped_turn_for_checkpoint(x)
+          for x in _sanitize_prior_stopped_turns(raw_state.get("prior_stopped_turns"), privacy_mode=effective_privacy_mode)
+      ) if s
+  ]
   if live_dry_run and (
       raw_state.get("dry_run") is not True or held_steps or child_dry_run
   ):
@@ -8743,6 +8784,7 @@ def _build_replay_checkpoint(
       and turn_emitted_tx_count == 0
       and not turn_transcript_rotated
       and not last_stopped_turn
+      and not prior_stopped_turns
       and reply_bytes == 0
       and not replay_reply_text
       and not last_model
@@ -8852,6 +8894,8 @@ def _build_replay_checkpoint(
     ckpt["explicit_used_planner_slots"] = explicit_used_planner_slots
   if turn_completed_tools:
     ckpt["turn_completed_tools"] = turn_completed_tools
+  if prior_stopped_turns:
+    ckpt["prior_stopped_turns"] = prior_stopped_turns
   if emitted_tool_steps:
     ckpt["emitted_tool_steps"] = emitted_tool_steps
   if emitted_tool_spans:
