@@ -360,11 +360,14 @@ _CLEANUP_CLAIM_RE = re.compile(
     r"^\.load_claim-c-([0-9a-f]{16})-[0-9a-f]{4,16}-(.*)\Z", re.DOTALL
 )
 _CLEANUP_FILE_RE = re.compile(r"^cleanup-([0-9a-f]{16})-[0-9a-f]{4,16}\.json\Z", re.ASCII)
-# A file of ``spool.enqueue_rows`` without a batch id, or one split from it: the
-# time it was written, the process, and a random part no other file has.
+# A file of ``spool.enqueue_rows`` without a batch id, or one split or recovered
+# from it: the time it was written, the process, and a random part no other file has.
 _SPOOLED_NAME_RE = re.compile(
-    r"^([0-9]{20}-[0-9]+-)[0-9a-f]{8}(?:\.s-z?[0-9]{4,}-[0-9a-f]{4,16})*\.json\Z", re.ASCII
+    r"^([0-9]{20}-[0-9]+-[0-9a-f]{8}"
+    r"(?:\.s-z?[0-9]{4,}-[0-9a-f]{4,16}|\.r-[0-9a-f]{4,16})*)\.json\Z",
+    re.ASCII,
 )
+_SPOOLED_RECOVERED_SUFFIX_RE = re.compile(r"(?:\.r-[0-9a-f]{4,16})+\Z", re.ASCII)
 _OUTBOX_BATCH_SUFFIX_RE = re.compile(r"^(.*)-b[0-9]+-[0-9a-f]{16}\.json\Z", re.DOTALL)
 _OUTBOX_RECOVERED_SUFFIX_RE = re.compile(r"^(.*)-r[0-9a-f]{4,16}\.json\Z", re.DOTALL)
 _OUTBOX_SPLIT_SUFFIX_RE = re.compile(
@@ -1696,6 +1699,8 @@ def _project_metadata_only_row(row: Any, *, max_row_bytes: int = 512 * 1024) -> 
 def _split_stem_and_seq(name: str) -> tuple[str, int, str | None, bool]:
     """Extract ``(base_stem, next_seq, outbox_chunk_anchor, is_compact_outbox)`` for a split."""
     stem = name[:-5] if name.endswith(".json") else name
+    if _SPOOLED_NAME_RE.match(name) is not None:
+        stem = _SPOOLED_RECOVERED_SUFFIX_RE.sub("", stem)
     replay_compact = _REPLAY_COMPACT_SPLIT_RE.match(stem)
     if replay_compact is not None:
         return (
@@ -2011,16 +2016,18 @@ def _fresh_recovered_name(
 ) -> str:
     """A unique safe pending filename preserving replay or outbox origin where possible.
 
-    A file of ``spool.enqueue_rows`` keeps the time it was written at the front,
-    so that it still sorts before the files written after it.
+    A file of ``spool.enqueue_rows`` keeps its stem (including any ``.s-*`` split
+    suffix, replacing a trailing ``.r-<hex>`` recovery suffix) as
+    ``<stem>.r-<token>.json``, so it sorts after ``target_name`` and before its
+    split children and later files.
 
     With ``cleanup_tag``, the name of a cleanup claim that came back: it has that
     tag, and nothing of ``target_name`` (see ``_Run._cleanup_files``). Pass
     ``compact=1`` (or ``True``) when retrying under a tight ``MAX_PATH`` limit so
     recovered names stay shorter (``cleanup-<tag>-<4hex>.json`` = 34 chars;
-    ``<prefix>-r<4hex>.json``, ``replay-r-<4hex>.json``, or ``r-<4hex>.json`` = 11
-    chars), and ``compact=2`` (untagged only) to drop even a long prefix down to
-    ``r-<4hex>.json``.
+    ``<prefix>-r<4hex>.json``, ``<stem>.r-<4hex>.json``, ``replay-r-<4hex>.json``,
+    or ``r-<4hex>.json`` = 11 chars), and ``compact=2`` (untagged only) to drop
+    even a long prefix down to ``r-<4hex>.json``.
     """
     level = int(compact)
     if cleanup_tag is not None:
@@ -2035,7 +2042,9 @@ def _fresh_recovered_name(
             return f"{_REPLAY_PREFIX}r-{token}.json"
         spooled = _SPOOLED_NAME_RE.match(target_name)
         if spooled is not None:
-            return f"{spooled.group(1)}{secrets.token_hex(4)}.json"  # files load in name order
+            base = _SPOOLED_RECOVERED_SUFFIX_RE.sub("", spooled.group(1))
+            if len(base.encode("utf-8")) <= 192:
+                return f"{base}.r-{token}.json"  # files load in name order
     return f"r-{token}.json" if level else f"recovered-{token}.json"
 
 
@@ -2916,9 +2925,7 @@ def _give_back(claim: Path, target_name: str, *, cleanup_tag: str | None = None)
     unique pending filename instead of clobbering ``target_name``, without
     the rows the file of that name (or same-batch split siblings) holds
     already (see ``_shed_published``): when they hold them all, that file is
-    the one returned. Without hard links a file of ``spool.enqueue_rows`` gets
-    its own name again when that is free: nothing else writes that name, and
-    under another one it could load after a later file.
+    the one returned.
     """
     dest = claim.parent
     if cleanup_tag is None and _OUTBOX_RECOVERED_SUFFIX_RE.match(target_name) is not None:
@@ -2976,14 +2983,11 @@ def _give_back(claim: Path, target_name: str, *, cleanup_tag: str | None = None)
             if shed_sibling is not None:
                 return shed_sibling
     compact = 0
-    own_name = cleanup_tag is None and _SPOOLED_NAME_RE.match(target_name) is not None
-    for attempt in range(12):
+    for _ in range(12):
         # In one step: a call stopped between a link and an unlink would leave the
         # claim and a file that nothing shows to be the same one.
-        fresh = dest / (
-            target_name
-            if own_name and attempt == 0
-            else _fresh_recovered_name(target_name, cleanup_tag=cleanup_tag, compact=compact)
+        fresh = dest / _fresh_recovered_name(
+            target_name, cleanup_tag=cleanup_tag, compact=compact
         )
         if os.path.lexists(fresh):
             continue

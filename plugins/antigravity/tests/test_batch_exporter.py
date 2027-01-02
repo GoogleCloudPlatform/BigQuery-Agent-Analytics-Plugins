@@ -31169,8 +31169,15 @@ class ChangedContentTest(_ExporterTestBase):
                 self.server.reply_done = False
                 with self._hard_links_failing(code):
                     self._run(force=True, deadline_in=10)
-                    self.assertEqual(self._pending_names()[-1], waiting)
-                    after = spool.read_envelope(self.dest / waiting)
+                    rewritten = self._pending_names()[-1]
+                    if code is None or os.name == "nt":
+                        self.assertEqual(rewritten, waiting)
+                    else:
+                        self.assertNotEqual(rewritten, waiting)
+                        self.assertTrue(rewritten.startswith(f"{waiting[:-5]}.r-"))
+                        self.assertGreater(rewritten, waiting)
+                        self.assertLess(rewritten, f"{waiting[:-5]}.s-0001-0000000000000000.json")
+                    after = spool.read_envelope(self.dest / rewritten)
                     self.assertEqual(after["rows"], [v1])
                     self.assertEqual({**after, "rows": before["rows"]}, before)
                     self.assertEqual(flush(), ["unrelated", "v2", "v1"])
@@ -31640,23 +31647,35 @@ class ChangedContentTest(_ExporterTestBase):
     def test_spooled_file_keeps_its_place_without_hard_links(self) -> None:
         """A claimed file of ``enqueue_rows`` never sorts behind a file written later."""
         stamp = "01800000000000000000-123-"
+        parent = f"{stamp}89abcdef.json"
+        child = f"{stamp}89abcdef.s-0001-0123456789abcdef.json"
+        next_child = f"{stamp}89abcdef.s-0002-0000000000000000.json"
         later = "01800000000000000001-123-00000000.json"
-        for name, code in itertools.product(
+        for (name, upper_bound), code in itertools.product(
             (
-                f"{stamp}89abcdef.json",
-                f"{stamp}89abcdef.s-0001-0123456789abcdef.json",
+                (parent, child),
+                (child, next_child),
             ),
             (errno.EPERM, errno.ENOTSUP),
         ):
+            stem = name[:-5]
             claim_name = f"{batch_exporter.CLAIM_PREFIX}0123456789abcdef-{name}"
             with self.subTest(name=name, code=errno.errorcode[code], own_name="free"):
                 self._fresh()
                 claim = self._envelope(claim_name, [_row("claim-0")])
                 with self._hard_links_failing(code):
                     restored = batch_exporter._give_back(claim, name)
-                self.assertEqual(restored.name, name)
-                self.assertEqual(self._pending_names(), [name])
-                self.assertEqual(self._rows_of(name), ["claim-0"])
+                if os.name == "nt":
+                    self.assertEqual(restored.name, name)
+                else:
+                    self.assertNotEqual(restored.name, name)
+                    self.assertTrue(restored.name.startswith(f"{stem}.r-"))
+                    self.assertGreater(restored.name, name)
+                    self.assertLess(restored.name, upper_bound)
+                    self.assertLess(restored.name, later)
+                self.assertIsNone(batch_exporter._outbox_batch_prefix(restored.name))
+                self.assertEqual(self._pending_names(), [restored.name])
+                self.assertEqual(self._rows_of(restored.name), ["claim-0"])
                 self.assertFalse(claim.exists())
             with self.subTest(name=name, code=errno.errorcode[code], own_name="taken"):
                 self._fresh()
@@ -31665,11 +31684,262 @@ class ChangedContentTest(_ExporterTestBase):
                 with self._hard_links_failing(code):
                     restored = batch_exporter._give_back(claim, name)
                 self.assertNotEqual(restored.name, name)
-                self.assertTrue(restored.name.startswith(stamp))
+                self.assertTrue(restored.name.startswith(f"{stem}.r-"))
+                self.assertGreater(restored.name, name)
+                self.assertLess(restored.name, upper_bound)
                 self.assertLess(restored.name, later)
                 self.assertIsNone(batch_exporter._outbox_batch_prefix(restored.name))
                 self.assertEqual(self._rows_of(name), ["keep-0"])
                 self.assertEqual(self._rows_of(restored.name), ["claim-0"])
+
+    def test_give_back_posix_never_clobbers_concurrent_spooled_target(self) -> None:
+        """``_give_back`` never uses POSIX ``os.rename`` onto ``target_name``."""
+        stamp = "01800000000000000000-123-"
+        parent = f"{stamp}89abcdef.json"
+        child = f"{stamp}89abcdef.s-0001-0123456789abcdef.json"
+        next_child = f"{stamp}89abcdef.s-0002-0000000000000000.json"
+        later = "01800000000000000001-123-00000000.json"
+        real_rename = os.rename
+        real_lexists = os.path.lexists
+
+        for name, upper_bound in ((parent, child), (child, next_child)):
+            stem = name[:-5]
+            claim_name = f"{batch_exporter.CLAIM_PREFIX}0123456789abcdef-{name}"
+            for code in (errno.EPERM, errno.ENOTSUP, errno.EXDEV):
+                with self.subTest(case="link_unsupported_toctou", name=name, code=errno.errorcode[code]):
+                    self._fresh()
+                    claim = self._envelope(claim_name, [_row("claim-0")])
+                    rename_targets: list[str] = []
+
+                    def racing_rename(src: Any, dst: Any) -> None:
+                        dst_name = os.path.basename(os.fspath(dst))
+                        rename_targets.append(dst_name)
+                        if dst_name == name and not real_lexists(dst):
+                            # Concurrent writer creates target_name between lexists() and rename().
+                            self._envelope(name, [_row("concurrent-0")])
+                        real_rename(src, dst)
+
+                    with (
+                        self._hard_links_failing(code),
+                        mock.patch.object(os, "rename", side_effect=racing_rename),
+                    ):
+                        restored = batch_exporter._give_back(claim, name)
+
+                    if os.name != "nt":
+                        self.assertNotIn(name, rename_targets)
+                    if os.path.lexists(self.dest / name):
+                        self.assertEqual(self._rows_of(name), ["concurrent-0"])
+                    self.assertNotEqual(restored.name, name)
+                    self.assertTrue(restored.name.startswith(f"{stem}.r-"))
+                    self.assertGreater(restored.name, name)
+                    self.assertLess(restored.name, upper_bound)
+                    self.assertLess(restored.name, later)
+                    self.assertEqual(self._rows_of(restored.name), ["claim-0"])
+                    self.assertFalse(claim.exists())
+
+            with self.subTest(case="post_file_exists_unlink_toctou", name=name):
+                self._fresh()
+                existing = self._envelope(name, [_row("initial-0")])
+                claim = self._envelope(claim_name, [_row("claim-0")])
+                target_str = str(existing)
+                rename_targets = []
+                unlinked_after_shed = False
+                real_shed = batch_exporter._shed_published
+
+                def shed_then_unlink(c: Path, p: Path) -> bool:
+                    nonlocal unlinked_after_shed
+                    result = real_shed(c, p)
+                    if not unlinked_after_shed and str(p) == target_str:
+                        unlinked_after_shed = True
+                        os.unlink(target_str)
+                    return result
+
+                def racing_rename_after_eexist(src: Any, dst: Any) -> None:
+                    dst_name = os.path.basename(os.fspath(dst))
+                    rename_targets.append(dst_name)
+                    if dst_name == name and not real_lexists(dst):
+                        self._envelope(name, [_row("concurrent-recreated-0")])
+                    real_rename(src, dst)
+
+                with (
+                    mock.patch.object(
+                        batch_exporter, "_shed_published", side_effect=shed_then_unlink
+                    ),
+                    mock.patch.object(os, "rename", side_effect=racing_rename_after_eexist),
+                ):
+                    restored = batch_exporter._give_back(claim, name)
+
+                self.assertTrue(unlinked_after_shed)
+                self.assertNotIn(name, rename_targets)
+                self.assertNotEqual(restored.name, name)
+                self.assertTrue(restored.name.startswith(f"{stem}.r-"))
+                self.assertGreater(restored.name, name)
+                self.assertLess(restored.name, upper_bound)
+                self.assertLess(restored.name, later)
+                self.assertEqual(self._rows_of(restored.name), ["claim-0"])
+                self.assertFalse(claim.exists())
+
+    def test_fresh_recovered_name_preserves_spooled_and_split_ordering(self) -> None:
+        """Recovered spooled files keep parent < parent.r-* < split < split.r-* < next_split."""
+        stamp = "01800000000000000000-123-"
+        parent = f"{stamp}ffffffff.json"
+        child = f"{stamp}ffffffff.s-0001-0123456789abcdef.json"
+        next_child = f"{stamp}ffffffff.s-0002-0000000000000000.json"
+        later = "01800000000000000001-123-00000000.json"
+
+        with self.subTest(case="split_child_collision_with_hard_links_min_token"):
+            self._fresh()
+            self._envelope(parent, [_row("parent-0")])
+            self._envelope(child, [_row("child-existing")])
+            claim = self._envelope(
+                f"{batch_exporter.CLAIM_PREFIX}0123456789abcdef-{child}",
+                [_row("child-claim")],
+            )
+            with mock.patch.object(batch_exporter.secrets, "token_hex", return_value="00000001"):
+                restored = batch_exporter._give_back(claim, child)
+            self.assertEqual(
+                restored.name,
+                f"{child[:-5]}.r-00000001.json",
+            )
+            self.assertLess(parent, child)
+            self.assertLess(child, restored.name)
+            self.assertLess(restored.name, next_child)
+            self.assertLess(restored.name, later)
+            self.assertEqual(self._rows_of(child), ["child-existing"])
+            self.assertEqual(self._rows_of(restored.name), ["child-claim"])
+
+        with self.subTest(case="parent_collision_with_hard_links_max_token"):
+            self._fresh()
+            self._envelope(parent, [_row("parent-existing")])
+            claim = self._envelope(
+                f"{batch_exporter.CLAIM_PREFIX}0123456789abcdef-{parent}",
+                [_row("parent-claim")],
+            )
+            with mock.patch.object(
+                batch_exporter.secrets, "token_hex", return_value="ffffffffffffffff"
+            ):
+                restored = batch_exporter._give_back(claim, parent)
+            self.assertEqual(restored.name, f"{parent[:-5]}.r-ffffffffffffffff.json")
+            self.assertLess(parent, restored.name)
+            self.assertLess(restored.name, child)
+            self.assertLess(restored.name, later)
+
+        with self.subTest(case="repeated_recovery_replaces_tag_and_split_stays_ordered"):
+            with mock.patch.object(
+                batch_exporter.secrets, "token_hex", return_value="0000000000000001"
+            ):
+                p_r1 = batch_exporter._fresh_recovered_name(parent)
+                c_r1 = batch_exporter._fresh_recovered_name(child)
+            with mock.patch.object(
+                batch_exporter.secrets, "token_hex", return_value="ffffffffffffffff"
+            ):
+                p_r2 = batch_exporter._fresh_recovered_name(p_r1)
+                c_r2 = batch_exporter._fresh_recovered_name(c_r1)
+            self.assertEqual(p_r2, f"{parent[:-5]}.r-ffffffffffffffff.json")
+            self.assertEqual(c_r2, f"{child[:-5]}.r-ffffffffffffffff.json")
+            self.assertEqual(len(p_r2), len(p_r1))
+            self.assertEqual(len(c_r2), len(c_r1))
+            self.assertEqual(batch_exporter._split_stem_and_seq(p_r1)[:2], (parent[:-5], 1))
+            self.assertEqual(batch_exporter._split_stem_and_seq(c_r1)[:2], (parent[:-5], 2))
+            self.assertLess(parent, p_r1)
+            self.assertLess(p_r1, p_r2)
+            self.assertLess(p_r2, child)
+            self.assertLess(child, c_r1)
+            self.assertLess(c_r1, c_r2)
+            self.assertLess(c_r2, next_child)
+            self.assertLess(next_child, later)
+
+            # End-to-end: recovered spooled file with [v1, v2] split under EPERM + max token
+            # still loads v1 strictly before v2 even if paused between split and load.
+            self._fresh()
+            self.server.reply_done = True
+            v1 = _row("ev-rec-split", content=json.dumps({"text": "v1"}))
+            v2 = _row("ev-rec-split", content=json.dumps({"text": "v2"}))
+            self._envelope(p_r1, [v1, v2])
+            real_token_hex = batch_exporter.secrets.token_hex
+            call_count = 0
+
+            def max_fresh_token(nbytes: int = 16) -> str:
+                nonlocal call_count
+                call_count += 1
+                if nbytes == 8:
+                    return f"{0xFFFFFFFFFFFFFFFF - call_count:016x}"
+                return real_token_hex(nbytes)
+
+            with (
+                self._hard_links_failing(errno.EPERM),
+                mock.patch.object(
+                    batch_exporter.secrets, "token_hex", side_effect=max_fresh_token
+                ),
+            ):
+                self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(self._pending_names(), [])
+            with self.server.lock:
+                self.assertEqual(
+                    [r["content"]["text"] for r in self.server.table],
+                    ["v1", "v2"],
+                )
+
+        with self.subTest(case="compact_enametoolong_and_long_base_fallbacks"):
+            real_link = os.link
+            real_rename = os.rename
+            # child stem is 57 B: compact=0 -> 81 B, compact=1 -> 69 B, compact=2 -> 11 B.
+            self.assertEqual(
+                len(batch_exporter._fresh_recovered_name(child, compact=0).encode("utf-8")), 81
+            )
+            self.assertEqual(
+                len(batch_exporter._fresh_recovered_name(child, compact=1).encode("utf-8")), 69
+            )
+            c2_name = batch_exporter._fresh_recovered_name(child, compact=2)
+            self.assertEqual(len(c2_name.encode("utf-8")), 11)
+            self.assertTrue(c2_name.startswith("r-"))
+
+            for limit, expect_ordered in ((72, True), (50, False)):
+                self._fresh()
+                self._envelope(child, [_row("keep-c")])
+                claim = self.dest / f"{batch_exporter.CLAIM_PREFIX}1234{limit:04x}"
+                spool._write_bytes_atomic(
+                    self.dest,
+                    claim.name,
+                    batch_exporter._envelope_bytes(self._envelope_dict([_row(f"ev-lim-{limit}")])),
+                )
+
+                def capped_link(src: Any, dst: Any, *, _lim: int = limit) -> None:
+                    if len(os.path.basename(os.fspath(dst)).encode("utf-8")) > _lim:
+                        raise OSError(errno.ENAMETOOLONG, "File name too long", os.fspath(dst))
+                    real_link(src, dst)
+
+                def capped_rename(src: Any, dst: Any, *, _lim: int = limit) -> None:
+                    if len(os.path.basename(os.fspath(dst)).encode("utf-8")) > _lim:
+                        raise OSError(errno.ENAMETOOLONG, "File name too long", os.fspath(dst))
+                    real_rename(src, dst)
+
+                with (
+                    mock.patch.object(os, "link", side_effect=capped_link),
+                    mock.patch.object(os, "rename", side_effect=capped_rename),
+                ):
+                    restored = batch_exporter._give_back(claim, child)
+                self.assertLessEqual(len(restored.name.encode("utf-8")), limit)
+                self.assertTrue(restored.exists())
+                if expect_ordered:
+                    self.assertTrue(restored.name.startswith(f"{child[:-5]}.r-"))
+                    self.assertLess(child, restored.name)
+                    self.assertLess(restored.name, next_child)
+                else:
+                    self.assertTrue(restored.name.startswith("r-"))
+
+            # Base > 192 UTF-8 bytes falls back to recovered-<16hex> / r-<4hex>.
+            overlong = f"{stamp}ffffffff" + (".s-0001-0123456789abcdef" * 8) + ".json"
+            self.assertGreater(len(overlong[:-5].encode("utf-8")), 192)
+            self.assertTrue(
+                batch_exporter._fresh_recovered_name(overlong, compact=0).startswith("recovered-")
+            )
+            self.assertTrue(
+                batch_exporter._fresh_recovered_name(overlong, compact=1).startswith("r-")
+            )
+            self.assertTrue(
+                batch_exporter._fresh_recovered_name(overlong, compact=2).startswith("r-")
+            )
 
     def test_import_order_is_kept_without_hard_links(self) -> None:
         """A version that waits for its job is not moved behind a later import."""
