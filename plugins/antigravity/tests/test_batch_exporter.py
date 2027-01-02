@@ -31083,6 +31083,774 @@ class ChangedContentTest(_ExporterTestBase):
             dec = self._run(force=True, enabled=False)
             self.assertEqual(dec.delegate, (p_later, p_earlier))
 
+    def _make_completed_entry(
+        self,
+        name: str,
+        rows: list[dict[str, Any]],
+        *,
+        privacy_mode: str | None = "metadata_only",
+        include_meta_digests: bool = True,
+        include_row_digests: bool = True,
+        include_privacy: bool = True,
+    ) -> dict[str, Any]:
+        dest_key = (_PROJECT, _DATASET, _TABLE, True, None)
+        lines = batch_exporter._lines(rows)
+        ids = batch_exporter._row_ids(dest_key, rows, lines)
+        env_bytes = json.dumps({"rows": rows}, separators=(",", ":"), ensure_ascii=False).encode(
+            "utf-8"
+        )
+        _, rows_bytes = batch_exporter._rows_part(env_bytes)
+        entry: dict[str, Any] = {
+            "name": name,
+            "rows_sha256": hashlib.sha256(rows_bytes).hexdigest(),
+            "rows": len(rows),
+            "row_ids": "".join(ids),
+        }
+        if include_row_digests:
+            entry["row_digests"] = "".join(batch_exporter._row_digest(ln) for ln in lines)
+        if include_privacy:
+            if privacy_mode == "metadata_only":
+                entry["metadata_only_ids"] = "".join(ids)
+            elif privacy_mode is None:
+                entry["metadata_only_ids"] = ""
+                entry["uncertain_privacy_ids"] = "".join(ids)
+            else:
+                entry["metadata_only_ids"] = ""
+        if include_meta_digests and include_privacy:
+            entry["row_meta_digests"] = "".join(batch_exporter._row_meta_digest(r) for r in rows)
+        return entry
+
+    def _make_indexed_run(
+        self, record: dict[str, Any] | None = None, *, pending: Sequence[Path] = ()
+    ) -> batch_exporter._Run:
+        if record is not None:
+            comp = dict(record)
+            comp["version"] = batch_exporter.COMPLETED_VERSION
+            self.assertEqual(batch_exporter._completed_problem(comp), "")
+            batch_exporter._save_completed(self.dest, comp)
+        run = batch_exporter._Run(
+            list(pending),
+            self.dest,
+            self.cfg,
+            None,
+            enabled=True,
+            extract_destination=drainer._extract_destination,
+            deadline=time.monotonic() + 60.0,
+            max_retry_age_s=60.0,
+            stats={},
+            force=False,
+            ignore_backoff=False,
+            now=time.time,
+            monotonic=time.monotonic,
+            sleep=lambda _s: None,
+            new_seal_id=batch_exporter._new_seal_id,
+        )
+        comp_path = self.dest / batch_exporter.COMPLETED_FILENAME
+        if comp_path.exists():
+            rec = batch_exporter._parse_object(comp_path.read_bytes())
+            assert rec is not None
+            self.assertEqual(batch_exporter._completed_problem(rec), "")
+            run._index(
+                rec["batches"],
+                rec.get("metadata_only_prefixes"),
+                rec.get("streamed_after"),
+            )
+        return run
+
+    def test_streaming_fast_path_blocks_pre_downgrade_replays(self) -> None:
+        secret = "TOP_SECRET_REPLAY_PAYLOAD"
+        meta_row = _row(
+            "ev-replay-leak",
+            status="OK",
+            content=None,
+            attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+        )
+        full_same_row = _row(
+            "ev-replay-leak",
+            status="OK",
+            content=json.dumps({"text": secret}),
+            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+        )
+        full_changed_row = _row(
+            "ev-replay-leak",
+            status="ERROR",
+            content=json.dumps({"text": secret}),
+            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+        )
+        outbox_file = "batch1-b0-0123456789abcdef.json"
+        self.assertEqual(batch_exporter._outbox_batch_prefix(outbox_file), "batch1")
+
+        def _seed_meta_loaded() -> None:
+            comp = {
+                "version": batch_exporter.COMPLETED_VERSION,
+                "batches": [
+                    {
+                        "job_id": "job-meta-downgrade",
+                        "outcome": "loaded",
+                        "completed_at": 100.0,
+                        "files": [
+                            self._make_completed_entry(
+                                "batch0-b0-1111111111111111.json",
+                                [meta_row],
+                                privacy_mode="metadata_only",
+                            )
+                        ],
+                    }
+                ],
+            }
+            self.assertEqual(batch_exporter._completed_problem(comp), "")
+            batch_exporter._save_completed(self.dest, comp)
+
+        stats: dict[str, Any] = {}
+        cases = [
+            (
+                "unprefixed_replay_with_replayed_from",
+                "replay-0001.json",
+                {"replayed_from": "dl-0001.json", "quarantined_at": 90.0},
+            ),
+            (
+                "outbox_prefixed_with_replayed_from",
+                outbox_file,
+                {"replayed_from": "dl-0001.json", "quarantined_at": 90.0},
+            ),
+            (
+                "outbox_prefixed_with_quarantined_at_only",
+                outbox_file,
+                {"quarantined_at": 90.0},
+            ),
+        ]
+        for label, fname, extra_fields in cases:
+            with self.subTest(case=label, struct="unchanged"):
+                self._fresh()
+                _seed_meta_loaded()
+                p = self._envelope(fname, [full_same_row], **extra_fields)
+                expected = hashlib.sha256(p.read_bytes()).hexdigest()
+                fast_snap = batch_exporter.screen_envelope_for_streaming(
+                    p,
+                    self.dest,
+                    self.cfg,
+                    extract_destination=drainer._extract_destination,
+                    stats=stats,
+                    expected_digest=expected,
+                )
+                self.assertEqual(fast_snap.action, "skip")
+                self.assertTrue(fast_snap.did_work)
+                self.assertIsNone(fast_snap.envelope)
+
+                self._fresh()
+                _seed_meta_loaded()
+                slow_path = self._envelope(fname, [full_same_row], **extra_fields)
+                slow_snap = batch_exporter.screen_envelope_for_streaming(
+                    slow_path,
+                    self.dest,
+                    self.cfg,
+                    extract_destination=drainer._extract_destination,
+                    stats=stats,
+                    expected_digest=None,
+                )
+                self.assertEqual(fast_snap.action, slow_snap.action)
+
+            with self.subTest(case=label, struct="changed_projects_metadata_only"):
+                self._fresh()
+                _seed_meta_loaded()
+                p = self._envelope(fname, [full_changed_row], **extra_fields)
+                expected = hashlib.sha256(p.read_bytes()).hexdigest()
+                fast_snap = batch_exporter.screen_envelope_for_streaming(
+                    p,
+                    self.dest,
+                    self.cfg,
+                    extract_destination=drainer._extract_destination,
+                    stats=stats,
+                    expected_digest=expected,
+                )
+                self.assertEqual(fast_snap.action, "send")
+                self.assertTrue(fast_snap.did_work)
+                self.assertIsNotNone(fast_snap.envelope)
+                assert fast_snap.envelope is not None
+                self.assertEqual(len(fast_snap.envelope["rows"]), 1)
+                self.assertEqual(
+                    batch_exporter._row_privacy_mode(fast_snap.envelope["rows"][0]),
+                    "metadata_only",
+                )
+                self.assertNotIn(secret, json.dumps(fast_snap.envelope["rows"][0]))
+
+        with self.subTest(case="negative_control_unrelated_replay_stays_on_fast_path"):
+            self._fresh()
+            _seed_meta_loaded()
+            other_row = _row(
+                "ev-unrelated",
+                status="OK",
+                content=json.dumps({"text": "ok"}),
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            p = self._envelope(
+                "replay-0009.json",
+                [other_row],
+                replayed_from="dl-0009.json",
+                quarantined_at=90.0,
+            )
+            expected = hashlib.sha256(p.read_bytes()).hexdigest()
+            snap = batch_exporter.screen_envelope_for_streaming(
+                p,
+                self.dest,
+                self.cfg,
+                extract_destination=drainer._extract_destination,
+                stats=stats,
+                expected_digest=expected,
+            )
+            self.assertEqual(snap.action, "send")
+            self.assertFalse(snap.did_work)
+            self.assertIsNotNone(snap.envelope)
+            assert snap.envelope is not None
+            self.assertEqual(len(snap.envelope["rows"]), 1)
+
+    def test_streamed_after_invalidates_all_stale_loaded_disposition_paths(self) -> None:
+        prefix = "batch1"
+        fname = "batch1-b0-0123456789abcdef.json"
+        self.assertEqual(batch_exporter._outbox_batch_prefix(fname), prefix)
+        secret = "SECRET_STREAMED_REVERT"
+        full_row = _row(
+            "ev-sa",
+            status="OK",
+            content=json.dumps({"text": secret}),
+            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+        )
+        meta_row = _row(
+            "ev-sa",
+            status="OK",
+            content=None,
+            attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+        )
+        streamed_row = _row(
+            "ev-sa",
+            status="ERROR",
+            content=json.dumps({"text": "intermediate-streamed"}),
+            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+        )
+        dest_key = (_PROJECT, _DATASET, _TABLE, True, None)
+        full_line = batch_exporter._lines([full_row])[0]
+        meta_line = batch_exporter._lines([meta_row])[0]
+        row_id = batch_exporter._row_ids(dest_key, [full_row], [full_line])[0]
+        meta_struct = batch_exporter._row_meta_digest(meta_row)
+
+        def _make_listed(
+            record: dict[str, Any],
+        ) -> tuple[batch_exporter._Run, batch_exporter._ListedRows]:
+            comp = dict(record)
+            comp["version"] = batch_exporter.COMPLETED_VERSION
+            self.assertEqual(batch_exporter._completed_problem(comp), "")
+            batch_exporter._save_completed(self.dest, comp)
+            self.assertTrue(
+                batch_exporter.record_streamed_revisions(self.dest, dest_key, [streamed_row])
+            )
+            run = self._make_indexed_run()
+            listed = run._listed_rows()
+            self.assertIn(row_id, listed.streamed_after_seq)
+            return run, listed
+
+        def _assert_projects_without_skip(
+            run: batch_exporter._Run,
+            listed: batch_exporter._ListedRows,
+            *,
+            pending_prefix: str | None,
+            on_purpose: bool,
+        ) -> None:
+            disp = batch_exporter._Run._loaded_disposition(
+                row_id,
+                full_line,
+                pending_prefix,
+                listed,
+                row=full_row,
+                on_purpose=on_purpose,
+                filename=fname if pending_prefix else "replay-0001.json",
+            )
+            self.assertEqual(disp, "project_metadata_only")
+            proj_row = run._project_metadata_only_row(full_row)
+            self.assertEqual(batch_exporter._row_privacy_mode(proj_row), "metadata_only")
+            self.assertNotIn(secret, json.dumps(proj_row))
+            proj_line = batch_exporter._lines([proj_row])[0]
+            self.assertFalse(
+                batch_exporter._Run._should_skip_projected_row(
+                    row_id,
+                    proj_row,
+                    proj_line,
+                    pending_prefix,
+                    listed,
+                    on_purpose=on_purpose,
+                )
+            )
+
+        with self.subTest(case="non_meta_same_prefix_and_on_purpose"):
+            self._fresh()
+            _, listed = _make_listed(
+                {
+                    "batches": [
+                        {
+                            "job_id": "job-nm-0",
+                            "outcome": "loaded",
+                            "completed_at": 100.0,
+                            "files": [
+                                self._make_completed_entry(
+                                    fname, [full_row], privacy_mode="full"
+                                )
+                            ],
+                        }
+                    ],
+                }
+            )
+            self.assertEqual(
+                batch_exporter._Run._loaded_disposition(
+                    row_id, meta_line, prefix, listed, row=meta_row, on_purpose=False, filename=fname
+                ),
+                "keep",
+            )
+            self.assertEqual(
+                batch_exporter._Run._loaded_disposition(
+                    row_id,
+                    meta_line,
+                    None,
+                    listed,
+                    row=meta_row,
+                    on_purpose=True,
+                    filename="replay-1.json",
+                ),
+                "keep",
+            )
+
+        with self.subTest(case="meta_all_struct_on_purpose_and_without_struct"):
+            for include_struct in (True, False):
+                self._fresh()
+                run, listed = _make_listed(
+                    {
+                        "batches": [
+                            {
+                                "job_id": "job-meta-0",
+                                "outcome": "loaded",
+                                "completed_at": 100.0,
+                                "files": [
+                                    self._make_completed_entry(
+                                        fname,
+                                        [meta_row],
+                                        privacy_mode="metadata_only",
+                                        include_meta_digests=include_struct,
+                                    )
+                                ],
+                            }
+                        ],
+                    }
+                )
+                _assert_projects_without_skip(run, listed, pending_prefix=None, on_purpose=True)
+
+        with self.subTest(case="recorded_meta_prefixes_surviving_and_pruned_batch"):
+            other_row = _row("ev-other", status="OK")
+            for pruned in (False, True):
+                self._fresh()
+                batches = (
+                    [
+                        {
+                            "job_id": "job-other-1",
+                            "outcome": "loaded",
+                            "completed_at": 120.0,
+                            "files": [
+                                self._make_completed_entry(
+                                    "other.json", [other_row], privacy_mode="full"
+                                )
+                            ],
+                        }
+                    ]
+                    if pruned
+                    else [
+                        {
+                            "job_id": "job-rec-0",
+                            "outcome": "loaded",
+                            "completed_at": 100.0,
+                            "files": [
+                                self._make_completed_entry(
+                                    fname, [meta_row], privacy_mode="metadata_only"
+                                )
+                            ],
+                        }
+                    ]
+                )
+                run, listed = _make_listed(
+                    {
+                        "batches": batches,
+                        "metadata_only_prefixes": {
+                            row_id: {prefix: {"at": 100.0, "consumed_structs": [meta_struct]}}
+                        },
+                    }
+                )
+                self.assertIn((row_id, prefix), listed.recorded_meta_prefixes)
+                self.assertEqual(listed.recorded_meta_prefixes[(row_id, prefix)], frozenset())
+                _assert_projects_without_skip(run, listed, pending_prefix=prefix, on_purpose=False)
+
+        with self.subTest(case="uncertain_privacy_prefix_with_and_without_struct"):
+            for include_struct in (True, False):
+                self._fresh()
+                run, listed = _make_listed(
+                    {
+                        "batches": [
+                            {
+                                "job_id": "job-unc-0",
+                                "outcome": "loaded",
+                                "completed_at": 100.0,
+                                "files": [
+                                    self._make_completed_entry(
+                                        fname,
+                                        [meta_row],
+                                        privacy_mode=None,
+                                        include_meta_digests=include_struct,
+                                    )
+                                ],
+                            }
+                        ],
+                    }
+                )
+                self.assertEqual(
+                    batch_exporter._Run._loaded_disposition(
+                        row_id,
+                        meta_line,
+                        prefix,
+                        listed,
+                        row=meta_row,
+                        on_purpose=False,
+                        filename=fname,
+                    ),
+                    "keep",
+                )
+                _assert_projects_without_skip(run, listed, pending_prefix=prefix, on_purpose=False)
+
+        with self.subTest(case="legacy_prefix_preserves_privacy_barrier"):
+            self._fresh()
+            run, listed = _make_listed(
+                {
+                    "batches": [
+                        {
+                            "job_id": "job-leg-0",
+                            "outcome": "loaded",
+                            "completed_at": 100.0,
+                            "files": [
+                                self._make_completed_entry(
+                                    fname,
+                                    [full_row],
+                                    include_row_digests=True,
+                                    include_privacy=False,
+                                    include_meta_digests=False,
+                                )
+                            ],
+                        }
+                    ],
+                }
+            )
+            self.assertIn(prefix, listed.loaded_legacy_prefixes.get(row_id, ()))
+            self.assertEqual(
+                batch_exporter._Run._loaded_disposition(
+                    row_id, meta_line, prefix, listed, row=meta_row, on_purpose=False, filename=fname
+                ),
+                "keep",
+            )
+            _assert_projects_without_skip(run, listed, pending_prefix=prefix, on_purpose=False)
+
+        with self.subTest(case="line_none_same_privacy_fallback"):
+            self._fresh()
+            _, listed = _make_listed(
+                {
+                    "batches": [
+                        {
+                            "job_id": "job-none-0",
+                            "outcome": "loaded",
+                            "completed_at": 100.0,
+                            "files": [
+                                self._make_completed_entry(
+                                    fname, [full_row], privacy_mode="full"
+                                )
+                            ],
+                        }
+                    ],
+                }
+            )
+            self.assertEqual(
+                batch_exporter._Run._loaded_disposition(
+                    row_id, None, prefix, listed, row=full_row, on_purpose=False, filename=fname
+                ),
+                "keep",
+            )
+
+        with self.subTest(case="newer_batch_after_streamed_after_is_preserved"):
+            self._fresh()
+            run = self._make_indexed_run(
+                {
+                    "batches": [
+                        {
+                            "job_id": "job-old-0",
+                            "outcome": "loaded",
+                            "completed_at": 100.0,
+                            "files": [
+                                self._make_completed_entry(
+                                    fname,
+                                    [full_row],
+                                    include_row_digests=False,
+                                    include_privacy=False,
+                                    include_meta_digests=False,
+                                )
+                            ],
+                        },
+                        {
+                            "job_id": "job-new-1",
+                            "outcome": "loaded",
+                            "completed_at": 200.0,
+                            "files": [
+                                self._make_completed_entry(
+                                    fname, [full_row], privacy_mode="full"
+                                )
+                            ],
+                        },
+                    ],
+                    "streamed_after": {
+                        row_id: {"at": 150.0, "after_job_id": "job-old-0"}
+                    },
+                }
+            )
+            listed = run._listed_rows()
+            self.assertNotIn(row_id, listed.streamed_after_seq)
+            self.assertEqual(
+                batch_exporter._Run._loaded_disposition(
+                    row_id, full_line, prefix, listed, row=full_row, on_purpose=False, filename=fname
+                ),
+                "loaded",
+            )
+            self.assertEqual(
+                batch_exporter._Run._loaded_disposition(
+                    row_id, meta_line, prefix, listed, row=meta_row, on_purpose=False, filename=fname
+                ),
+                "loaded",
+            )
+
+    def test_transcript_import_historical_digest_requires_superseded_in_envelope(self) -> None:
+        v1 = _row("ev-imp", status="OK", content=json.dumps({"text": "v1"}))
+        v2 = _row("ev-imp", status="OK", content=json.dumps({"text": "v2"}))
+        dest_key = (_PROJECT, _DATASET, _TABLE, True, None)
+        l1, l2 = batch_exporter._lines([v1, v2])
+        row_id = batch_exporter._row_ids(dest_key, [v1], [l1])[0]
+        self._fresh()
+        run = self._make_indexed_run(
+            {
+                "batches": [
+                    {
+                        "job_id": "job-imp-1",
+                        "outcome": "loaded",
+                        "completed_at": 100.0,
+                        "files": [
+                            self._make_completed_entry("imp-1.json", [v1], privacy_mode="full")
+                        ],
+                    },
+                    {
+                        "job_id": "job-imp-2",
+                        "outcome": "loaded",
+                        "completed_at": 110.0,
+                        "files": [
+                            self._make_completed_entry("imp-2.json", [v2], privacy_mode="full")
+                        ],
+                    },
+                ],
+            }
+        )
+        listed = run._listed_rows()
+        env = {"transcript_import": True}
+
+        def _eval(seq: list[tuple[dict[str, Any], bytes]]) -> list[str]:
+            out: list[str] = []
+            for idx, (r, ln) in enumerate(seq):
+                out.append(
+                    batch_exporter._Run._loaded_disposition(
+                        row_id,
+                        ln,
+                        None,
+                        listed,
+                        row=r,
+                        on_purpose=False,
+                        envelope=env,
+                        filename="imp-cur.json",
+                        superseded_in_envelope=(idx < len(seq) - 1),
+                    )
+                )
+            return out
+
+        self.assertEqual(_eval([(v1, l1), (v2, l2)]), ["loaded", "loaded"])
+        self.assertEqual(_eval([(v1, l1)]), ["keep"])
+        self.assertEqual(_eval([(v1, l1), (v2, l2), (v1, l1)]), ["loaded", "loaded", "keep"])
+
+    def test_downgrade_only_replay_order_transitive_ties_and_backward_clock(self) -> None:
+        with self.subTest(case="three_layer_intermediate_downgrade_preserves_outer_order"):
+            self._fresh()
+            r_l0 = _row(
+                "ev-chain",
+                status="ERROR",
+                content=json.dumps({"text": "v0"}),
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            r_l1 = _row(
+                "ev-chain",
+                status="WARN",
+                content=None,
+                attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+            )
+            r_l2 = _row(
+                "ev-chain",
+                status="OK",
+                content=json.dumps({"text": "v2"}),
+                attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+            )
+            p_l2 = self._envelope(
+                "00-l2-ok.json",
+                [r_l2],
+                enqueued_at=120.0,
+                replayed_from="dl-l2.json",
+                quarantined_at=120.0,
+                replayed_job_ids=["unc-chain-1"],
+            )
+            p_l1 = self._envelope(
+                "01-l1-warn-meta.json",
+                [r_l1],
+                enqueued_at=110.0,
+                replayed_from="dl-l1.json",
+                quarantined_at=110.0,
+                replayed_job_ids=["unc-chain-1"],
+            )
+            p_l0 = self._envelope(
+                "02-l0-err.json",
+                [r_l0],
+                enqueued_at=100.0,
+                replayed_from="dl-l0.json",
+                quarantined_at=100.0,
+                replayed_job_ids=["unc-chain-1"],
+            )
+            dec = self._run(force=True, enabled=False)
+            self.assertEqual(dec.delegate, (p_l1, p_l0, p_l2))
+
+        with self.subTest(case="equal_order_key_tie_group_enforces_edge_to_later_key"):
+            self._fresh()
+            p_a = self._envelope(
+                "00-a-k0.json",
+                [
+                    _row(
+                        "ev-tie-1",
+                        status="A",
+                        content=json.dumps({"text": "a1"}),
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    ),
+                    _row(
+                        "ev-tie-2",
+                        status="A2",
+                        content=json.dumps({"text": "a2"}),
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    ),
+                ],
+                enqueued_at=100.0,
+                replayed_from="dl-a.json",
+                quarantined_at=100.0,
+                replayed_job_ids=["unc-tie-1"],
+            )
+            p_b = self._envelope(
+                "01-b-k0.json",
+                [
+                    _row(
+                        "ev-tie-1",
+                        status="B",
+                        content=json.dumps({"text": "b1"}),
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    )
+                ],
+                enqueued_at=100.0,
+                replayed_from="dl-b.json",
+                quarantined_at=100.0,
+                replayed_job_ids=["unc-tie-1"],
+            )
+            p_c = self._envelope(
+                "02-c-k1.json",
+                [
+                    _row(
+                        "ev-tie-1",
+                        status="C",
+                        content=json.dumps({"text": "c1"}),
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+                    )
+                ],
+                enqueued_at=150.0,
+                replayed_from="dl-c.json",
+                quarantined_at=150.0,
+                replayed_job_ids=["unc-tie-1"],
+            )
+            p_d = self._envelope(
+                "03-d-meta.json",
+                [
+                    _row(
+                        "ev-tie-2",
+                        status="D",
+                        content=None,
+                        attributes=json.dumps({"model": "m1", "privacy_mode": "metadata_only"}),
+                    )
+                ],
+                enqueued_at=200.0,
+                replayed_from="dl-d.json",
+                quarantined_at=200.0,
+                replayed_job_ids=["unc-tie-1"],
+            )
+            dec = self._run(force=True, enabled=False)
+            order = list(dec.delegate)
+            self.assertEqual(set(order), {p_a, p_b, p_c, p_d})
+            self.assertLess(order.index(p_d), order.index(p_a))
+            self.assertLess(order.index(p_a), order.index(p_c))
+
+        with self.subTest(case="backward_clock_step_matches_load_job_mode"):
+            self._fresh()
+            r_err = _row("ev-clk", status="EARLY")
+            r_ok = _row("ev-clk", status="LATE")
+            e0 = self._make_completed_entry("f0.json", [r_err], privacy_mode="full")
+            e1 = self._make_completed_entry("f1.json", [r_ok], privacy_mode="full")
+            lu0 = batch_exporter._uncertain_name(e0, "job-seq-0")
+            lu1 = batch_exporter._uncertain_name(e1, "job-seq-1")
+            p_seq0 = self._envelope(
+                "00-seq0-at200.json",
+                [r_err],
+                enqueued_at=200.0,
+                replayed_from=lu0,
+                quarantined_at=200.0,
+                replayed_job_ids=["job-seq-0"],
+            )
+            p_seq1 = self._envelope(
+                "01-seq1-at150.json",
+                [r_ok],
+                enqueued_at=150.0,
+                replayed_from=lu1,
+                quarantined_at=150.0,
+                replayed_job_ids=["job-seq-0", "job-seq-1"],
+            )
+            run = self._make_indexed_run(
+                {
+                    "batches": [
+                        {
+                            "job_id": "job-seq-0",
+                            "outcome": "uncertain",
+                            "completed_at": 200.0,
+                            "files": [e0],
+                        },
+                        {
+                            "job_id": "job-seq-1",
+                            "outcome": "uncertain",
+                            "completed_at": 150.0,
+                            "files": [e1],
+                        },
+                    ],
+                },
+                pending=[p_seq0, p_seq1],
+            )
+            todo = [p_seq1, p_seq0]
+            dg_true = run._order_replays(todo, downgrade_only=True)
+            dg_false = run._order_replays(todo, downgrade_only=False)
+            self.assertEqual(dg_true, [p_seq0, p_seq1])
+            self.assertEqual(dg_true, dg_false)
+
 
 if __name__ == "__main__":
     unittest.main()

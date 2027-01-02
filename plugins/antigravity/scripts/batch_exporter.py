@@ -749,6 +749,9 @@ class _ListedRows:
         default_factory=dict
     )
     streamed_after_seq: dict[str, int] = dataclasses.field(default_factory=dict)
+    loaded_legacy_prefix_max_seq: dict[tuple[str, str], int] = dataclasses.field(
+        default_factory=dict
+    )
 
 
 def _is_int(value: Any) -> bool:
@@ -3270,7 +3273,8 @@ def record_streamed_revisions(
                         loaded_latest_digests[rid] = {e_digests[idx]}
                     elif batch_seq == prev:
                         loaded_latest_digests.setdefault(rid, set()).add(e_digests[idx])
-    if not loaded_latest_digests and not loaded_any:
+    privacy_prefixes = record.get("metadata_only_prefixes") or {}
+    if not loaded_latest_digests and not loaded_any and not privacy_prefixes:
         return False
     lines = _lines(rows)
     ids = _row_ids(checked_dest, rows, lines)
@@ -3280,7 +3284,11 @@ def record_streamed_revisions(
     keep_ids: list[str] = []
     changed = False
     for line, rid in zip(lines, ids):
-        if not rid or (rid not in loaded_latest_digests and rid not in loaded_any):
+        if not rid or (
+            rid not in loaded_latest_digests
+            and rid not in loaded_any
+            and rid not in privacy_prefixes
+        ):
             continue
         r_digest = _row_digest(line) if line is not None else None
         if (
@@ -3786,10 +3794,13 @@ class _Run:
                 pending_prefix = _outbox_batch_prefix(path.name)
                 fast_ok = True
                 if (
-                    pending_prefix is not None
-                    and env is not None
+                    env is not None
                     and not env.get("dry_run")
-                    and not ("replayed_from" in env or "quarantined_at" in env)
+                    and (
+                        pending_prefix is not None
+                        or "replayed_from" in env
+                        or "quarantined_at" in env
+                    )
                     and isinstance(env.get("rows"), list)
                     and any(_row_privacy_mode(r) != "metadata_only" for r in env["rows"])
                     and os.path.lexists(self.dest / COMPLETED_FILENAME)
@@ -4216,8 +4227,10 @@ class _Run:
         self._note(reason)
         return None
 
-    def _fast_path_privacy_safe(self, env: Mapping[str, Any], pending_prefix: str) -> bool:
-        """Whether a full outbox envelope can safely take the streaming fast path."""
+    def _fast_path_privacy_safe(
+        self, env: Mapping[str, Any], pending_prefix: str | None
+    ) -> bool:
+        """Whether a full outbox or replay envelope can safely take the streaming fast path."""
         try:
             comp_raw = _spool._open_regular_nofollow_read(self.dest / COMPLETED_FILENAME)
         except FileNotFoundError:
@@ -4236,9 +4249,10 @@ class _Run:
             for r, rid in zip(rows, _row_ids(destination, rows, _lines(rows)))
             if rid and _row_privacy_mode(r) != "metadata_only"
         }
-        privacy_prefixes = record.get("metadata_only_prefixes") or {}
-        if any(pending_prefix in privacy_prefixes.get(rid, ()) for rid in non_meta_ids):
-            return False
+        if pending_prefix is not None:
+            privacy_prefixes = record.get("metadata_only_prefixes") or {}
+            if any(pending_prefix in privacy_prefixes.get(rid, ()) for rid in non_meta_ids):
+                return False
         for batch in record["batches"]:
             is_uncertain = batch["outcome"] == "uncertain"
             if batch["outcome"] != "loaded" and not is_uncertain:
@@ -4248,7 +4262,14 @@ class _Run:
                     ("metadata_only_ids" in entry and non_meta_ids & set(_split_ids(entry["metadata_only_ids"])))
                     or ("uncertain_privacy_ids" in entry and non_meta_ids & set(_split_ids(entry["uncertain_privacy_ids"])))
                     or (
-                        (is_uncertain or ("row_digests" not in entry and _outbox_batch_prefix(entry["name"]) == pending_prefix))
+                        (
+                            is_uncertain
+                            or (
+                                pending_prefix is not None
+                                and "row_digests" not in entry
+                                and _outbox_batch_prefix(entry["name"]) == pending_prefix
+                            )
+                        )
                         and non_meta_ids & set(_split_ids(entry["row_ids"]))
                     )
                 ):
@@ -4350,6 +4371,7 @@ class _Run:
             loaded_meta_latest_seq: dict[str, int] = {}
             loaded_non_meta_latest_seq: dict[str, int] = {}
             loaded_unc_latest_seq: dict[str, int] = {}
+            loaded_legacy_prefix_max_seq: dict[tuple[str, str], int] = {}
             loaded_meta_prefix_struct_digests: dict[tuple[str, str], set[str]] = {}
             loaded_meta_all_struct_digests: dict[str, set[str]] = {}
             loaded_meta_prefix_without_struct: set[tuple[str, str]] = set()
@@ -4700,6 +4722,11 @@ class _Run:
                                     )
                                     if entry_row_prefixes:
                                         legacy_row_prefixes.update(entry_row_prefixes)
+                                        for pfx in entry_row_prefixes:
+                                            loaded_legacy_prefix_max_seq[(row_id, pfx)] = max(
+                                                loaded_legacy_prefix_max_seq.get((row_id, pfx), -1),
+                                                batch_seq,
+                                            )
                         continue
                     row_origin_seqs: dict[str, int] = {}
                     if entry_digests is not None:
@@ -4895,38 +4922,75 @@ class _Run:
                 after_seq = ended_job_seq.get(after_jid, -1) if after_jid else -1
                 if after_seq < 0:
                     continue
-                invalidated = False
-                if row_id in loaded_latest_seq and after_seq >= loaded_latest_seq[row_id]:
+                max_loaded_seq = max(
+                    loaded_latest_seq.get(row_id, -1), loaded_any_max_seq.get(row_id, -1)
+                )
+                if (
+                    max_loaded_seq < 0
+                    and row_id not in getattr(self, "privacy_prefixes", {})
+                ) or after_seq < max_loaded_seq:
+                    continue
+                if row_id in loaded_latest_seq:
                     loaded_latest_digests[row_id] = set()
                     for key in list(loaded_prefix_digests):
                         if key[0] == row_id:
                             loaded_prefix_digests[key] = set()
-                    if (
-                        row_id in loaded_meta_struct_digests
-                        and loaded_meta_latest_seq.get(row_id, -1) <= after_seq
-                    ):
+                if row_id in loaded_any:
+                    loaded_any.discard(row_id)
+                if loaded_meta_latest_seq.get(row_id, -1) <= after_seq:
+                    if row_id in loaded_meta_struct_digests or row_id in loaded_meta_without_struct:
                         loaded_meta_struct_digests[row_id] = set()
+                        loaded_meta_without_struct.discard(row_id)
+                    if row_id in loaded_meta_all_struct_digests:
+                        loaded_meta_all_struct_digests[row_id] = set()
                     for key in list(loaded_meta_prefix_struct_digests):
                         if key[0] == row_id:
                             loaded_meta_prefix_struct_digests[key] = set()
-                    if row_id in loaded_uncertain_privacy_struct_digests:
+                    for key in list(loaded_meta_prefix_without_struct):
+                        if key[0] == row_id:
+                            loaded_meta_prefix_without_struct.discard(key)
+                            loaded_meta_prefix_struct_digests[key] = set()
+                if loaded_non_meta_latest_seq.get(row_id, -1) <= after_seq:
+                    if (
+                        row_id in loaded_non_meta_struct_digests
+                        or row_id in loaded_non_meta_without_struct
+                    ):
+                        loaded_non_meta_struct_digests[row_id] = set()
+                        loaded_non_meta_without_struct.discard(row_id)
+                    if row_id in loaded_non_meta_all_struct_digests:
+                        loaded_non_meta_all_struct_digests[row_id] = set()
+                    for key in list(loaded_non_meta_prefix_struct_digests):
+                        if key[0] == row_id:
+                            loaded_non_meta_prefix_struct_digests[key] = set()
+                    for key in list(loaded_non_meta_prefix_without_struct):
+                        if key[0] == row_id:
+                            loaded_non_meta_prefix_without_struct.discard(key)
+                            loaded_non_meta_prefix_struct_digests[key] = set()
+                if loaded_unc_latest_seq.get(row_id, -1) <= after_seq:
+                    if (
+                        row_id in loaded_uncertain_privacy_struct_digests
+                        or row_id in loaded_uncertain_privacy_without_struct
+                    ):
                         loaded_uncertain_privacy_struct_digests[row_id] = set()
+                        loaded_uncertain_privacy_without_struct.discard(row_id)
                     for key in list(loaded_uncertain_privacy_prefix_struct_digests):
                         if key[0] == row_id:
                             loaded_uncertain_privacy_prefix_struct_digests[key] = set()
-                    invalidated = True
-                if row_id in loaded_any and loaded_any_max_seq.get(row_id, -1) <= after_seq:
-                    loaded_any.discard(row_id)
-                    invalidated = True
-                if invalidated:
-                    streamed_after_seq[row_id] = after_seq
+                    for key in list(loaded_uncertain_privacy_prefix_without_struct):
+                        if key[0] == row_id:
+                            loaded_uncertain_privacy_prefix_without_struct.discard(key)
+                            loaded_uncertain_privacy_prefix_struct_digests[key] = set()
+                streamed_after_seq[row_id] = after_seq
             recorded_meta_prefixes: dict[tuple[str, str], frozenset[str]] = {}
             for row_id, by_prefix in getattr(self, "privacy_prefixes", {}).items():
                 for prefix, entry in by_prefix.items():
-                    consumed = entry.get("consumed_structs")
-                    recorded_meta_prefixes[(row_id, prefix)] = (
-                        frozenset(consumed) if isinstance(consumed, list) else frozenset()
-                    )
+                    if row_id in streamed_after_seq:
+                        recorded_meta_prefixes[(row_id, prefix)] = frozenset()
+                    else:
+                        consumed = entry.get("consumed_structs")
+                        recorded_meta_prefixes[(row_id, prefix)] = (
+                            frozenset(consumed) if isinstance(consumed, list) else frozenset()
+                        )
             self.ended_rows = _ListedRows(
                 loaded_any,
                 loaded_digests,
@@ -4983,6 +5047,7 @@ class _Run:
                 ended_job_seq=ended_job_seq,
                 uncertain_copy_enqueued_at=uncertain_copy_enqueued_at,
                 streamed_after_seq=streamed_after_seq,
+                loaded_legacy_prefix_max_seq=loaded_legacy_prefix_max_seq,
             )
         return self.ended_rows
 
@@ -5622,6 +5687,7 @@ class _Run:
                     )
                     or (
                         is_transcript_import
+                        and superseded_in_envelope
                         and row_digest in listed.loaded_digests.get(row_id, ())
                         and d_seq > listed.streamed_after_seq.get(row_id, -1)
                     )
@@ -5703,8 +5769,11 @@ class _Run:
                 if not (
                     isinstance(row, Mapping)
                     and not without_same_struct
-                    and known_same_struct
-                    and not _meta_digest_matches(_row_meta_digest(row), known_same_struct)
+                    and known_same_struct is not None
+                    and (
+                        not known_same_struct
+                        or not _meta_digest_matches(_row_meta_digest(row), known_same_struct)
+                    )
                 ):
                     return "loaded"
         legacy_prefix_loaded = (
@@ -5713,7 +5782,12 @@ class _Run:
             and pending_prefix in listed.loaded_legacy_prefixes.get(row_id, ())
         )
         if legacy_prefix_loaded:
-            if outbox_allowed and not co_pending and not projected_co_pending:
+            legacy_after_stream = (
+                row_id not in listed.streamed_after_seq
+                or listed.loaded_legacy_prefix_max_seq.get((row_id, pending_prefix), -1)
+                > listed.streamed_after_seq[row_id]
+            )
+            if outbox_allowed and legacy_after_stream and not co_pending and not projected_co_pending:
                 return "loaded"
             if pm != "metadata_only":
                 if row_digest is not None and any(
@@ -5797,8 +5871,11 @@ class _Run:
                     listed.loaded_meta_prefix_struct_digests.get((row_id, pending_prefix))
                     if use_same_meta
                     else (
-                        listed.loaded_meta_all_struct_digests.get(row_id)
-                        or listed.loaded_meta_struct_digests.get(row_id)
+                        (
+                            listed.loaded_meta_all_struct_digests[row_id]
+                            if row_id in listed.loaded_meta_all_struct_digests
+                            else listed.loaded_meta_struct_digests.get(row_id)
+                        )
                         if on_purpose
                         else listed.loaded_meta_struct_digests.get(row_id)
                     )
@@ -5875,8 +5952,11 @@ class _Run:
                 listed.loaded_non_meta_prefix_struct_digests.get((row_id, pending_prefix))
                 if use_same_non_meta
                 else (
-                    listed.loaded_non_meta_all_struct_digests.get(row_id)
-                    or listed.loaded_non_meta_struct_digests.get(row_id)
+                    (
+                        listed.loaded_non_meta_all_struct_digests[row_id]
+                        if row_id in listed.loaded_non_meta_all_struct_digests
+                        else listed.loaded_non_meta_struct_digests.get(row_id)
+                    )
                     if on_purpose
                     else listed.loaded_non_meta_struct_digests.get(row_id)
                 )
@@ -5890,8 +5970,8 @@ class _Run:
             if (
                 row_struct is not None
                 and not without_non_meta_struct
-                and known_struct
-                and not _meta_digest_matches(row_struct, known_struct)
+                and known_struct is not None
+                and (not known_struct or not _meta_digest_matches(row_struct, known_struct))
             ):
                 return "keep"
             exempt, matched_pre_switch_dl = _Run._matches_cross_privacy_aside(
@@ -5964,8 +6044,11 @@ class _Run:
             struct_changed = (
                 row_struct is not None
                 and not without_unc_struct
-                and bool(known_unc_struct)
-                and not _meta_digest_matches(row_struct, known_unc_struct)
+                and known_unc_struct is not None
+                and (
+                    not known_unc_struct
+                    or not _meta_digest_matches(row_struct, known_unc_struct)
+                )
             )
             unc_exec_pos = _matching_struct_exec_pos(
                 row_struct,
@@ -8116,18 +8199,17 @@ class _Run:
         # sequenced pairs always order sequence-first even under backward clock steps,
         # while forward-clock mixed sequenced/unsequenced pairs stay chronological.
         mono_at_by_seq: dict[int, float] = {}
-        if not downgrade_only:
-            max_at_by_seq: dict[int, float] = {}
-            for _slot, _path, o_at, o_seq, _pk, _ri, _om in entries:
-                if o_at is not None and o_seq >= 0:
-                    prev_at = max_at_by_seq.get(o_seq)
-                    if prev_at is None or o_at > prev_at:
-                        max_at_by_seq[o_seq] = o_at
-            running_max = -math.inf
-            for seq_val in sorted(max_at_by_seq):
-                if max_at_by_seq[seq_val] > running_max:
-                    running_max = max_at_by_seq[seq_val]
-                mono_at_by_seq[seq_val] = running_max
+        max_at_by_seq: dict[int, float] = {}
+        for _slot, _path, o_at, o_seq, _pk, _ri, _om in entries:
+            if o_at is not None and o_seq >= 0:
+                prev_at = max_at_by_seq.get(o_seq)
+                if prev_at is None or o_at > prev_at:
+                    max_at_by_seq[o_seq] = o_at
+        running_max = -math.inf
+        for seq_val in sorted(max_at_by_seq):
+            if max_at_by_seq[seq_val] > running_max:
+                running_max = max_at_by_seq[seq_val]
+            mono_at_by_seq[seq_val] = running_max
 
         def _priority(idx: int) -> tuple[int, float, int, int, float, int, int]:
             (
@@ -8267,44 +8349,65 @@ class _Run:
         if downgrade_only:
             same_job_groups: dict[
                 tuple[tuple[str, str, str], str, str],
-                list[tuple[tuple[float, int, int, int], int, int]],
+                list[tuple[tuple[float, int, int, float, int], int, int]],
             ] = {}
             for idx, (slot_idx, _p, o_at, o_seq, pk_ord, r_infos, _om) in enumerate(entries):
                 jids = entry_job_ids[idx]
                 if o_at is None or not jids:
                     continue
-                order_key = (o_at, 1 if o_seq < 0 else 0, o_seq, pk_ord)
+                eff_mono_at = mono_at_by_seq[o_seq] if o_seq >= 0 else o_at
+                order_key = (eff_mono_at, 1 if o_seq < 0 else 0, o_seq, o_at, pk_ord)
                 for dest_table, row_id in {(dt, rid) for dt, rid, _, _ in r_infos}:
                     for jid in jids:
                         same_job_groups.setdefault((dest_table, row_id, jid), []).append(
                             (order_key, slot_idx, idx)
                         )
 
-            def _reachable(src_node: int, dst_node: int) -> bool:
-                seen_nodes: set[int] = {src_node}
-                stack_nodes = [src_node]
-                while stack_nodes:
-                    cur = stack_nodes.pop()
-                    for nxt in adj[cur]:
-                        if nxt == dst_node:
-                            return True
-                        if nxt not in seen_nodes:
-                            seen_nodes.add(nxt)
-                            stack_nodes.append(nxt)
-                return False
+            multi_groups = [g for g in same_job_groups.values() if len(g) >= 2]
+            if multi_groups:
+                rev_adj: list[list[int]] = [[] for _ in range(len(adj))]
+                for src, nbrs in enumerate(adj):
+                    for dst in nbrs:
+                        rev_adj[dst].append(src)
 
-            for group in same_job_groups.values():
-                if len(group) < 2:
-                    continue
-                group.sort()
-                for i in range(len(group) - 1):
-                    k_u, _su, u_idx = group[i]
-                    k_v, _sv, v_idx = group[i + 1]
-                    if k_u != k_v and u_idx != v_idx and not _reachable(v_idx, u_idx):
-                        if v_idx not in adj[u_idx]:
+                def _reach_set(
+                    graph: Sequence[Sequence[int]],
+                    start: int,
+                    seen: set[int] | None = None,
+                ) -> set[int]:
+                    visited = set() if seen is None else seen
+                    if start in visited:
+                        return visited
+                    visited.add(start)
+                    stack = [start]
+                    while stack:
+                        cur = stack.pop()
+                        for nxt in graph[cur]:
+                            if nxt not in visited:
+                                visited.add(nxt)
+                                stack.append(nxt)
+                    return visited
+
+                for group in multi_groups:
+                    group.sort()
+                    for i in range(len(group) - 2, -1, -1):
+                        k_u, _su, u_idx = group[i]
+                        desc_u = _reach_set(adj, u_idx)
+                        anc_u = _reach_set(rev_adj, u_idx)
+                        for j in range(i + 1, len(group)):
+                            k_v, _sv, v_idx = group[j]
+                            if (
+                                k_u == k_v
+                                or u_idx == v_idx
+                                or v_idx in desc_u
+                                or v_idx in anc_u
+                            ):
+                                continue
                             adj[u_idx].append(v_idx)
+                            rev_adj[v_idx].append(u_idx)
                             in_deg[v_idx] += 1
                             added_same_job_edge = True
+                            _reach_set(adj, v_idx, desc_u)
 
         if downgrade_only and len(adj) == n and not added_same_job_edge:
             return todo
