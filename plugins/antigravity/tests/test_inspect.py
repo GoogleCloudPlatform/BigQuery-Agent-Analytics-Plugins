@@ -7649,6 +7649,308 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
             ]
             self.assertEqual(out_err, [("tx1-err", "ERROR")])
 
+    def test_seen_rows_cross_source_synthetic_turn_inv_deduplicates_without_conflating_turns(
+        self,
+    ) -> None:
+        """Cross-source spool<->state dedup matches hook UUID to synthetic turn ID only."""
+        ti = _trace_inspector()
+        sid = "conv-xsrc"
+        rk_user = schema.deterministic_event_id(sid, "USER_MESSAGE_RECEIVED", 0, "user")
+        rk_tool = schema.deterministic_event_id(sid, "TOOL_COMPLETED", 2, "tool")
+
+        def _make_rows(inv: str, *, spooled: bool) -> list[dict[str, Any]]:
+            return [
+                {
+                    "event_id": rk_user,
+                    "event_type": "USER_MESSAGE_RECEIVED",
+                    "timestamp": "2026-12-02T09:00:01Z",
+                    "session_id": sid,
+                    "invocation_id": inv,
+                    "span_id": "sp-u1" if spooled else "tx-u1",
+                    "status": "OK",
+                    "attributes": json.dumps({"step_index": 0}),
+                    "content": json.dumps({"text": "hello"}),
+                },
+                {
+                    "event_id": rk_tool,
+                    "event_type": "TOOL_COMPLETED",
+                    "timestamp": "2026-12-02T09:00:02Z",
+                    "session_id": sid,
+                    "invocation_id": inv,
+                    "span_id": "sp-t1" if spooled else "tx-t1",
+                    "status": "OK",
+                    "attributes": json.dumps({
+                        "step_index": 2,
+                        "tool_name": "run_command",
+                        "exit_code": 0,
+                    }),
+                    "content": json.dumps({"tool": "run_command", "exit_code": 0}),
+                },
+            ]
+
+        def _make_opts() -> Any:
+            return ti._ViewOptions(
+                source="auto",
+                transcript=None,
+                session=sid,
+                event_types=None,
+                limit=20,
+                mode="full",
+                config_mode="full",
+                mode_flag=None,
+            )
+
+        with self.subTest(case="spool_then_state_appears"):
+            tr = ti._TailRun(_make_opts(), as_json=True, once=False)
+            sel1 = ti._Selection(
+                session_id=sid,
+                kind="spool",
+                paths=["spool.json"],
+                rows=_make_rows("inv-hook-uuid-1", spooled=True),
+                warnings=[],
+                known=frozenset({sid}),
+                epoch=0,
+            )
+            sel2 = ti._Selection(
+                session_id=sid,
+                kind="state",
+                paths=["transcript.jsonl", "state.json"],
+                rows=_make_rows(f"{sid}:inv-1", spooled=False),
+                warnings=[],
+                known=frozenset({sid}),
+                epoch=0,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                tr.observe(sel1, 10)
+                after_poll1 = (tr.backlog_events, tr.new_events)
+                tr.observe(sel2, 10)
+            self.assertEqual(after_poll1, (2, 0))
+            self.assertEqual(tr.new_events, 0)
+
+        with self.subTest(case="state_then_dry_run_spool_arrives"):
+            tr = ti._TailRun(_make_opts(), as_json=True, once=False)
+            sel1 = ti._Selection(
+                session_id=sid,
+                kind="state",
+                paths=["transcript.jsonl", "state.json"],
+                rows=_make_rows(f"{sid}:inv-1", spooled=False),
+                warnings=[],
+                known=frozenset({sid}),
+                epoch=0,
+            )
+            sel2 = ti._Selection(
+                session_id=sid,
+                kind="dry_run_spool",
+                paths=["dry-run.json"],
+                rows=_make_rows("inv-hook-uuid-1", spooled=True),
+                warnings=[],
+                known=frozenset({sid}),
+                epoch=0,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                tr.observe(sel1, 10)
+                after_poll1 = (tr.backlog_events, tr.new_events)
+                tr.observe(sel2, 10)
+            self.assertEqual(after_poll1, (2, 0))
+            self.assertEqual(tr.new_events, 0)
+
+        with self.subTest(case="distinct_real_uuids_still_rejected"):
+            seen = ti._SeenRows()
+            seen.mark(sid, spooled=True, epoch=0, sig=("inv-uuid-1", "sp1", "", "OK", 0), rk=rk_tool)
+            self.assertFalse(
+                seen.check_or_mark(
+                    sid, spooled=False, epoch=0, sig=("inv-uuid-2", "", "", "OK", 0), rk=rk_tool
+                )
+            )
+
+        with self.subTest(case="distinct_synthetic_turns_still_rejected"):
+            seen = ti._SeenRows()
+            seen.mark(sid, spooled=True, epoch=0, sig=(f"{sid}:inv-1", "sp1", "", "OK", 0), rk=rk_tool)
+            self.assertFalse(
+                seen.check_or_mark(
+                    sid, spooled=False, epoch=0, sig=(f"{sid}:inv-2", "", "", "OK", 0), rk=rk_tool
+                )
+            )
+
+        with self.subTest(case="mismatched_outcome_or_cid_not_suppressed"):
+            seen = ti._SeenRows()
+            seen.mark(sid, spooled=True, epoch=0, sig=("inv-uuid-1", "sp1", "c1", "OK", 0), rk=rk_tool)
+            self.assertFalse(
+                seen.check_or_mark(
+                    sid, spooled=False, epoch=0, sig=(f"{sid}:inv-1", "", "c2", "OK", 0), rk=rk_tool
+                )
+            )
+            self.assertFalse(
+                seen.check_or_mark(
+                    sid, spooled=False, epoch=0, sig=(f"{sid}:inv-1", "", "c1", "ERROR", 1), rk=rk_tool
+                )
+            )
+
+        with self.subTest(case="unicode_digit_and_wrong_prefix_not_synthetic"):
+            seen = ti._SeenRows()
+            seen.mark(sid, spooled=True, epoch=0, sig=("inv-uuid-1", "sp1", "", "OK", 0), rk=rk_tool)
+            self.assertFalse(
+                seen.check_or_mark(
+                    sid, spooled=False, epoch=0, sig=(f"{sid}:inv-\u00b2", "", "", "OK", 0), rk=rk_tool
+                )
+            )
+            self.assertFalse(
+                seen.check_or_mark(
+                    sid, spooled=False, epoch=0, sig=(f"{sid}:inv-", "", "", "OK", 0), rk=rk_tool
+                )
+            )
+            self.assertFalse(
+                seen.check_or_mark(
+                    sid, spooled=False, epoch=0, sig=("other-sess:inv-1", "", "", "OK", 0), rk=rk_tool
+                )
+            )
+            self.assertTrue(
+                seen.check_or_mark(
+                    sid, spooled=False, epoch=0, sig=(f"{sid}:inv-12", "", "", "OK", 0), rk=rk_tool
+                )
+            )
+
+    def test_step_call_index_incompatible_calls_scale_sublinearly_and_match_families(
+        self,
+    ) -> None:
+        """_StepCallIndex buckets Rank 1 & Rank 2 by tool family and outcome without losing matches."""
+        ti = _trace_inspector()
+        n = 500
+
+        def _make_call(
+            i: int,
+            *,
+            inv: str,
+            tool: str,
+            end_at: float | None,
+            exit_code: int | None = 0,
+            failed: bool = False,
+            span_id: str | None = None,
+            cid: str | None = None,
+        ) -> Any:
+            return ti._HookCall(
+                inv=inv,
+                step=1,
+                span_id=f"sp-{i}" if span_id is None else span_id,
+                tool_name=tool,
+                tool_call_id=f"c-{i}" if cid is None else cid,
+                turn_start_at=1000.0,
+                first_step=1,
+                prev_turn_at=0.0,
+                earlier_end_at=0.0,
+                started=True,
+                start_key=(1001.0 + i * 0.001, i * 2),
+                end_key=(end_at, i * 2 + 1) if end_at is not None else None,
+                exit_code=exit_code if end_at is not None else None,
+                failed=failed if end_at is not None else False,
+            )
+
+        t0 = time.monotonic()
+        # (a) Rank 1 same-inv incompatible closed calls
+        idx_r1 = ti._StepCallIndex(
+            [_make_call(i, inv="inv-1", tool="write_file", end_at=2000.0 + i * 0.001) for i in range(n)]
+        )
+        for i in range(n):
+            self.assertIsNone(
+                idx_r1.match(
+                    step_at=1500.0 + i * 0.001,
+                    s_inv="inv-1",
+                    s_span=f"tx-{i}",
+                    s_tool="run_command",
+                    s_id="",
+                    s_code=0,
+                    s_failed=False,
+                )
+            )
+        # (b) Rank 2 cross-inv incompatible closed calls
+        idx_r2c = ti._StepCallIndex(
+            [_make_call(i, inv=f"inv-{i}", tool="write_file", end_at=2000.0 + i * 0.001) for i in range(n)]
+        )
+        for i in range(n):
+            self.assertIsNone(
+                idx_r2c.match(
+                    step_at=1500.0 + i * 0.001,
+                    s_inv="inv-tx",
+                    s_span=f"tx-{i}",
+                    s_tool="run_command",
+                    s_id="",
+                    s_code=0,
+                    s_failed=False,
+                )
+            )
+        # (c) Rank 2 cross-inv incompatible open calls
+        idx_r2o = ti._StepCallIndex(
+            [_make_call(i, inv=f"inv-{i}", tool="write_file", end_at=None) for i in range(n)]
+        )
+        for i in range(n):
+            self.assertIsNone(
+                idx_r2o.match(
+                    step_at=1500.0 + i * 0.001,
+                    s_inv="inv-tx",
+                    s_span=f"tx-{i}",
+                    s_tool="run_command",
+                    s_id="",
+                    s_code=0,
+                    s_failed=False,
+                )
+            )
+        # (d) Rank 2 same-tool outcome mismatch (ok vs fail)
+        idx_out = ti._StepCallIndex(
+            [_make_call(i, inv=f"inv-{i}", tool="run_command", end_at=2000.0 + i * 0.001, exit_code=0) for i in range(n)]
+        )
+        for i in range(n):
+            self.assertIsNone(
+                idx_out.match(
+                    step_at=1500.0 + i * 0.001,
+                    s_inv="inv-tx",
+                    s_span=f"tx-{i}",
+                    s_tool="run_command",
+                    s_id="",
+                    s_code=1,
+                    s_failed=True,
+                )
+            )
+        elapsed = time.monotonic() - t0
+        self.assertLess(
+            elapsed,
+            1.0,
+            f"Incompatible _StepCallIndex.match() across 4x{n} calls took {elapsed:.3f}s",
+        )
+
+        # (e) Mixed-family, wildcard, and minimum-index tie-breaking equivalence
+        mix_calls = [
+            _make_call(0, inv="inv-a", tool="write_to_file", end_at=1010.0, span_id="s0", cid=""),
+            _make_call(1, inv="inv-a", tool="code_action", end_at=1011.0, span_id="s1", cid=""),
+            _make_call(2, inv="inv-b", tool="custom_mcp_query", end_at=1012.0, span_id="s2", cid=""),
+            _make_call(3, inv="inv-c", tool="view_file", end_at=None, span_id="s3", cid=""),
+            _make_call(4, inv="inv-d", tool="", end_at=1014.0, span_id="s4", cid=""),
+            _make_call(5, inv="inv-e", tool="mcp_alpha", end_at=1015.0, span_id="s5", cid=""),
+        ]
+        idx_mix = ti._StepCallIndex(mix_calls)
+        # Umbrella `code_action` matches earliest index 0 (`write_to_file`) ahead of exact `code_action` at index 1.
+        m0 = idx_mix.match(step_at=1005.0, s_inv="inv-a", s_span="", s_tool="code_action", s_id="", s_code=0, s_failed=False)
+        self.assertIs(m0, mix_calls[0])
+        # Specific `edit_file` matches umbrella `code_action` at index 1.
+        m1 = idx_mix.match(step_at=1005.0, s_inv="inv-a", s_span="", s_tool="edit_file", s_id="", s_code=0, s_failed=False)
+        self.assertIs(m1, mix_calls[1])
+        # Umbrella `call_mcp_tool` matches `custom_mcp_query` at index 2.
+        m2 = idx_mix.match(step_at=1005.0, s_inv="", s_span="", s_tool="call_mcp_tool", s_id="", s_code=0, s_failed=False)
+        self.assertIs(m2, mix_calls[2])
+        # Alias `read_file` matches open `view_file` at index 3.
+        m3 = idx_mix.match(step_at=1005.0, s_inv="", s_span="", s_tool="read_file", s_id="", s_code=None, s_failed=True)
+        self.assertIs(m3, mix_calls[3])
+        # Distinct `mcp_beta` matches wildcard call at index 4 (NOT `mcp_alpha` at index 5).
+        m4 = idx_mix.match(step_at=1005.0, s_inv="", s_span="", s_tool="mcp_beta", s_id="", s_code=0, s_failed=False)
+        self.assertIs(m4, mix_calls[4])
+        # Remaining `mcp_alpha` is NOT matched by `mcp_beta`, but IS matched by wildcard `generic`.
+        self.assertIsNone(
+            idx_mix.match(step_at=1005.0, s_inv="", s_span="", s_tool="mcp_beta", s_id="", s_code=0, s_failed=False)
+        )
+        m5 = idx_mix.match(step_at=1005.0, s_inv="", s_span="", s_tool="generic", s_id="", s_code=0, s_failed=False)
+        self.assertIs(m5, mix_calls[5])
+
 
 if __name__ == "__main__":
     unittest.main()

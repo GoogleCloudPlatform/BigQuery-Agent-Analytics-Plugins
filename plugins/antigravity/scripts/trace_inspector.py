@@ -1468,6 +1468,103 @@ def _is_concurrent_sibling(earlier: _HookCall, later: _HookCall) -> bool:
     return False
 
 
+def _call_outcome_tag(call: _HookCall) -> str:
+    if call.end_key is None:
+        return "open"
+    if call.exit_code is not None:
+        return "fail" if call.exit_code != 0 else "ok"
+    if call.failed:
+        return "fail"
+    return "any"
+
+
+def _query_outcome_tags(
+    s_failed: bool, exact_tks: tuple[str, ...], *, include_open: bool
+) -> tuple[str, ...]:
+    if not s_failed:
+        return ("open", "ok", "any") if include_open else ("ok", "any")
+    if not exact_tks or "run_command" in exact_tks:
+        return ("open", "fail", "any") if include_open else ("fail", "any")
+    return ("open", "fail") if include_open else ("fail",)
+
+
+class _ClosedSegTree:
+    """Max-end-timestamp segment tree over sorted call indices."""
+
+    __slots__ = ("indices", "pos_by_idx", "seg_size", "seg")
+
+    def __init__(self, indices: list[int], end_ats: list[float]) -> None:
+        self.indices = indices
+        self.pos_by_idx = {idx: pos for pos, idx in enumerate(indices)}
+        m = len(indices)
+        seg_size = 1
+        while seg_size < m:
+            seg_size <<= 1
+        seg = [-1.0] * (2 * seg_size)
+        for pos, end_at in enumerate(end_ats):
+            seg[seg_size + pos] = end_at
+        for node in range(seg_size - 1, 0, -1):
+            left = seg[2 * node]
+            right = seg[2 * node + 1]
+            seg[node] = left if left >= right else right
+        self.seg_size = seg_size
+        self.seg = seg
+
+    def clear(self, idx_c: int) -> None:
+        pos = self.pos_by_idx.get(idx_c)
+        if pos is None:
+            return
+        seg = self.seg
+        node = self.seg_size + pos
+        seg[node] = -1.0
+        node >>= 1
+        while node:
+            left = seg[2 * node]
+            right = seg[2 * node + 1]
+            new_val = left if left >= right else right
+            if seg[node] == new_val:
+                break
+            seg[node] = new_val
+            node >>= 1
+
+    def next_ge(
+        self, start_pos: int, threshold: float, stop_pos: int
+    ) -> int | None:
+        if start_pos >= stop_pos:
+            return None
+        seg = self.seg
+        seg_size = self.seg_size
+        l_idx = seg_size + start_pos
+        r_idx = seg_size + stop_pos
+        left_nodes: list[int] = []
+        right_nodes: list[int] = []
+        while l_idx < r_idx:
+            if l_idx & 1:
+                left_nodes.append(l_idx)
+                l_idx += 1
+            if r_idx & 1:
+                r_idx -= 1
+                right_nodes.append(r_idx)
+            l_idx >>= 1
+            r_idx >>= 1
+        node: int | None = None
+        for cand_n in left_nodes:
+            if seg[cand_n] >= threshold:
+                node = cand_n
+                break
+        if node is None:
+            for cand_n in reversed(right_nodes):
+                if seg[cand_n] >= threshold:
+                    node = cand_n
+                    break
+        if node is None:
+            return None
+        while node < seg_size:
+            left_child = 2 * node
+            node = left_child if seg[left_child] >= threshold else left_child + 1
+        return node - seg_size
+
+
 class _StepCallIndex:
     """Sublinear O(1)/O(log K) matcher over `_HookCall` candidates for one step."""
 
@@ -1660,103 +1757,90 @@ class _StepCallIndex:
         self.span_pos: dict[str, int] = {}
         self.by_id: dict[str, list[int]] = {}
         self.id_pos: dict[str, int] = {}
-        self.by_inv: dict[str, list[int]] = {}
-        self.inv_pos: dict[str, int] = {}
+        self.by_inv_out: dict[tuple[str, str], list[int]] = {}
+        self.inv_out_pos: dict[tuple[str, str], int] = {}
+        self.by_inv_tk: dict[tuple[str, str, str], list[int]] = {}
+        self.inv_tk_pos: dict[tuple[str, str, str], int] = {}
+        self.by_inv_fam: dict[tuple[str, str, str], list[int]] = {}
+        self.inv_fam_pos: dict[tuple[str, str, str], int] = {}
         self.open_indices: list[int] = []
         self.open_pos = 0
+        self.open_by_tk: dict[str, list[int]] = {}
+        self.open_tk_pos: dict[str, int] = {}
+        self.open_by_fam: dict[str, list[int]] = {}
+        self.open_fam_pos: dict[str, int] = {}
         self.closed_indices: list[int] = []
-        self.closed_pos_by_idx: dict[int, int] = {}
-        closed_end_ats: list[float] = []
+        self.closed_ends: list[float] = []
+        closed_all_raw: dict[str, tuple[list[int], list[float]]] = {}
+        closed_tk_raw: dict[tuple[str, str], tuple[list[int], list[float]]] = {}
+        closed_fam_raw: dict[tuple[str, str], tuple[list[int], list[float]]] = {}
 
         for idx, c in enumerate(calls):
             if c.span_id:
                 self.by_span.setdefault(c.span_id, []).append(idx)
             if c.tool_call_id:
                 self.by_id.setdefault(c.tool_call_id, []).append(idx)
+            tk = _tool_compat_key(c.tool_name)
+            fam = _tool_compat_family(c.tool_name)
+            has_u = fam in ("code_action", "mcp_tool") and fam != tk
+            otag = _call_outcome_tag(c)
             if c.inv:
-                self.by_inv.setdefault(c.inv, []).append(idx)
+                self.by_inv_out.setdefault((c.inv, otag), []).append(idx)
+                self.by_inv_tk.setdefault((c.inv, tk, otag), []).append(idx)
+                if has_u:
+                    self.by_inv_fam.setdefault((c.inv, fam, otag), []).append(idx)
             if c.end_key is None:
                 self.open_indices.append(idx)
+                self.open_by_tk.setdefault(tk, []).append(idx)
+                if has_u:
+                    self.open_by_fam.setdefault(fam, []).append(idx)
             else:
-                self.closed_pos_by_idx[idx] = len(self.closed_indices)
+                end_at = float(c.end_key[0])
                 self.closed_indices.append(idx)
-                closed_end_ats.append(float(c.end_key[0]))
+                self.closed_ends.append(end_at)
+                a_idx, a_end = closed_all_raw.setdefault(otag, ([], []))
+                a_idx.append(idx)
+                a_end.append(end_at)
+                t_idx, t_end = closed_tk_raw.setdefault((tk, otag), ([], []))
+                t_idx.append(idx)
+                t_end.append(end_at)
+                if has_u:
+                    f_idx, f_end = closed_fam_raw.setdefault((fam, otag), ([], []))
+                    f_idx.append(idx)
+                    f_end.append(end_at)
 
-        m = len(self.closed_indices)
-        seg_size = 1
-        while seg_size < m:
-            seg_size <<= 1
-        seg = [-1.0] * (2 * seg_size)
-        for pos, end_at in enumerate(closed_end_ats):
-            seg[seg_size + pos] = end_at
-        for node in range(seg_size - 1, 0, -1):
-            left = seg[2 * node]
-            right = seg[2 * node + 1]
-            seg[node] = left if left >= right else right
-        self._closed_seg_size = seg_size
-        self._closed_seg = seg
+        self._closed_all_trees: dict[str, _ClosedSegTree] = {
+            k: _ClosedSegTree(idxs, ends) for k, (idxs, ends) in closed_all_raw.items()
+        }
+        self._closed_tk_trees: dict[tuple[str, str], _ClosedSegTree] = {
+            k: _ClosedSegTree(idxs, ends) for k, (idxs, ends) in closed_tk_raw.items()
+        }
+        self._closed_fam_trees: dict[tuple[str, str], _ClosedSegTree] = {
+            k: _ClosedSegTree(idxs, ends) for k, (idxs, ends) in closed_fam_raw.items()
+        }
+        self._closed_trees_by_idx: dict[int, list[_ClosedSegTree]] = {}
+        for tree in self._closed_all_trees.values():
+            for idx in tree.indices:
+                self._closed_trees_by_idx.setdefault(idx, []).append(tree)
+        for tree in self._closed_tk_trees.values():
+            for idx in tree.indices:
+                self._closed_trees_by_idx.setdefault(idx, []).append(tree)
+        for tree in self._closed_fam_trees.values():
+            for idx in tree.indices:
+                self._closed_trees_by_idx.setdefault(idx, []).append(tree)
 
     def _mark_matched(self, idx_c: int) -> _HookCall:
         chosen = self.calls[idx_c]
         chosen.matched = True
-        pos = self.closed_pos_by_idx.get(idx_c)
-        if pos is not None:
-            seg = self._closed_seg
-            node = self._closed_seg_size + pos
-            seg[node] = -1.0
-            node >>= 1
-            while node:
-                left = seg[2 * node]
-                right = seg[2 * node + 1]
-                new_val = left if left >= right else right
-                if seg[node] == new_val:
-                    break
-                seg[node] = new_val
-                node >>= 1
+        for tree in self._closed_trees_by_idx.get(idx_c, ()):
+            tree.clear(idx_c)
         return chosen
-
-    def _next_closed_ge(
-        self, start_pos: int, threshold: float, stop_pos: int
-    ) -> int | None:
-        if start_pos >= stop_pos:
-            return None
-        seg = self._closed_seg
-        seg_size = self._closed_seg_size
-        l_idx = seg_size + start_pos
-        r_idx = seg_size + stop_pos
-        left_nodes: list[int] = []
-        right_nodes: list[int] = []
-        while l_idx < r_idx:
-            if l_idx & 1:
-                left_nodes.append(l_idx)
-                l_idx += 1
-            if r_idx & 1:
-                r_idx -= 1
-                right_nodes.append(r_idx)
-            l_idx >>= 1
-            r_idx >>= 1
-        node: int | None = None
-        for cand_n in left_nodes:
-            if seg[cand_n] >= threshold:
-                node = cand_n
-                break
-        if node is None:
-            for cand_n in reversed(right_nodes):
-                if seg[cand_n] >= threshold:
-                    node = cand_n
-                    break
-        if node is None:
-            return None
-        while node < seg_size:
-            left_child = 2 * node
-            node = left_child if seg[left_child] >= threshold else left_child + 1
-        return node - seg_size
 
     def _first_in_bucket(
         self,
-        bucket: dict[str, list[int]],
-        cursors: dict[str, int],
-        lookup_key: str,
+        bucket: dict[Any, list[int]],
+        cursors: dict[Any, int],
+        lookup_key: Any,
         *,
         step_at: float,
         s_inv: str,
@@ -1767,8 +1851,9 @@ class _StepCallIndex:
         s_failed: bool,
         suffix_min: list[float] | None = None,
         require_same_inv: bool = False,
+        stop_idx: int | None = None,
     ) -> int | None:
-        if not lookup_key:
+        if lookup_key is None or lookup_key == "":
             return None
         lst = bucket.get(lookup_key)
         if not lst:
@@ -1782,6 +1867,8 @@ class _StepCallIndex:
         cursors[lookup_key] = pos
         for k in range(pos, len(lst)):
             idx_c = lst[k]
+            if stop_idx is not None and idx_c >= stop_idx:
+                break
             if step_at + 1e-9 < eff_suffix_min[idx_c]:
                 break
             cand = calls[idx_c]
@@ -1799,6 +1886,56 @@ class _StepCallIndex:
                 next_call_at=next_ats[idx_c],
             ):
                 return idx_c
+        return None
+
+    def _first_in_closed_tree(
+        self,
+        tree: _ClosedSegTree | None,
+        *,
+        step_at: float,
+        s_inv: str,
+        s_span: str,
+        s_tool: str,
+        s_id: str,
+        s_code: int | None,
+        s_failed: bool,
+        stop_idx: int | None = None,
+    ) -> int | None:
+        if tree is None or not tree.indices:
+            return None
+        closed_lst = tree.indices
+        stop_pos = (
+            bisect.bisect_left(closed_lst, stop_idx)
+            if stop_idx is not None
+            else len(closed_lst)
+        )
+        if stop_pos <= 0:
+            return None
+        calls = self.calls
+        next_ats = self.next_ats
+        suffix_min = self.suffix_min_req
+        threshold = step_at - 1e-9
+        c_pos = 0
+        while c_pos < stop_pos:
+            nxt = tree.next_ge(c_pos, threshold, stop_pos)
+            if nxt is None:
+                break
+            idx_c = closed_lst[nxt]
+            if step_at + 1e-9 < suffix_min[idx_c]:
+                break
+            if _call_matches_tx_step(
+                calls[idx_c],
+                step_at=step_at,
+                s_inv=s_inv,
+                s_span=s_span,
+                s_tool=s_tool,
+                s_id=s_id,
+                s_code=s_code,
+                s_failed=s_failed,
+                next_call_at=next_ats[idx_c],
+            ):
+                return idx_c
+            c_pos = nxt + 1
         return None
 
     def match(
@@ -1843,6 +1980,7 @@ class _StepCallIndex:
                 s_failed=s_failed,
                 suffix_min=self.turn_suffix_min_req,
                 require_same_inv=req_same,
+                stop_idx=r0_span,
             )
             if r0_span is not None and r0_id is not None:
                 best_r0 = r0_span if r0_span <= r0_id else r0_id
@@ -1853,65 +1991,79 @@ class _StepCallIndex:
             if best_r0 is not None:
                 return self._mark_matched(best_r0)
 
-        # Rank 1: same-invocation compatible call.
+        exact_tks, umbrella_fam = _compat_bucket_queries(s_tool)
+
+        # Rank 1: same-invocation compatible call (bucketed by tool family & outcome).
         if s_inv:
-            r1 = self._first_in_bucket(
-                self.by_inv,
-                self.inv_pos,
-                s_inv,
-                step_at=step_at,
-                s_inv=s_inv,
-                s_span=s_span,
-                s_tool=s_tool,
-                s_id=s_id,
-                s_code=s_code,
-                s_failed=s_failed,
-            )
-            if r1 is not None:
-                return self._mark_matched(r1)
+            best_r1: int | None = None
+            r1_otags = _query_outcome_tags(s_failed, exact_tks, include_open=True)
+            if not exact_tks:
+                for otag in r1_otags:
+                    cand = self._first_in_bucket(
+                        self.by_inv_out,
+                        self.inv_out_pos,
+                        (s_inv, otag),
+                        step_at=step_at,
+                        s_inv=s_inv,
+                        s_span=s_span,
+                        s_tool=s_tool,
+                        s_id=s_id,
+                        s_code=s_code,
+                        s_failed=s_failed,
+                        stop_idx=best_r1,
+                    )
+                    if cand is not None and (best_r1 is None or cand < best_r1):
+                        best_r1 = cand
+            else:
+                for otag in r1_otags:
+                    for tk_q in exact_tks:
+                        cand = self._first_in_bucket(
+                            self.by_inv_tk,
+                            self.inv_tk_pos,
+                            (s_inv, tk_q, otag),
+                            step_at=step_at,
+                            s_inv=s_inv,
+                            s_span=s_span,
+                            s_tool=s_tool,
+                            s_id=s_id,
+                            s_code=s_code,
+                            s_failed=s_failed,
+                            stop_idx=best_r1,
+                        )
+                        if cand is not None and (best_r1 is None or cand < best_r1):
+                            best_r1 = cand
+                    if umbrella_fam:
+                        cand = self._first_in_bucket(
+                            self.by_inv_fam,
+                            self.inv_fam_pos,
+                            (s_inv, umbrella_fam, otag),
+                            step_at=step_at,
+                            s_inv=s_inv,
+                            s_span=s_span,
+                            s_tool=s_tool,
+                            s_id=s_id,
+                            s_code=s_code,
+                            s_failed=s_failed,
+                            stop_idx=best_r1,
+                        )
+                        if cand is not None and (best_r1 is None or cand < best_r1):
+                            best_r1 = cand
+            if best_r1 is not None:
+                return self._mark_matched(best_r1)
 
         # Rank 2: cross-inv or unattributed call (`same_inv` is always False here).
         next_ats = self.next_ats
         suffix_min = self.suffix_min_req
         best_r2: int | None = None
 
-        open_lst = self.open_indices
-        opos = self.open_pos
-        while opos < len(open_lst) and calls[open_lst[opos]].matched:
-            opos += 1
-        self.open_pos = opos
-        for k in range(opos, len(open_lst)):
-            idx_c = open_lst[k]
-            if step_at + 1e-9 < suffix_min[idx_c]:
-                break
-            if _call_matches_tx_step(
-                calls[idx_c],
-                step_at=step_at,
-                s_inv=s_inv,
-                s_span=s_span,
-                s_tool=s_tool,
-                s_id=s_id,
-                s_code=s_code,
-                s_failed=s_failed,
-                next_call_at=next_ats[idx_c],
-            ):
-                best_r2 = idx_c
-                break
-
-        closed_lst = self.closed_indices
-        if closed_lst:
-            stop_pos = (
-                bisect.bisect_left(closed_lst, best_r2)
-                if best_r2 is not None
-                else len(closed_lst)
-            )
-            threshold = step_at - 1e-9
-            c_pos = 0
-            while c_pos < stop_pos:
-                nxt = self._next_closed_ge(c_pos, threshold, stop_pos)
-                if nxt is None:
-                    break
-                idx_c = closed_lst[nxt]
+        if not exact_tks:
+            open_lst = self.open_indices
+            opos = self.open_pos
+            while opos < len(open_lst) and calls[open_lst[opos]].matched:
+                opos += 1
+            self.open_pos = opos
+            for k in range(opos, len(open_lst)):
+                idx_c = open_lst[k]
                 if step_at + 1e-9 < suffix_min[idx_c]:
                     break
                 if _call_matches_tx_step(
@@ -1927,7 +2079,98 @@ class _StepCallIndex:
                 ):
                     best_r2 = idx_c
                     break
-                c_pos = nxt + 1
+        else:
+            for tk_q in exact_tks:
+                # Note: tk_q can be "" (wildcard hook call bucket), so use a tuple key or direct lookup.
+                lst = self.open_by_tk.get(tk_q)
+                if not lst:
+                    continue
+                opos = self.open_tk_pos.get(tk_q, 0)
+                while opos < len(lst) and calls[lst[opos]].matched:
+                    opos += 1
+                self.open_tk_pos[tk_q] = opos
+                for k in range(opos, len(lst)):
+                    idx_c = lst[k]
+                    if best_r2 is not None and idx_c >= best_r2:
+                        break
+                    if step_at + 1e-9 < suffix_min[idx_c]:
+                        break
+                    if _call_matches_tx_step(
+                        calls[idx_c],
+                        step_at=step_at,
+                        s_inv=s_inv,
+                        s_span=s_span,
+                        s_tool=s_tool,
+                        s_id=s_id,
+                        s_code=s_code,
+                        s_failed=s_failed,
+                        next_call_at=next_ats[idx_c],
+                    ):
+                        best_r2 = idx_c
+                        break
+            if umbrella_fam:
+                cand = self._first_in_bucket(
+                    self.open_by_fam,
+                    self.open_fam_pos,
+                    umbrella_fam,
+                    step_at=step_at,
+                    s_inv=s_inv,
+                    s_span=s_span,
+                    s_tool=s_tool,
+                    s_id=s_id,
+                    s_code=s_code,
+                    s_failed=s_failed,
+                    stop_idx=best_r2,
+                )
+                if cand is not None and (best_r2 is None or cand < best_r2):
+                    best_r2 = cand
+
+        r2_otags = _query_outcome_tags(s_failed, exact_tks, include_open=False)
+        if not exact_tks:
+            for otag in r2_otags:
+                cand = self._first_in_closed_tree(
+                    self._closed_all_trees.get(otag),
+                    step_at=step_at,
+                    s_inv=s_inv,
+                    s_span=s_span,
+                    s_tool=s_tool,
+                    s_id=s_id,
+                    s_code=s_code,
+                    s_failed=s_failed,
+                    stop_idx=best_r2,
+                )
+                if cand is not None and (best_r2 is None or cand < best_r2):
+                    best_r2 = cand
+        else:
+            for otag in r2_otags:
+                for tk_q in exact_tks:
+                    cand = self._first_in_closed_tree(
+                        self._closed_tk_trees.get((tk_q, otag)),
+                        step_at=step_at,
+                        s_inv=s_inv,
+                        s_span=s_span,
+                        s_tool=s_tool,
+                        s_id=s_id,
+                        s_code=s_code,
+                        s_failed=s_failed,
+                        stop_idx=best_r2,
+                    )
+                    if cand is not None and (best_r2 is None or cand < best_r2):
+                        best_r2 = cand
+                if umbrella_fam:
+                    cand = self._first_in_closed_tree(
+                        self._closed_fam_trees.get((umbrella_fam, otag)),
+                        step_at=step_at,
+                        s_inv=s_inv,
+                        s_span=s_span,
+                        s_tool=s_tool,
+                        s_id=s_id,
+                        s_code=s_code,
+                        s_failed=s_failed,
+                        stop_idx=best_r2,
+                    )
+                    if cand is not None and (best_r2 is None or cand < best_r2):
+                        best_r2 = cand
 
         if best_r2 is not None:
             return self._mark_matched(best_r2)
@@ -4697,9 +4940,18 @@ class _SeenRows:
         return ("tx", sid, epoch, rk, (inv, cid, status, ec))
 
     @staticmethod
+    def _is_synthetic_turn_inv(sid: str, inv: str) -> bool:
+        prefix = f"{sid}:inv-"
+        if not sid or not inv.startswith(prefix):
+            return False
+        suffix = inv[len(prefix) :]
+        return suffix.isascii() and suffix.isdigit()
+
+    @staticmethod
     def _outcomes_compatible(
         entry: tuple[str, int | None, str, str],
         *,
+        sid: str = "",
         status: str,
         ec: int | None,
         cid: str,
@@ -4710,7 +4962,10 @@ class _SeenRows:
         if e_cid and cid and e_cid != cid:
             return False
         if e_inv and inv and e_inv != inv:
-            return False
+            if _SeenRows._is_synthetic_turn_inv(sid, e_inv) == _SeenRows._is_synthetic_turn_inv(
+                sid, inv
+            ):
+                return False
         if e_status == status and e_ec == ec:
             return True
         return bool(allow_blank_state and not status and ec is None)
@@ -4737,12 +4992,14 @@ class _SeenRows:
             if pending:
                 for idx_p, p_entry in enumerate(pending):
                     if self._outcomes_compatible(
-                        p_entry, status=status, ec=ec, cid=cid, inv=inv
+                        p_entry, sid=sid, status=status, ec=ec, cid=cid, inv=inv
                     ):
                         pending.pop(idx_p)
                         break
         elif not any(
-            self._outcomes_compatible(s_entry, status=status, ec=ec, cid=cid, inv=inv)
+            self._outcomes_compatible(
+                s_entry, sid=sid, status=status, ec=ec, cid=cid, inv=inv
+            )
             for s_entry in self._spool_outcomes.get(pair, ())
         ):
             self._pending_spool_bind.setdefault(pair, []).append(entry)
@@ -4769,7 +5026,7 @@ class _SeenRows:
             if pending:
                 for idx_p, p_entry in enumerate(pending):
                     if self._outcomes_compatible(
-                        p_entry, status=status, ec=ec, cid=cid, inv=inv
+                        p_entry, sid=sid, status=status, ec=ec, cid=cid, inv=inv
                     ):
                         pending.pop(idx_p)
                         if entry not in seen_list:
@@ -4784,6 +5041,7 @@ class _SeenRows:
         if epoch == 0 and any(
             self._outcomes_compatible(
                 s_entry,
+                sid=sid,
                 status=status,
                 ec=ec,
                 cid=cid,
@@ -4795,7 +5053,9 @@ class _SeenRows:
             self.tokens.add(tok)
             return True
         if not any(
-            self._outcomes_compatible(s_entry, status=status, ec=ec, cid=cid, inv=inv)
+            self._outcomes_compatible(
+                s_entry, sid=sid, status=status, ec=ec, cid=cid, inv=inv
+            )
             for s_entry in seen_entries
         ):
             self._pending_spool_bind.setdefault(pair, []).append(entry)
