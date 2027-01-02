@@ -23005,16 +23005,12 @@ _AFTER_PUNCT_STRAY_RE = re.compile(
 )
 # What ends an item of a list right after its last string.
 _LIST_CHUNK_ITEM_END_RE = re.compile(r"(?:\s|\\+[rnt])*(?:[,)\]}]|\Z)")
-# The same after a flag, for a string that ends with a secret key. More text right
-# after the separator is the value of that key instead (`"--token=",v"`), also after a
-# space when nothing but the flag comes before that key.
+# The same after a flag, for a string that ends with a secret key. More text after the
+# separators is the value of that key instead (`"--token=", v"`, `"--token=") )v"`).
 _KEY_ITEM_END_RE = re.compile(
-    r"(?:\s|\\+[rnt])*(?:,(?:\s|\\+[rnt]|\\*['\"]|[)\]}]|\Z)"
-    r"|[)\]}](?:[ \t]*(?:[)\]},:;|\r\n]|&&|\\+[rn]|\\*['\"]|\Z))|\Z)"
-)
-_FLAG_KEY_ITEM_END_RE = re.compile(
-    r"(?:\s|\\+[rnt])*(?:,(?:\s|\\+[rnt])*(?:\\*['\"]|[)\]}]|\Z)"
-    r"|[)\]}](?:[ \t]*(?:[)\]},:\r\n]|\\+[rn]|\\*['\"]|\Z))|\Z)"
+    r"(?:\s|\\+[rnt])*(?:,(?:\s|\\+[rnt])*(?:\\*['\"]|\Z)"
+    r"|(?:,(?:\s|\\+[rnt])*)?[)\]}](?:[ \t]*[)\]}])*[ \t]*"
+    r"(?:[:;|\r\n]|&&|\\+[rn]|\\*['\"]|,(?:\s|\\+[rnt])*(?:\\*['\"]|[)\]}]|\Z)|\Z)|\Z)"
 )
 _LIST_CHUNK_CLOSE_SEP_RE = re.compile(
     r"(?:,[ \t]*(?:['\"\\\]})\r\n]|\Z)|[\]})](?:[\s\]}),;|&\\'\"]|\Z))"
@@ -23249,7 +23245,10 @@ _EMBEDDED_SENSITIVE_KEY_RE = re.compile(
     r"(?:--([A-Za-z0-9][A-Za-z0-9_-]{1,63})(?:[ \t]*[:=]|(?=\s|$))"
     r"|\\*(['\"]?)([A-Za-z0-9_.-]{1,64})(?:\\*\2)?[ \t]*[:=])"
 )
-# What comes before a key that _kept_key_kind looks for, and that key. Each character
+_BLANK_RE = re.compile(r"\s*")
+# A stray quote after a string, and the next item of the list, which is a flag.
+_STRAY_QUOTE_FLAG_RE = re.compile(r"(['\"])[ \t]*,[ \t]*\\*\1--[A-Za-z0-9]")
+# What comes before a key that _is_kept_key looks for, and that key. Each character
 # of the former matches in one way only.
 _KEPT_GAP_RE = re.compile(r"(?:[\s'\"\\,;(&|\])}{]|(?<=\\)[rnt])*")
 _KEPT_KEY_RE = re.compile(
@@ -23258,7 +23257,8 @@ _KEPT_KEY_RE = re.compile(
 )
 # The marker for the value of that key, or the quote that ends the string with it.
 _KEPT_VALUE_RE = re.compile(
-    r"(?:\s|\\+[rnt])*(?:(\\*['\"])?(\[REDACTED\])(?(1)\1)|\\*['\"])"
+    r"(?:\s|\\+[rnt])*(?:(?:\\*['\"](?:\s|\\+[rnt])*,(?:\s|\\+[rnt])*)?"
+    r"(\\*['\"])?(\[REDACTED\])(?(1)\1)|\\*['\"])"
 )
 # What comes after that marker when nothing else of the string was kept.
 _KEPT_KEY_END_RE = re.compile(
@@ -23398,16 +23398,22 @@ def _before_key_delim(text: str, lo: int, key_at: int) -> int:
   return key_at
 
 
-def _kept_key_kind(
-    text: str, pos: int, first: str, first_run: int, stop: int, state: list[int]
-) -> int:
+def _is_kept_key(
+    text: str,
+    pos: int,
+    item_end_re: re.Pattern[str],
+    first: str,
+    first_run: int,
+    stop: int,
+    state: list[int],
+) -> bool:
   """Tells whether a secret key comes at ``pos``, or after quotes, spaces, and
   delimiters there, that an earlier pass kept when it cut a string before it (see
-  _list_chunk_state). Returns 0 if not, 1 if so when a marker comes right before
-  ``pos``, and 2 if so in any case. ``state`` keeps the last answer, so that a long
-  run of empty strings is read once. This is bigquery_rest._diag_kept_key_kind."""
+  _list_chunk_state), which it does not if the string that the key ends also ends the
+  item as ``item_end_re`` tells. ``state`` keeps the last answer, so that a long run of
+  empty strings is read once. This is bigquery_rest._diag_is_kept_key."""
   if state[0] <= pos <= state[1]:
-    return state[2]
+    return bool(state[2])
   gap_end = key_at = _KEPT_GAP_RE.match(text, pos, stop).end()
   key_end = -1
   # The value of a key may start with another key (`token=token=v`).
@@ -23417,19 +23423,17 @@ def _kept_key_kind(
       break
     key_end = m.end()
     key_at = _KEPT_GAP_RE.match(text, key_end, stop).end()
-  kind = int(key_end != -1)
-  if kind and (m := _KEPT_VALUE_RE.match(text, key_end, stop)) is not None:
+  is_kept = False
+  if key_end != -1 and (m := _KEPT_VALUE_RE.match(text, key_end, stop)) is not None:
     # Its value is a marker, or comes after the quote that ends the string.
     if m.group(2) is not None:
       is_kept = _KEPT_KEY_END_RE.match(text, m.end(), stop) is not None
     else:
       is_kept = not _ends_list_item(
-          text, m.end(), _KEY_ITEM_END_RE, first, first_run, stop
+          text, m.end(), item_end_re, first, first_run, stop
       )
-    if is_kept:
-      kind = 2
-  state[:] = pos, gap_end, kind
-  return kind
+  state[:] = pos, gap_end, is_kept
+  return is_kept
 
 
 def _next_sensitive_list_flag(
@@ -23557,8 +23561,8 @@ def _list_chunk_state(
           text, unquoted_scan_from, content_end, stop, next_key_cache
       ):
         collided = True
-        if established and after_flag and flag_at < content_end:
-          cut_at = flag_at
+        if established and flag_at < content_end:
+          cut_at = quote_at + 1
         break
       unquoted_scan_from = content_end
     if quoted_scan_from != -1:
@@ -23569,8 +23573,8 @@ def _list_chunk_state(
           text, quoted_delim_from, content_end, stop, next_key_cache
       ):
         collided = True
-        if established and after_flag and flag_at < content_end:
-          cut_at = flag_at
+        if established and flag_at < content_end:
+          cut_at = quote_at + 1
         break
       quoted_delim_from = content_end
       rb = text.find("]", quoted_scan_from, content_end)
@@ -23608,7 +23612,13 @@ def _list_chunk_state(
           and emb_start < content_end
           and text[emb_end:content_end].strip()
       ):
-        hit_at = min(hit_at, emb_start)
+        # A key may come before it, at the start of the string.
+        hit_at = min(
+            hit_at,
+            quote_at + 1
+            if _starts_sensitive_flag_or_key(text, quote_at + 1, content_end)
+            else emb_start,
+        )
         is_whole_item = (
             _LIST_CHUNK_ITEM_END_RE.match(text, end, stop) is not None
             or _continues_list_chunk(
@@ -23771,16 +23781,21 @@ def _list_chunk_state(
           collided
           or not closed
           or not _ends_list_item(
-              text, end, _FLAG_KEY_ITEM_END_RE, first, first_run, stop
+              text, end, _KEY_ITEM_END_RE, first, first_run, stop
           )
       ):
         cut_at = glued_key_from
     elif glued_empty_key_at != -1:
       if established:
-        kind = _kept_key_kind(
-            text, glued_empty_key_at, first, first_run, stop, [-1, -1, 0]
-        )
-        if kind == 2:
+        if _is_kept_key(
+            text,
+            glued_empty_key_at,
+            _KEY_ITEM_END_RE,
+            first,
+            first_run,
+            stop,
+            [-1, -1, 0],
+        ):
           cut_at = quote_at + 1
         else:
           # The same holds from each empty string before the key.
@@ -23793,16 +23808,7 @@ def _list_chunk_state(
         and is_sensitive_key(text[key_info[0] : key_info[1]])
     ):
       key_cut_at = _before_key_delim(text, quote_at + 1, key_info[0])
-      if not _ends_list_item(
-          text,
-          end,
-          item_end_re
-          if established or key_cut_at > quote_at + 1
-          else _FLAG_KEY_ITEM_END_RE,
-          first,
-          first_run,
-          stop,
-      ):
+      if not _ends_list_item(text, end, item_end_re, first, first_run, stop):
         cut_at = key_cut_at
     has_delimited_key = cut_at != -1
   if (
@@ -23925,6 +23931,32 @@ def _list_chunk_state(
   return closed, clean, collided, cut_at
 
 
+def _cut_list_value(
+    text: str,
+    spans: list[tuple[int, int, str, int, int]],
+    first_span: int,
+    key_at: int,
+    pos: int,
+) -> int:
+  """Takes what comes from ``key_at`` on out of the ``spans`` of a value, of which the
+  first is that of a flag. Returns where to look for the next flag, which is ``pos``
+  if no span holds the key. This is bigquery_rest._diag_cut_list_value."""
+  cut = None
+  while len(spans) > first_span and spans[-1][1] > key_at:
+    cut = spans.pop()
+  if cut is None:
+    return pos
+  prefix_end = key_at
+  while prefix_end > cut[0] and text[prefix_end - 1] in " \t\\'\"":
+    prefix_end -= 1
+  if prefix_end > cut[0]:
+    spans.append((cut[0], prefix_end, *cut[2:]))
+  elif len(spans) == first_span + 1:
+    # Nothing but the flag is left.
+    spans.pop()
+  return key_at
+
+
 def _collect_list_flag_spans(
     text: str, nul_bounds: tuple[int, ...]
 ) -> list[tuple[int, int, str, int, int]]:
@@ -23983,31 +24015,38 @@ def _collect_list_flag_spans(
     first_chunk = True
     flag_first = False
     after_flag = False
+    is_plain = False
     is_redacted_before = False
     kept_key_cache[:] = (-1, -1, 0)
     pending_flag: tuple[int, int] | None = None
+    first_span = len(spans)
     while True:
       start = quote_at + 1
       run = _leading_backslashes(text, quote_at)
       end, closed = _list_string_end(text, quote_at, around, stop, end_cache)
       val_end = end - 1 - run if closed else end
+      is_marker = val_end - start == 10 and text.startswith("[REDACTED]", start)
+      is_blank = _BLANK_RE.match(text, start, val_end).end() == val_end
       if first_chunk:
         flag_first = text.startswith("--", start, val_end) or (
             val_end - start == 2
             and _SHORT_FLAG_RE.match(text, start, val_end) is not None
         )
         after_flag = flag_first
+        # A marker may stand for a flag that an earlier pass masked.
+        is_plain = not (flag_first or is_marker)
         first_chunk = False
-      elif flag_first and val_end > start:
-        if pending_flag is not None:
-          p_start, p_end = pending_flag
-          if not _is_already_redacted_val(text[p_start:p_end]):
-            spans.append((p_start, p_end, REDACTED, 1, 1))
-          pending_flag = None
+      elif val_end > start:
         flag_first = False
+      if pending_flag is not None and not is_blank:
+        p_start, p_end = pending_flag
+        if not _is_already_redacted_val(text[p_start:p_end]):
+          spans.append((p_start, p_end, REDACTED, 1, 1))
+        pending_flag = None
       is_flag_first = flag_first
-      if val_end > start and not is_flag_first:
-        is_redacted_before = _is_already_redacted_val(text[start:val_end])
+      if not is_blank:
+        is_redacted_before = is_marker
+        is_plain = is_plain or not (after_flag or is_marker)
       if not closed:
         has_continuation = False
       else:
@@ -24034,10 +24073,15 @@ def _collect_list_flag_spans(
         ):
           has_marker = text.startswith("[REDACTED]", next_quote_at + 1)
           cut_at = next_quote_at + (11 if has_marker else 1)
-          kind = _kept_key_kind(
-              text, cut_at, first, first_run, stop, kept_key_cache
-          )
-          if kind == 2 or kind and has_marker:
+          if _is_kept_key(
+              text,
+              cut_at,
+              _LIST_CHUNK_ITEM_END_RE,
+              first,
+              first_run,
+              stop,
+              kept_key_cache,
+          ):
             earlier_cut_at = cut_at
         is_stray_quote = False
         check_unclosed = False
@@ -24051,7 +24095,34 @@ def _collect_list_flag_spans(
                 text, next_quote_at, next_q, next_run, stop, empty_cache
             )
         )
-        if not ends_json and not adj_empty_cont:
+        # All of a value that starts with no flag is secret, whatever keys, quotes, and
+        # backslashes it holds. Only a quote that may close a string around the list
+        # may end it.
+        is_secret = (
+            is_plain
+            and not raw_ends_json
+            and _STRAY_QUOTE_FLAG_RE.match(text, next_quote_at, stop) is None
+            and not (
+                next_q == '"'
+                and opened & (next_run + 1)
+                and not _is_word_char(text, next_quote_at + 1, stop)
+            )
+        )
+        if is_secret and next_q in ("'", '"'):
+          next_end, _ = _list_string_end(
+              text, next_quote_at, around, stop, end_cache
+          )
+          flag_at = _next_sensitive_list_flag(
+              text, next_quote_at + 1, stop, next_flag_cache
+          )
+          # No string holds another item of the list with its own kind of quote.
+          is_secret = flag_at >= next_end or not text.startswith(
+              "\\" * next_run + next_q,
+              _LINE_GAP_RE.match(text, flag_at + 1, stop).end(),
+          )
+        if is_secret:
+          pass
+        elif not ends_json and not adj_empty_cont:
           if next_q == '"' and (opened & (next_run + 1)):
             if not _is_word_char(text, next_quote_at + 1, stop):
               if not same_dq:
@@ -24321,7 +24392,7 @@ def _collect_list_flag_spans(
           )
           if is_flag_first and not chunk_clean:
             is_stray_quote = True
-        if earlier_cut_at != -1:
+        if earlier_cut_at != -1 and not is_plain:
           chunk_cut_at = earlier_cut_at
         if (
             chunk_cut_at != -1
@@ -24374,7 +24445,11 @@ def _collect_list_flag_spans(
           pending_flag = (start, val_end)
       else:
         flag_first = False
-        if val_end > start and not _is_already_redacted_val(text[start:val_end]):
+        if (
+            val_end > start
+            and (is_plain or not is_blank)
+            and not _is_already_redacted_val(text[start:val_end])
+        ):
           spans.append((start, val_end, REDACTED, 1, 1))
         if not closed:
           sep = end
@@ -24384,6 +24459,34 @@ def _collect_list_flag_spans(
         else:
           pos = end
       if not has_continuation:
+        if after_flag:
+          key_at, _ = _next_embedded_sensitive_key(
+              text, m.end(), stop, next_key_cache
+          )
+          item_end_re = _LIST_CHUNK_ITEM_END_RE
+          key_info = _key_before_value(
+              text, start, val_end - _leading_backslashes(text, val_end)
+          )
+          if key_info is not None and is_sensitive_key(
+              text[key_info[0] : key_info[1]]
+          ):
+            # The value of a key at the end may come after the string.
+            item_end_re = _KEY_ITEM_END_RE
+            is_flag_key = text.endswith("--", start, key_info[0])
+            key_at = min(key_at, key_info[0] - 2 * is_flag_key)
+          if key_at < end and not (
+              closed
+              and (
+                  item_end_re.match(text, end, stop) is not None
+                  or raw_ends_json
+                  and opened & (next_run + 1)
+                  or _STRAY_QUOTE_FLAG_RE.match(text, next_quote_at, stop)
+                  is not None
+              )
+          ):
+            # The value does not end with its item, so text after it may be the value
+            # of a key in it. Leave all from that key on to what redacts such keys.
+            pos = _cut_list_value(text, spans, first_span, key_at, pos)
         break
       quote_at = next_quote_at
   return spans

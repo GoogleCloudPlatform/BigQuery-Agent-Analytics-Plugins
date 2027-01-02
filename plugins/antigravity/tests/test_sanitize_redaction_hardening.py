@@ -4819,6 +4819,135 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             ("it's ok", "--host", '"after": "KeepSafe88"'),
         )
 
+    def test_plain_list_value_is_masked_whatever_its_strings_hold(self) -> None:
+        # The quotes, backslashes, and keys in a value that starts with no flag are part
+        # of the secret, also where the list is in the repr of a dict.
+        for payload, want in (
+            (
+                repr({"cmd": '["--password", "prefix""; \\"DemoPass42"]'}),
+                repr({"cmd": '["--password", "[REDACTED]""[REDACTED]"]'}),
+            ),
+            (
+                "{'cmd': '[\"--password\", \"prefix\"\"; \\\\\"DemoPass42\"]'}",
+                "{'cmd': '[\"--password\", \"[REDACTED]\"\"[REDACTED]\"]'}",
+            ),
+            (
+                "{'cmd': '[\"--password\", \"prefix\"\"; \"\\'DemoPass42\\']'}",
+                "{'cmd': '[\"--password\", \"[REDACTED]\"\"[REDACTED]",
+            ),
+            (
+                '["--password", "prefix""; \\\\"r"DemoPass42", "--host", "ok"]',
+                '["--password", "[REDACTED]""[REDACTED]", "--host", "ok"]',
+            ),
+        ):
+            self._assert_all_surfaces_exact(payload, want)
+        secret = "DemoPass42"
+        for payload in (
+            f'["--password", "prefix""; \\"{secret}", "--host", "KeepSafe88"]',
+            f'["--password", "prefix""; \\\\"r"{secret}", "--host", "KeepSafe88"]',
+            f'["--password", "prefix" "; --token=" "{secret}", "--host", "KeepSafe88"]',
+        ):
+            for text in (*self._json_depths(payload), repr([payload]), repr([{"cmd": payload}])):
+                self._assert_list_values_masked(text, (secret,), ("KeepSafe88",))
+
+    def test_list_flag_after_odd_quotes_keeps_its_value_masked(self) -> None:
+        # The quotes of the next flag are no end of the string before it.
+        secret = "DemoPass42"
+        for payload in (
+            f'["--cookie", "prefix"b""f\'\', "--token", "{secret}"]',
+            f"['--cookie', 'a=1'f''  b\":\", '--token', '{secret}']",
+        ):
+            self._assert_list_values_masked(payload, (secret,), ("--token",))
+
+    def test_value_after_a_marker_is_masked_past_an_embedded_key(self) -> None:
+        for payload, want in (
+            (
+                '["--password", "[REDACTED]" "[REDACTED]; --token &Sec11", *args]',
+                '["--password", "[REDACTED]" "[REDACTED]", *args]',
+            ),
+            (
+                '["--password", "[REDACTED]" "[REDACTED]; --token Sec11" '
+                '"; sessionid=Sec22", "--host", "Keep"]',
+                '["--password", "[REDACTED]" "[REDACTED]" "[REDACTED]", "--host", "Keep"]',
+            ),
+        ):
+            self._assert_all_surfaces_exact(payload, want)
+            for text in self._json_depths(payload):
+                self._assert_list_values_masked(text, ("Sec11", "Sec22"))
+        # The string after the marker may be the secret itself.
+        for end in ("", ", *args]", ", url]"):
+            payload = f'["--password", "[REDACTED]" "Sec11token="{end}'
+            self._assert_list_values_masked(payload, ("Sec11",))
+        # Only the exact marker counts as one, in both modules. They differ in whether
+        # they keep the period.
+        payload = '["--password", "[REDACTED]." "[REDACTED]; --token !Sec11"]'
+        for label, fn in self._surfaces():
+            with self.subTest(surface=label):
+                got = fn(payload)
+                self.assertTrue(got.endswith(' "[REDACTED]"]'), got)
+                self.assertEqual(fn(got), got)
+
+    def test_short_flag_value_that_does_not_end_with_its_item_leaves_its_key(
+        self,
+    ) -> None:
+        # Text after such a value may belong to a key in it, so the key stays for what
+        # redacts the values of keys.
+        secret = "Kz9Pr319TestSec77"
+        for cmd in (
+            f'["--password", "-p" "a" "; --token \n{secret}", "--host", "KeepSafeVal99"]',
+            f"[\"--password\", '-p'\"a; tool --token=\"\t' \n{secret}'",
+        ):
+            payload = json.dumps({"before": "it's ok", "cmd": cmd})
+            keeps = ("--token",) + (("KeepSafeVal99",) if "KeepSafe" in cmd else ())
+            for text in (payload, json.dumps({"outer": payload})):
+                self._assert_list_values_masked(text, (secret,), keeps)
+        for payload in (
+            # A bracket in quotes that looks like the end of a JSON string.
+            f'["--password", "-p" "a" \'; --token=\\\\\'"]" "{secret}", "--token", "{secret}"]',
+            # Commas and brackets that end no item, as more text touches them.
+            f'["--password", "-p" "x" \'\'\'--token=\',){secret}\']',
+            f'["--password", "-p" "x" ""password=") ){secret}"]',
+            f'["--password", "-p" "x" ""password=",  ){secret}"]',
+        ):
+            self._assert_list_values_masked(payload, (secret,))
+        for key in ('"password="', '"; --token="', '""password="', '"; token=\\\\"'):
+            for tail in (", ", " , )", ",)", ") )", ",, ", "] , ", "}"):
+                payload = f'["--password", "-p" "x" {key}{tail}{secret}"]'
+                for text in self._json_depths(payload):
+                    self._assert_list_values_masked(text, (secret,))
+        # A value that ends with its item is masked as a whole.
+        for end in (", \"--host\", \"KeepSafe88\"]", ", *args]", ")]", ""):
+            payload = f'["--password", "-p" "{secret}" "; --token=b {secret}"{end}'
+            for text in self._json_depths(payload):
+                self._assert_list_values_masked(text, (secret, "--token"))
+
+    def test_glued_short_flag_value_keeps_the_next_arguments(self) -> None:
+        for payload, want in (
+            (
+                '["--password", "-p" "x"\'\'x", "--host", "KeepSafe", '
+                "['--token', 'Sec11']]",
+                '["--password", "[REDACTED]" "[REDACTED]"\'\'x", "--host", "KeepSafe", '
+                "['--token', '[REDACTED]']]",
+            ),
+            (
+                '["--password", "-p" "x"\'\'x", [\'--token\', \'-Sec11\' '
+                '"; sessionid=Sec22", "--host", "Keep"]',
+                # A quote before the list item hides that the next string belongs to it.
+                '["--password", "[REDACTED]" "[REDACTED]"\'\'x", [\'--token\', '
+                "'[REDACTED]' \"; sessionid=Sec22\", \"--host\", \"Keep\"]",
+            ),
+        ):
+            self._assert_all_surfaces_exact(payload, want)
+
+    def test_short_flag_before_a_key_or_a_blank_string_is_stable_on_pass_2(self) -> None:
+        for payload in (
+            # The string starts with a key, and holds another one.
+            '["--cookie", "-p" "token="!Sec11"; --token Sec22"]',
+            # Nothing but spaces comes before the key.
+            '["--cookie", "-p" "   ""\n""--token "{Sec11\'; grep \'token=\' f',
+        ):
+            self._assert_list_values_masked(payload, ("Sec11", "Sec22"), ('"-p"',))
+
     def test_short_flag_marker_values_are_stable_on_pass_2(self) -> None:
         keep = "KeepSafe88"
         for payload in (
@@ -4880,6 +5009,9 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             ('["--password", "', '"""x', '"; --token y'),
             ('["--password", "', '"""x', '" token="v"]'),
             ("['--password', 'a' ", "''''", "'--token '"),
+            # Strings of nothing but spaces after a short flag.
+            ('["--password", "-p" "', ' ""', '" password="v"]'),
+            ('["--password", "-p"', '" "', ' "--token=z"'),
         ):
             for module, scan in scans:
                 with self.subTest(head=head, unit=unit, tail=tail, module=module):
