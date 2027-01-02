@@ -2783,6 +2783,11 @@ def _sanitize_step_tool_meta_entry(
     entry["span_id"] = v["span_id"][:64]
   if isinstance(v.get("trace_id"), str) and v["trace_id"]:
     entry["trace_id"] = v["trace_id"][:64]
+  inv_n = v.get("inv_n")
+  if isinstance(inv_n, int) and not isinstance(inv_n, bool) and inv_n > 0:
+    entry["inv_n"] = inv_n
+  if _is_hex_hash(v.get("parent_span_id")):
+    entry["parent_span_id"] = v["parent_span_id"]
   efp = v.get("exec_fp")
   if isinstance(efp, str) and len(efp) == 24 and _is_hex_hash(efp):
     entry["exec_fp"] = efp
@@ -2828,6 +2833,7 @@ def _sanitize_step_tool_meta_entry(
       "reconciled",
       "reused_step",
       "reconciled_failed",
+      "unsure_failed_line",
       "opened",
       "prior_tx_caught_up",
   ):

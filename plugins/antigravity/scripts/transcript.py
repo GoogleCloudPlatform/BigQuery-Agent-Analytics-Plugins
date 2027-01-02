@@ -1679,6 +1679,64 @@ def zero_exit_override_allowed(
   return len(compat_slots) == 1 and compat_slots[0] == slot_pos
 
 
+def calls_of_last_lines(
+    lines: Sequence[Mapping[str, Any]],
+    calls: Sequence[Mapping[str, Any]],
+    *,
+    trace_id: str = "",
+    **slots: Any,
+) -> list[tuple[Mapping[str, Any], str]]:
+  """Returns the call and planner slot name of each line, or an empty list.
+
+  This is for the `calls` without a line at a step with a timeout, if the hooks
+  of the others tell nothing. In one second, only the order tells whose line is
+  whose: the last lines are those of the last calls, and a call without a line
+  must have timed out.
+  """
+  skipped = len(calls) - len(lines)
+  timeouts = [_is_timeout_meta(call) for call in calls]
+  if not lines or skipped < 0 or not all(timeouts[:skipped]):
+    return []
+  found: list[tuple[Mapping[str, Any], str]] = []
+  for line, call, timed_out in zip(lines, calls[skipped:], timeouts[skipped:]):
+    if not timed_out and (
+        call.get("ended_ms") is None
+        or call.get("failed") is not None
+        or call.get("exit_code") is not None
+    ):
+      return []
+    floor_ms, ceil_ms = _created_bounds_ms(line.get("created_at"))
+    started_ms = _meta_started_ms(call)
+    if ceil_ms is not None and started_ms is not None and ceil_ms < started_ms:
+      return []
+    if timed_out and floor_ms is not None and floor_ms > _nonneg_int(call["ended_ms"]):
+      return []
+    fits, slot_name = step_matches_tool_meta(
+        line, call, trace_id=trace_id, prior_attempts_accounted=True, **slots
+    )
+    if not fits and timed_out and zero_exit_override_allowed(
+        line, call, trace_id=trace_id, **slots
+    ):
+      fits, slot_name = step_matches_tool_meta(
+          line, call, trace_id=trace_id, allow_zero_exit_override=True, **slots
+      )
+    if not fits:
+      return []
+    found.append((call, slot_name))
+  return found
+
+
+def line_may_be_of_skipped_call(
+    line: Mapping[str, Any], calls: Sequence[Mapping[str, Any]], line_count: int
+) -> bool:
+  """Returns True if a timeout without one of the last lines may have this one."""
+  floor_ms, _ = _created_bounds_ms(line.get("created_at"))
+  return len(calls) > line_count and (
+      floor_ms is None
+      or floor_ms <= _nonneg_int(calls[-line_count - 1].get("ended_ms"))
+  )
+
+
 def _safe_int(value: Any, default: int = 0) -> int:
   if value is None or isinstance(value, bool):
     return default
@@ -2698,6 +2756,39 @@ def steps_to_rows(
             matched_id_candidates.append((cand_idx, cand, c_slot))
       if len(matched_id_candidates) == 1:
         matched_cand_idx, meta, matched_slot_name = matched_id_candidates[0]
+      in_order: list[tuple[Mapping[str, Any], str]] = []
+      if s_key_step and unconsumed_candidates and any(
+          _is_timeout_meta(cand)
+          for cand in _step_meta_candidates(
+              step_tool_meta, step_tool_meta_queue, s_key_step
+          )
+      ):
+        lines_left: list[Mapping[str, Any]] = []
+        for s_left in steps[cur_step_pos:]:
+          if not isinstance(s_left, Mapping):
+            continue
+          if str(s_left.get("type") or "").upper() == "USER_INPUT":
+            break
+          if s_left.get("step_index") == step_idx and step_is_tool_step(s_left):
+            lines_left.append(s_left)
+        calls_left = [
+            (cand_idx, cand)
+            for cand_idx, cand in unconsumed_candidates
+            if cand.get("stale") is not True
+            and not _is_prior_stopped_only_meta(cand, t_id)
+        ]
+        in_order = calls_of_last_lines(
+            lines_left,
+            [cand for _, cand in calls_left],
+            trace_id=t_id,
+            planner_tool_calls=eff_planner_calls,
+            emitted_tool_steps=eff_emitted_tools,
+            used_planner_slots=eff_used_slots,
+            explicit_used_planner_slots=eff_explicit_used_slots,
+        )
+        if in_order:
+          matched_cand_idx, meta = calls_left[-len(lines_left)]
+          matched_slot_name = in_order[0][1]
       if meta is None and unconsumed_candidates:
         step_err_s = str(step.get("error") or "")
         step_status_s = str(step.get("status") or "").upper()
@@ -2825,6 +2916,7 @@ def steps_to_rows(
             matched_cand_idx, meta, matched_slot_name = z_matched
       if (
           meta is not None
+          and not in_order
           and matched_cand_idx is not None
           and meta.get("failed") is not True
           and has_int_idx
@@ -2943,6 +3035,50 @@ def steps_to_rows(
 
             if all(_kuhn(u_idx, set()) for u_idx in range(len(comp_cands))):
               matched_cand_idx, meta, matched_slot_name = early_timeout_match
+      line_failed = bool(
+          str(step.get("status") or "").upper() in ("ERROR", "INVALID")
+          or str(step.get("error") or "")
+          or extract_tool_exit_code(
+              step,
+              tool_name=(
+                  explicit_name
+                  or str((meta or {}).get("tool_name") or "")
+                  or stype.lower()
+              ),
+          )
+          not in (None, 0)
+      )
+      if (
+          in_order
+          and line_failed
+          and isinstance(meta, dict)
+          and not _is_timeout_meta(meta)
+          and line_may_be_of_skipped_call(
+              step, [cand for _, cand in calls_left], len(lines_left)
+          )
+      ):
+        _do(meta.update, {"unsure_failed_line": True})
+      takes_own_line = False
+      step_calls = _step_meta_candidates(
+          step_tool_meta, step_tool_meta_queue, s_key_step
+      )
+      if step_calls and not line_failed:
+        last_call = step_calls[-1]
+        if (
+            isinstance(last_call, dict)
+            and last_call.get("unsure_failed_line") is True
+            and (
+                _is_timeout_meta(meta)
+                if meta is not None
+                else step_call_id and last_call.get("tool_call_id") == step_call_id
+            )
+        ):
+          # The retry got the failed line of the timeout, as its hook told
+          # nothing. This later line is its own.
+          takes_own_line = True
+          matched_cand_idx, meta = len(step_calls) - 1, last_call
+          for flag in ("unsure_failed_line", "reconciled_failed"):
+            _do(last_call.pop, flag, None)
       meta_raw = (
           unconsumed_candidates[-1][1] if unconsumed_candidates else None
       )
@@ -3099,23 +3235,25 @@ def steps_to_rows(
         err_str = "Tool execution failed"
       # Lines come in the order of their calls. Once a retry has its line, a
       # later one without a failure is no proof of an earlier timeout: a row
-      # with it would be newer than the retry's.
-      retry_has_line = bool(
-          meta is not None
-          and matched_cand_idx is not None
-          and _is_timeout_meta(meta)
-          and not (
-              sstatus in ("ERROR", "INVALID") or str(step.get("error") or "")
+      # with it would be newer than the retry's. If it has the retry's ID, the
+      # retry has the line of an earlier call, and its row is out as well.
+      retry_has_line = False
+      if not line_failed and not takes_own_line:
+        consumed_spans = {*batch_consumed_spans, *(reconciled_tool_spans or ())}
+        with_line = [
+            str(c.get("span_id") or "") in consumed_spans for c in step_calls
+        ]
+        if meta is None:
+          own = [
+              i
+              for i, c in enumerate(step_calls)
+              if step_call_id and c.get("tool_call_id") == step_call_id
+          ]
+          retry_has_line = (
+              len(own) == 1 and with_line[own[0]] and not all(with_line[: own[0]])
           )
-          and extract_tool_exit_code(step, tool_name=tool_name) in (None, 0)
-          and any(
-              str(c.get("span_id") or "") in consumed
-              for c in _step_meta_candidates(
-                  step_tool_meta, step_tool_meta_queue, s_key_step
-              )[matched_cand_idx + 1 :]
-              for consumed in (batch_consumed_spans, reconciled_tool_spans or ())
-          )
-      )
+        elif matched_cand_idx is not None and _is_timeout_meta(meta):
+          retry_has_line = any(with_line[matched_cand_idx + 1 :])
       raw_result = str(step.get("content") or "")
       row_span_id = span_id
       row_latency_ms: dict[str, int] | None = None
@@ -3163,7 +3301,9 @@ def steps_to_rows(
 
       step_sig_val = tool_step_signature(step, privacy_mode=eff_sig_pm)
       meta_reused = bool(meta and meta.get("reused_step") is True)
-      if meta is None and allow_tool_reuse:
+      if takes_own_line:
+        eid_step_key: Any = f"{skey}:{row_span_id}:{step_sig_val}"
+      elif meta is None and allow_tool_reuse:
         unhooked_disambig = (
             ":".join(p for p in (inv_id, row_tool_call_id, step_sig_val) if p)
             or step_sig_val
@@ -3171,7 +3311,7 @@ def steps_to_rows(
         row_span_id = schema_mod.deterministic_span(
             f"agy:{conversation_id}:step:{skey}:{unhooked_disambig}", chars=16
         )
-        eid_step_key: Any = f"{skey}:{unhooked_disambig}"
+        eid_step_key = f"{skey}:{unhooked_disambig}"
       elif (meta_reused or allow_tool_reuse) and row_span_id:
         eid_step_key = f"{skey}:{row_span_id}"
       else:
@@ -3204,13 +3344,21 @@ def steps_to_rows(
       if step.get("truncated_fields"):
         attrs["truncated_fields"] = step["truncated_fields"]
 
+      row_turn = (inv_id, t_id, p_span)
+      if meta is not None and meta.get("inv_n"):
+        # The late step of a call of an earlier turn.
+        row_turn = (
+            f"{conversation_id}:inv-{meta['inv_n']}",
+            str(meta.get("trace_id") or ""),
+            str(meta.get("parent_span_id") or ""),
+        )
       row = schema_mod.make_row(
           event_type="TOOL_COMPLETED",
           session_id=conversation_id,
-          invocation_id=inv_id,
-          trace_id=t_id,
+          invocation_id=row_turn[0],
+          trace_id=row_turn[1],
           span_id=row_span_id,
-          parent_span_id=p_span,
+          parent_span_id=row_turn[2],
           content=content_obj,
           attributes=attrs,
           latency_ms=row_latency_ms,
@@ -3255,7 +3403,7 @@ def steps_to_rows(
           _do(eff_planner_calls.pop, str(step_idx), None)
           _do(eff_used_slots.pop, str(step_idx), None)
           _do(eff_explicit_used_slots.pop, str(step_idx), None)
-        if meta is None:
+        if meta is None and not retry_has_line:
           _do(_record_unhooked_tool_step, step_idx, tool_name)
         else:
           _do(_clear_unhooked_tool_step, step_idx)
