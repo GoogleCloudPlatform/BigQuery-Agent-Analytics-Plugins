@@ -14967,6 +14967,19 @@ class ChangedContentTest(_ExporterTestBase):
             claim.write_bytes(json.dumps(self._envelope_dict([dup, dup])).encode("ascii"))
             self.assertTrue(batch_exporter._shed_published(claim, live))
             self.assertFalse(claim.exists())
+        # The published copy is an older version that its import supersedes, and may
+        # be skipped for it: the claim's row is not, and has to stay.
+        with self.subTest(case="keep_row_superseded_only_in_published"):
+            self._fresh()
+            live = self._envelope(
+                "a.json", [dup], transcript_import=True, superseded_event_ids=[dup["event_id"]]
+            )
+            claim = self.dest / f"{batch_exporter.CLAIM_PREFIX}{'2' * 16}-a.json"
+            claim.write_bytes(
+                json.dumps(self._envelope_dict([dup], transcript_import=True)).encode("ascii")
+            )
+            self.assertFalse(batch_exporter._shed_published(claim, live))
+            self.assertEqual(json.loads(claim.read_bytes())["rows"], [dup])
 
     def test_give_back_sheds_across_split_outbox_siblings(self) -> None:
         bid = "20261230T062500Z-split"
@@ -30376,7 +30389,38 @@ class ChangedContentTest(_ExporterTestBase):
         import bqaa_agy  # pylint: disable=import-outside-toplevel
         import config  # pylint: disable=import-outside-toplevel
 
-        def _run_cli_import_flush_three_times(extra_args: Sequence[str] = ()) -> None:
+        def _run_cli_import_flush_three_times(
+            extra_args: Sequence[str] = (),
+            *,
+            steps: int = 1,
+            padding: str = "",
+            limits: dict[str, int] | None = None,
+            spool_files: int = 1,
+        ) -> None:
+            """Import two snapshots that differ in their last step, three times.
+
+            With more than one of ``spool_files``, the two versions of that step
+            are in different files, and a revert to the first one is imported last.
+            """
+
+            def _transcript(last_answer: str) -> str:
+                return "".join(
+                    json.dumps(
+                        {
+                            "step_index": idx,
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": "2026-12-31T19:00:00.000000Z",
+                            "model": "gemini-2.5-pro",
+                            "content": (
+                                last_answer if idx == steps - 1 else f"answer {idx}"
+                            )
+                            + padding,
+                        }
+                    )
+                    + "\n"
+                    for idx in range(steps)
+                )
+
             self._fresh()
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
@@ -30401,31 +30445,9 @@ class ChangedContentTest(_ExporterTestBase):
                 )
                 snap1.parent.mkdir(parents=True)
                 snap2.parent.mkdir(parents=True)
-                snap1.write_text(
-                    json.dumps(
-                        {
-                            "step_index": 0,
-                            "type": "PLANNER_RESPONSE",
-                            "created_at": "2026-12-31T19:00:00.000000Z",
-                            "model": "gemini-2.5-pro",
-                            "content": "partial answer",
-                        }
-                    )
-                    + "\n",
-                    encoding="utf-8",
-                )
+                snap1.write_text(_transcript("partial answer"), encoding="utf-8")
                 snap2.write_text(
-                    json.dumps(
-                        {
-                            "step_index": 0,
-                            "type": "PLANNER_RESPONSE",
-                            "created_at": "2026-12-31T19:00:00.000000Z",
-                            "model": "gemini-2.5-pro",
-                            "content": "partial answer -- finished!",
-                        }
-                    )
-                    + "\n",
-                    encoding="utf-8",
+                    _transcript("partial answer -- finished!"), encoding="utf-8"
                 )
                 spool_root = tmp_path / "spool"
                 spool_root.mkdir(mode=0o700)
@@ -30441,6 +30463,7 @@ class ChangedContentTest(_ExporterTestBase):
                                 "transport": "load_job",
                                 "spool_dir": str(spool_root),
                                 "dry_run": False,
+                                **(limits or {}),
                             }
                         }
                     ),
@@ -30467,9 +30490,9 @@ class ChangedContentTest(_ExporterTestBase):
                             staticmethod(_patched_from_config),
                         )
                     )
-                    uploads_per_run: list[int] = []
-                    rows_per_run: list[int] = []
-                    for run_idx in range(3):
+
+                    def _import(target: Path) -> tuple[dict[str, Any], int, list[dict[str, Any]]]:
+                        """Import ``target``: the CLI's answer, the uploads and the rows added."""
                         before_uploads = len(self.server.of("upload"))
                         before_rows = len(self.server.table)
                         buf = io.StringIO()
@@ -30477,7 +30500,7 @@ class ChangedContentTest(_ExporterTestBase):
                             rc = bqaa_agy.main(
                                 [
                                     "import",
-                                    str(transcripts),
+                                    str(target),
                                     "--workspace",
                                     str(ws),
                                     "--config",
@@ -30491,25 +30514,66 @@ class ChangedContentTest(_ExporterTestBase):
                         self.assertEqual(rc, 0, out)
                         self.assertTrue(out.get("ok"), out)
                         self.assertEqual(out.get("drain", {}).get("pending_remaining"), 0, out)
-                        if run_idx == 0:
-                            self.assertEqual(out.get("drain", {}).get("files_drained"), 2, out)
-                            self.assertEqual(out.get("drain", {}).get("rows_sent"), 2, out)
-                        uploads_per_run.append(len(self.server.of("upload")) - before_uploads)
-                        rows_per_run.append(len(self.server.table) - before_rows)
                         pending_count = sum(
                             len(spool.list_pending_files(d))
                             for d in spool_root.iterdir()
                             if d.is_dir()
                         )
                         self.assertEqual(pending_count, 0)
-                self.assertEqual(uploads_per_run, [2, 0, 0])
-                self.assertEqual(rows_per_run, [2, 0, 0])
+                        return (
+                            out,
+                            len(self.server.of("upload")) - before_uploads,
+                            self.server.table[before_rows:],
+                        )
+
+                    uploads_per_run: list[int] = []
+                    rows_per_run: list[int] = []
+                    for run_idx in range(3):
+                        out, uploads, added = _import(transcripts)
+                        self.assertEqual(len(out["enqueued_files"]), spool_files, out)
+                        if run_idx == 0:
+                            if spool_files == 1:
+                                self.assertEqual(out.get("drain", {}).get("files_drained"), 2, out)
+                            self.assertEqual(
+                                out.get("drain", {}).get("rows_sent"), steps + 1, out
+                            )
+                        uploads_per_run.append(uploads)
+                        rows_per_run.append(len(added))
+                    self.assertEqual(uploads_per_run, [2, 0, 0])
+                    self.assertEqual(rows_per_run, [steps + 1, 0, 0])
+                    if spool_files == 1:
+                        return
+                    # An import of its own that ends with the first version is a
+                    # revert, and so is the whole tree after it: each is loaded
+                    # once, and settles again.
+                    for target, answer in (
+                        (snap1, "partial answer"),
+                        (transcripts, "partial answer -- finished!"),
+                    ):
+                        _, _, added = _import(target)
+                        self.assertEqual(
+                            [row["content"]["content"] for row in added],
+                            [answer + padding],
+                        )
+                        _, uploads, added = _import(target)
+                        self.assertEqual((uploads, added), (0, []))
 
         with self.subTest(case="cli_import_flush_default_timeout_30"):
             _run_cli_import_flush_three_times()
 
         with self.subTest(case="cli_import_flush_timeout_120"):
             _run_cli_import_flush_three_times(("--timeout", "120"))
+
+        with self.subTest(case="cli_import_flush_versions_split_by_row_count"):
+            # 240 rows at the default of 200 rows a file: step 119 of the first
+            # snapshot is in the first file, and of the second in the second.
+            _run_cli_import_flush_three_times(steps=120, spool_files=2)
+
+        with self.subTest(case="cli_import_flush_versions_split_by_bytes"):
+            # Far below 200 rows: only the size of the rows starts a new file.
+            _run_cli_import_flush_three_times(
+                steps=3, padding="x" * 2500, limits={"max_batch_bytes": 12000}, spool_files=2
+            )
 
         with self.subTest(case="cli_import_flush_without_posix_fcntl_seam"):
             with contextlib.ExitStack() as stack:
@@ -30535,6 +30599,88 @@ class ChangedContentTest(_ExporterTestBase):
             self._until_quiet(force=True)
             with self.server.lock:
                 self.assertEqual([r["status"] for r in self.server.table], ["OK", "ERROR", "OK"])
+
+    def test_import_marks_superseded_versions_through_splits_and_retries(self) -> None:
+        """What a later file of an import supersedes stays known when a file is rewritten."""
+        v0, v1, v2 = (
+            _row("ev-marked", content=json.dumps({"text": text})) for text in ("v0", "v1", "v2")
+        )
+
+        def _fresh_cfg() -> Any:
+            self._fresh()
+            self.server.reply_done = True
+            cfg = types.SimpleNamespace(
+                gcp_project=_PROJECT,
+                dataset=_DATASET,
+                table=_TABLE,
+                spool_dir=self.root / f"spool-{self.dests}",
+                batch_size=2,
+            )
+            self.dest = spool.destination_dir(cfg)
+            return cfg
+
+        with self.subTest(case="split_of_one_file"):
+            cfg = _fresh_cfg()
+
+            def _import(*rows: dict[str, Any]) -> list[str]:
+                """The versions one import of ``rows`` adds to the table."""
+                before = len(self.server.table)
+                spool.enqueue_rows(cfg, rows, transcript_import=True)
+                self._until_quiet(force=True)
+                return [row["content"]["text"] for row in self.server.table[before:]]
+
+            # v0 and v1 share the first file. One job takes one version of an
+            # event, so v1 moves to a file of its own: v2 still supersedes it.
+            spool.enqueue_rows(cfg, [v0, v1, v2], transcript_import=True)
+            self.server.reply_done = False
+            self._run(force=True, deadline_in=10)
+            self.assertEqual(
+                [
+                    (envelope["rows"], envelope.get("superseded_event_ids"))
+                    for envelope in map(spool.read_envelope, self._pending())
+                ],
+                [([v0], ["ev-marked"]), ([v1], ["ev-marked"]), ([v2], None)],
+            )
+            self.server.reply_done = True
+            self._until_quiet(force=True)
+            self.assertEqual(
+                [row["content"]["text"] for row in self.server.table], ["v0", "v1", "v2"]
+            )
+            self.assertEqual(_import(v0, v1, v2), [])
+            # Another import says nothing about this one: v1 is a revert here.
+            self.assertEqual(_import(v1), ["v1"])
+            self.assertEqual(_import(v1), [])
+            # So is the last version of an import that goes back to v1 itself.
+            self.assertEqual(_import(v2), ["v2"])
+            self.assertEqual(_import(v1, v2, v1), ["v1"])
+            self.assertEqual(_import(v1, v2, v1), [])
+
+        with self.subTest(case="streaming_retry"):
+            cfg = _fresh_cfg()
+            first, last = spool.enqueue_rows(
+                cfg, [v0, _row("ev-other"), v1], transcript_import=True
+            )
+            marks = spool.read_envelope(first).get("superseded_event_ids")
+            self.assertEqual(marks, ["ev-marked"])
+            self.assertNotIn("superseded_event_ids", spool.read_envelope(last))
+            client = mock.Mock()
+            client.insert_rows.return_value = bigquery_rest.InsertOutcome(
+                kind="retry", message="transient_503"
+            )
+            drainer._process_envelope_file(
+                first,
+                self.dest,
+                cfg,
+                client,
+                ignore_backoff=False,
+                max_retry_age_s=0,
+                batch_size=2,
+                max_batch_bytes=1024 * 1024,
+                stats=self.stats,
+            )
+            retried = spool.read_envelope(first)
+            self.assertEqual(retried["attempts"], 1)
+            self.assertEqual(retried["superseded_event_ids"], marks)
 
     def test_delegated_digests_prevents_non_dry_run_privacy_bypass(self) -> None:
         """Non-dry-run outbox streaming cannot bypass metadata_only via stale delegated_digests."""

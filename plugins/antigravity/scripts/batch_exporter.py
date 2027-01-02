@@ -403,7 +403,7 @@ _LINK_UNSUPPORTED_ERRNOS = frozenset(
 # same row of the other: where it goes, and whether it is sent on purpose.
 _SENT_ALIKE_KEYS = (
     "destination", "replayed_from", "replayed_origins", "replayed_job_ids",
-    "quarantined_at", "job_id", "transcript_import",
+    "quarantined_at", "job_id", "transcript_import", "superseded_event_ids",
 )
 _EMPTY_MAPPING: Mapping[str, str] = types.MappingProxyType({})
 
@@ -6415,6 +6415,14 @@ class _Run:
         for at, row_id in enumerate(ids):
             if row_id:
                 last_index_by_id[row_id] = at
+        # The events a later file of the same import holds again (see spool.enqueue_rows).
+        later_ids = envelope.get("superseded_event_ids")
+        later_events = (
+            [{"event_id": event_id} for event_id in later_ids]
+            if isinstance(later_ids, list)
+            else []
+        )
+        in_later_file = set(_row_ids(destination, later_events, [None] * len(later_events)))
         for at, row_id in enumerate(ids):
             orig_row = rows[at]
             orig_line = lines[at]
@@ -6433,7 +6441,10 @@ class _Run:
                 origin_seq=origin_seq,
                 filename=path.name,
                 co_pending=row_co_pending,
-                superseded_in_envelope=bool(row_id and at < last_index_by_id.get(row_id, -1)),
+                superseded_in_envelope=bool(
+                    row_id
+                    and (at < last_index_by_id.get(row_id, -1) or row_id in in_later_file)
+                ),
             )
             if disp == "loaded":
                 if (
