@@ -6803,61 +6803,6 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
         ]
         self.assertEqual([r["span_id"] for r in leftovers], ["sp-2"])
 
-    def test_row_builder_persists_planner_tool_calls_across_polls(
-        self,
-    ) -> None:
-        """Incremental _RowBuilder keeps planner_tool_calls and emitted_tool_steps across polls."""
-        import trace_inspector as ti
-
-        cfg = _FixtureCfg(self.spool_dir, dry_run=True)
-        builder = ti._RowBuilder(cfg, "conv-tail-slots")
-        steps: list[dict[str, Any]] = [
-            {
-                "step_index": 0,
-                "type": "USER_INPUT",
-                "status": "DONE",
-                "content": "turn 1",
-            },
-            {
-                "step_index": 1,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "tool_calls": [
-                    {"id": "c1", "name": "run_command"},
-                    {"id": "c2", "name": "read_file"},
-                ],
-            },
-            {
-                "step_index": 2,
-                "type": "GENERIC",
-                "status": "DONE",
-                "exit_code": 1,
-                "content": "boom",
-            },
-        ]
-        rows1 = builder.extend(steps, len(steps))
-        tc1 = [r for r in rows1 if r["event_type"] == "TOOL_COMPLETED"]
-        self.assertEqual(len(tc1), 1)
-        attrs1 = json.loads(str(tc1[0]["attributes"]))
-        self.assertEqual(attrs1.get("tool_name"), "run_command")
-        self.assertEqual(attrs1.get("tool_call_id"), "c1")
-
-        # Poll 2: next step in same turn resolves the second planner slot.
-        steps.append(
-            {
-                "step_index": 3,
-                "type": "GENERIC",
-                "status": "DONE",
-                "content": "file body",
-            }
-        )
-        rows2 = builder.extend(steps, len(steps))
-        tc2 = [r for r in rows2 if r["event_type"] == "TOOL_COMPLETED"]
-        self.assertEqual(len(tc2), 2)
-        attrs2 = json.loads(str(tc2[1]["attributes"]))
-        self.assertEqual(attrs2.get("tool_name"), "read_file")
-        self.assertEqual(attrs2.get("tool_call_id"), "c2")
-
     def test_failure_override_1to1_matching_and_zero_exit_clearing(self) -> None:
         """Overrides match 1-to-1 by span/step/tool, consume duplicates, and clear exit_code=0."""
         import trace_inspector as ti

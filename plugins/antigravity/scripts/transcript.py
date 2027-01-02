@@ -47,104 +47,6 @@ _COMMAND_TOOL_NAMES = frozenset({
     "execute_command",
     "command_status",
 })
-_KNOWN_NON_COMMAND_TOOLS = frozenset({
-    "read_file",
-    "view_file",
-    "view_file_outline",
-    "view_code_item",
-    "edit_file",
-    "write_file",
-    "write_to_file",
-    "replace_file_content",
-    "multi_replace_file_content",
-    "code_action",
-    "grep_search",
-    "code_search",
-    "list_dir",
-    "list_directory",
-    "find_by_name",
-    "search_web",
-    "read_url_content",
-    "view_content_chunk",
-    "send_message",
-    "invoke_subagent",
-    "define_subagent",
-    "manage_subagents",
-    "manage_task",
-    "update_focus",
-    "schedule",
-    "skill_search",
-    "moma_search",
-    "call_mcp_tool",
-    "mcp_tool",
-    "list_resources",
-    "read_resource",
-})
-_READ_FILE_TOOL_NAMES = frozenset({
-    "read_file",
-    "view_file",
-})
-_LIST_DIR_TOOL_NAMES = frozenset({
-    "list_dir",
-    "list_directory",
-})
-_WRITE_FILE_TOOL_NAMES = frozenset({
-    "write_file",
-    "write_to_file",
-})
-_CODE_ACTION_TOOL_NAMES = frozenset({
-    "code_action",
-    "write_to_file",
-    "write_file",
-    "edit_file",
-    "replace_file_content",
-    "multi_replace_file_content",
-})
-_MCP_GENERIC_TOOL_NAMES = frozenset({
-    "mcp_tool",
-    "call_mcp_tool",
-})
-_MCP_TOOL_NAMES = frozenset({
-    "mcp_tool",
-    "call_mcp_tool",
-    "list_resources",
-    "read_resource",
-})
-_SEARCH_CODE_TOOL_NAMES = frozenset({
-    "grep_search",
-    "code_search",
-})
-_KNOWN_STEP_TYPE_FAMILIES: Mapping[str, str] = {
-    "RUN_COMMAND": "run_command",
-    "COMMAND_STATUS": "run_command",
-    "VIEW_FILE": "read_file",
-    "READ_FILE": "read_file",
-    "LIST_DIRECTORY": "list_dir",
-    "LIST_DIR": "list_dir",
-    "CODE_ACTION": "code_action",
-    "WRITE_TO_FILE": "code_action",
-    "WRITE_FILE": "code_action",
-    "EDIT_FILE": "code_action",
-    "REPLACE_FILE_CONTENT": "code_action",
-    "MULTI_REPLACE_FILE_CONTENT": "code_action",
-    "MCP_TOOL": "mcp_tool",
-    "CALL_MCP_TOOL": "mcp_tool",
-    "GREP_SEARCH": "grep_search",
-    "CODE_SEARCH": "grep_search",
-    "FIND_BY_NAME": "find_by_name",
-    "SEARCH_WEB": "search_web",
-    "READ_URL_CONTENT": "read_url_content",
-    "VIEW_CONTENT_CHUNK": "view_content_chunk",
-    "VIEW_FILE_OUTLINE": "view_file_outline",
-    "VIEW_CODE_ITEM": "view_code_item",
-}
-_KNOWN_BUILTIN_NON_MCP_FAMILIES = frozenset(
-    fam for fam in _KNOWN_STEP_TYPE_FAMILIES.values() if fam != "mcp_tool"
-)
-_UNRESOLVED_TOOL_NAMES = frozenset({"", "generic", "tool", "unknown"})
-_MIN_INT64 = -(1 << 63)
-_MAX_INT64 = (1 << 63) - 1
-_MAX_PLANNER_CALL_HISTORY = 64
 # A model call that takes longer gets no time. The live hooks use the same
 # bound (`llm_timing._MAX_CALL_MS`), which this module does not import.
 _MAX_CALL_MS = 3_600_000
@@ -382,27 +284,6 @@ def extract_user_request_text(raw: str) -> str:
   return s
 
 
-def _parse_int64_digits(digits: str) -> int | None:
-  if not (digits.isascii() and digits.isdigit()):
-    return None
-  trimmed = digits.lstrip("0") or "0"
-  if len(trimmed) > 19:
-    return None
-  val = int(trimmed)
-  return val if _MIN_INT64 <= val <= _MAX_INT64 else None
-
-
-def _structured_exit_code(step: Mapping[str, Any]) -> int | None:
-  raw_code = step.get("exit_code")
-  if (
-      isinstance(raw_code, int)
-      and not isinstance(raw_code, bool)
-      and _MIN_INT64 <= raw_code <= _MAX_INT64
-  ):
-    return raw_code
-  return None
-
-
 def extract_tool_exit_code(
     step: Mapping[str, Any], *, tool_name: str = ""
 ) -> int | None:
@@ -411,16 +292,9 @@ def extract_tool_exit_code(
   tname = tool_name.strip().lower()
   if stype != "RUN_COMMAND" and tname not in _COMMAND_TOOL_NAMES:
     return None
-  structured = _structured_exit_code(step)
-  if structured is not None:
-    return structured
-  cached = step.get("_text_exit_code")
-  if (
-      isinstance(cached, int)
-      and not isinstance(cached, bool)
-      and _MIN_INT64 <= cached <= _MAX_INT64
-  ):
-    return cached
+  raw_code = step.get("exit_code")
+  if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+    return raw_code
   content = step.get("content")
   if not isinstance(content, str) or not content:
     return None
@@ -449,38 +323,33 @@ def extract_tool_exit_code(
         or has_body_marker
         or len(non_empty) == 1
     ):
-      return _parse_int64_digits(m_first.group(1))
+      return int(m_first.group(1))
     return None
   if "Command output:" not in content and len(non_empty) > 1:
     m_last = _CMD_EXIT_LINE_RE.match(non_empty[-1])
     if m_last is not None:
-      return _parse_int64_digits(m_last.group(1))
+      return int(m_last.group(1))
   return None
 
 
 def cut_step(step: Mapping[str, Any]) -> dict[str, Any]:
   """Returns a planner or tool step cut down to what makes a row quickly.
 
-  Long texts are redacted and cut, tool calls keep only their names (and IDs
-  when present), and other lists and objects are left out. `truncated_fields`
-  names all of these, so the row is marked as truncated. The exit code of a
-  command is kept without turning text-only command lines on non-command steps
-  into structured `exit_code` fields. Steps of other types stay as they are.
+  Long texts are redacted and cut, tool calls keep only their names, and other
+  lists and objects are left out. `truncated_fields` names all of these, so the
+  row is marked as truncated. The exit code of a command is kept. Steps of
+  other types stay as they are.
   """
   out = dict(step)
-  stype_upper = str(step.get("type") or "").strip().upper()
-  if stype_upper != "PLANNER_RESPONSE" and not step_is_tool_step(step):
+  if str(step.get("type") or "").upper() != "PLANNER_RESPONSE" and (
+      not step_is_tool_step(step)
+  ):
     return out
   known = step.get("truncated_fields")
   cut = [f for f in known if isinstance(f, str)] if isinstance(known, list) else []
-  if _structured_exit_code(step) is not None or stype_upper == "RUN_COMMAND":
-    exit_code = extract_tool_exit_code(step, tool_name="run_command")
-    if exit_code is not None:
-      out["exit_code"] = exit_code
-  elif step_is_tool_step(step):
-    text_code = extract_tool_exit_code(step, tool_name="run_command")
-    if text_code is not None:
-      out["_text_exit_code"] = text_code
+  exit_code = extract_tool_exit_code(step, tool_name="run_command")
+  if exit_code is not None:
+    out["exit_code"] = exit_code
   for key, value in step.items():
     if isinstance(value, str) and len(value) > _CUT_FIELD_CHARS:
       out[key] = schema_mod.sanitize_mod.sanitize_string(
@@ -488,20 +357,9 @@ def cut_step(step: Mapping[str, Any]) -> dict[str, Any]:
       )
     elif key == "tool_calls" and isinstance(value, list) and value:
       out[key] = [
-          {
-              "name": str(call.get("name") or "")[:128],
-              **(
-                  {"id": str(call["id"])[:128]}
-                  if isinstance(call.get("id"), str) and call["id"]
-                  else {}
-              ),
-          }
+          {"name": str(call["name"])}
           for call in value
-          if isinstance(call, Mapping)
-          and (
-              call.get("name")
-              or (isinstance(call.get("id"), str) and call["id"])
-          )
+          if isinstance(call, Mapping) and call.get("name")
       ]
     elif key != "truncated_fields" and isinstance(value, (list, dict)) and value:
       del out[key]
@@ -573,408 +431,6 @@ def step_is_tool_step(step: Mapping[str, Any]) -> bool:
       "CHECKPOINT",
       "EPHEMERAL_MESSAGE",
   )
-
-
-def _step_tool_identity(step: Mapping[str, Any]) -> tuple[str, str]:
-  """Returns `(explicit_tool_name, explicit_tool_call_id)` from `step`."""
-  explicit_name = ""
-  step_call_id = ""
-  raw_id = step.get("tool_call_id")
-  if isinstance(raw_id, str) and raw_id:
-    step_call_id = raw_id[:128]
-  tool_calls = step.get("tool_calls")
-  if (
-      isinstance(tool_calls, list)
-      and tool_calls
-      and isinstance(tool_calls[0], Mapping)
-  ):
-    tc0 = tool_calls[0]
-    if tc0.get("name"):
-      explicit_name = str(tc0["name"])[:128]
-    if not step_call_id and isinstance(tc0.get("id"), str) and tc0["id"]:
-      step_call_id = str(tc0["id"])[:128]
-  return explicit_name, step_call_id
-
-
-def _extract_planner_slots(step: Mapping[str, Any]) -> list[dict[str, str]]:
-  """Extracts normalized `[{"name": ..., "id": ...}]` slots from a planner step."""
-  raw_calls = step.get("tool_calls")
-  if not isinstance(raw_calls, list):
-    return []
-  slots: list[dict[str, str]] = []
-  for tc in raw_calls[:64]:
-    if not isinstance(tc, Mapping):
-      continue
-    raw_name = tc.get("name")
-    raw_id = tc.get("id")
-    if not (isinstance(raw_id, str) and raw_id) and isinstance(
-        tc.get("tool_call_id"), str
-    ):
-      raw_id = tc.get("tool_call_id")
-    name = str(raw_name)[:128] if raw_name is not None and str(raw_name) else ""
-    cid = raw_id[:128] if isinstance(raw_id, str) and raw_id else ""
-    if name or cid:
-      slot: dict[str, str] = {"name": name}
-      if cid:
-        slot["id"] = cid
-      slots.append(slot)
-  return slots
-
-
-def _created_bounds_ms(created_at: Any) -> tuple[int | None, int | None]:
-  """Returns `(floor_ms, ceil_ms)` for an ISO timestamp, accounting for 1s granularity."""
-  if not isinstance(created_at, str) or not created_at:
-    return None, None
-  dt = schema_mod.parse_iso_timestamp(created_at)
-  if dt is None:
-    return None, None
-  floor_ms = int(round(dt.timestamp() * 1000.0))
-  ceil_ms = floor_ms if dt.microsecond != 0 else (floor_ms + 999)
-  return floor_ms, ceil_ms
-
-
-def _nonneg_int(value: Any) -> int:
-  if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-    return value
-  return 0
-
-
-def _planner_slot_with_step_key(
-    step_idx: int,
-    planner_tool_calls: Mapping[str, Sequence[Mapping[str, Any]]] | None,
-    emitted_tool_steps: Collection[int] | None,
-) -> tuple[str, Sequence[Mapping[str, Any]] | None, int]:
-  """Finds `(planner_key, best_calls, pos)` for `step_idx`."""
-  if not isinstance(planner_tool_calls, Mapping) or not planner_tool_calls:
-    return "", None, 0
-  best_p = -1
-  best_key = ""
-  best_calls: Sequence[Mapping[str, Any]] | None = None
-  for raw_k, raw_v in planner_tool_calls.items():
-    if not (
-        isinstance(raw_k, str)
-        and raw_k.isascii()
-        and raw_k.isdigit()
-        and len(raw_k) <= 19
-        and isinstance(raw_v, Sequence)
-    ):
-      continue
-    p_idx = int(raw_k)
-    if best_p < p_idx < step_idx:
-      best_p = p_idx
-      best_key = raw_k
-      best_calls = raw_v
-  if best_calls is None:
-    return "", None, 0
-  pos = 0
-  if emitted_tool_steps:
-    for s_idx in emitted_tool_steps:
-      if (
-          isinstance(s_idx, int)
-          and not isinstance(s_idx, bool)
-          and best_p < s_idx < step_idx
-      ):
-        pos += 1
-  return best_key, best_calls, pos
-
-
-def _planner_slot_for_step(
-    step_idx: int,
-    planner_tool_calls: Mapping[str, Sequence[Mapping[str, Any]]] | None,
-    emitted_tool_steps: Collection[int] | None,
-) -> tuple[Sequence[Mapping[str, Any]] | None, int]:
-  """Finds `(best_calls, pos)` for `step_idx` from the latest planner `< step_idx`."""
-  _, best_calls, pos = _planner_slot_with_step_key(
-      step_idx, planner_tool_calls, emitted_tool_steps
-  )
-  return best_calls, pos
-
-
-def step_type_compat_key(step_type: str) -> str:
-  """Returns the canonical tool-family key for a known step type, or '' if unknown."""
-  st = step_type.strip().upper()
-  if not st or st in ("GENERIC", "TOOL"):
-    return ""
-  return _KNOWN_STEP_TYPE_FAMILIES.get(st, "")
-
-
-def tool_compat_key(name: str) -> str:
-  """Returns the canonical tool-alias key for a tool or step-derived name."""
-  raw = name.strip().lower()
-  if not raw or raw in _UNRESOLVED_TOOL_NAMES:
-    return ""
-  if raw in _COMMAND_TOOL_NAMES:
-    return "run_command"
-  if raw in _READ_FILE_TOOL_NAMES:
-    return "read_file"
-  if raw in _LIST_DIR_TOOL_NAMES:
-    return "list_dir"
-  if raw in _SEARCH_CODE_TOOL_NAMES:
-    return "grep_search"
-  if raw in _WRITE_FILE_TOOL_NAMES:
-    return "write_file"
-  if raw in _MCP_GENERIC_TOOL_NAMES:
-    return "mcp_tool"
-  return raw
-
-
-def _mcp_family_compatible(other_raw: str) -> bool:
-  other_key = tool_compat_key(other_raw)
-  if not other_key or other_raw in _MCP_TOOL_NAMES or other_raw.startswith("mcp_"):
-    return True
-  return (
-      other_key not in _KNOWN_BUILTIN_NON_MCP_FAMILIES
-      and other_raw not in _KNOWN_NON_COMMAND_TOOLS
-      and other_raw not in _COMMAND_TOOL_NAMES
-  )
-
-
-def tool_compat_family(name: str) -> str:
-  """Returns the canonical compatibility family key for umbrella bucketing."""
-  tk = tool_compat_key(name)
-  if not tk:
-    return ""
-  if tk in _CODE_ACTION_TOOL_NAMES:
-    return "code_action"
-  if tk in _MCP_TOOL_NAMES or _mcp_family_compatible(tk):
-    return "mcp_tool"
-  return tk
-
-
-def _tool_names_compatible(
-    a: str, b: str, *, allow_command_aliases: bool = False
-) -> bool:
-  al = a.strip().lower()
-  bl = b.strip().lower()
-  if al == bl:
-    return True
-  if al in _READ_FILE_TOOL_NAMES and bl in _READ_FILE_TOOL_NAMES:
-    return True
-  if al in _LIST_DIR_TOOL_NAMES and bl in _LIST_DIR_TOOL_NAMES:
-    return True
-  if al in _SEARCH_CODE_TOOL_NAMES and bl in _SEARCH_CODE_TOOL_NAMES:
-    return True
-  if al in _WRITE_FILE_TOOL_NAMES and bl in _WRITE_FILE_TOOL_NAMES:
-    return True
-  if (al == "code_action" and bl in _CODE_ACTION_TOOL_NAMES) or (
-      bl == "code_action" and al in _CODE_ACTION_TOOL_NAMES
-  ):
-    return True
-  if (al in _MCP_GENERIC_TOOL_NAMES and _mcp_family_compatible(bl)) or (
-      bl in _MCP_GENERIC_TOOL_NAMES and _mcp_family_compatible(al)
-  ):
-    return True
-  if (
-      allow_command_aliases
-      and al in _COMMAND_TOOL_NAMES
-      and bl in _COMMAND_TOOL_NAMES
-  ):
-    return True
-  return False
-
-
-def tools_compatible(a: str, b: str, *, step_type: str = "") -> bool:
-  """Shared tool/step-type compatibility helper for transcript and inspector."""
-  if step_type and not step_type_compat_key(step_type):
-    st_l = step_type.strip().lower()
-    if a.strip().lower() == st_l or b.strip().lower() == st_l:
-      return True
-  ka = tool_compat_key(a)
-  kb = tool_compat_key(b)
-  if not ka or not kb:
-    return True
-  return _tool_names_compatible(a, b, allow_command_aliases=True)
-
-
-def step_matches_tool_meta(
-    step: Mapping[str, Any],
-    meta: Mapping[str, Any] | None,
-    *,
-    trace_id: str | None = None,
-    planner_tool_calls: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
-    emitted_tool_steps: Collection[int] | None = None,
-    allow_hook_error_override: bool = False,
-) -> tuple[bool, str]:
-  """Returns `(matched, matched_planner_slot_name)` if `meta` belongs to `step`."""
-  if not isinstance(meta, Mapping) or meta.get("stale") is True:
-    return False, ""
-  raw_idx = step.get("step_index")
-  has_idx = isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 0
-  if not has_idx:
-    return False, ""
-  step_idx = int(raw_idx)
-
-  explicit_name, step_call_id = _step_tool_identity(step)
-  stype = str(step.get("type") or "").strip().upper()
-  meta_tool = str(meta.get("tool_name") or "")
-  meta_id = str(meta.get("tool_call_id") or "")
-
-  if step_call_id and meta_id and step_call_id != meta_id:
-    return False, ""
-  id_proven = bool(step_call_id and meta_id and step_call_id == meta_id)
-
-  if explicit_name:
-    if meta_tool and meta_tool != "unknown" and explicit_name.lower() != meta_tool.lower():
-      if not (
-          id_proven
-          and meta_tool.lower() in _COMMAND_TOOL_NAMES
-          and explicit_name.lower() not in _KNOWN_NON_COMMAND_TOOLS
-      ):
-        return False, ""
-  elif meta_tool and meta_tool != "unknown":
-    if stype in ("GENERIC", "TOOL"):
-      pass
-    elif stype == "RUN_COMMAND":
-      if meta_tool.lower() not in _COMMAND_TOOL_NAMES:
-        return False, ""
-    elif stype == "VIEW_FILE":
-      if meta_tool.lower() not in ("view_file", "read_file"):
-        return False, ""
-    elif stype.lower() != meta_tool.lower():
-      return False, ""
-
-  floor_c, ceil_c = _created_bounds_ms(step.get("created_at"))
-  meta_trace = str(meta.get("trace_id") or "")
-  same_turn = (not meta_trace) or (not trace_id) or (meta_trace == trace_id)
-  turn_ms = _nonneg_int(meta.get("turn_ms"))
-  after_ms = _nonneg_int(meta.get("after_ms"))
-  floor_ms = max(turn_ms, after_ms)
-
-  if floor_ms > 0 and floor_c is not None and ceil_c is not None:
-    if ceil_c < floor_ms:
-      return False, ""
-
-  if not same_turn:
-    ended_raw = meta.get("ended_ms")
-    if not (isinstance(ended_raw, int) and not isinstance(ended_raw, bool)):
-      return False, ""
-    if floor_c is None or floor_c > ended_raw:
-      return False, ""
-
-  stale_raw = meta.get("stale_ms")
-  if isinstance(stale_raw, int) and not isinstance(stale_raw, bool):
-    if floor_c is None or floor_c >= stale_raw:
-      return False, ""
-
-  eff_tool = (
-      meta_tool
-      if meta_tool and meta_tool != "unknown"
-      else (explicit_name or stype.lower())
-  )
-  step_code = extract_tool_exit_code(step, tool_name=eff_tool)
-  step_err = str(step.get("error") or "")
-  step_status = str(step.get("status") or "").upper()
-  step_failed = (
-      step_status in ("ERROR", "INVALID")
-      or bool(step_err)
-      or (step_code is not None and step_code != 0)
-  )
-  raw_meta_code = meta.get("exit_code")
-  meta_code = (
-      raw_meta_code
-      if isinstance(raw_meta_code, int) and not isinstance(raw_meta_code, bool)
-      else None
-  )
-  raw_meta_failed = meta.get("failed")
-  meta_failed = raw_meta_failed if isinstance(raw_meta_failed, bool) else None
-
-  if meta_code is not None:
-    if step_code is not None and step_code != meta_code:
-      return False, ""
-    if meta_code != 0 and not step_failed:
-      return False, ""
-    if meta_code == 0 and step_failed:
-      return False, ""
-  elif meta_failed is True:
-    if not step_failed and not allow_hook_error_override:
-      return False, ""
-  elif meta_failed is False:
-    if step_failed and eff_tool.lower() not in _COMMAND_TOOL_NAMES:
-      return False, ""
-
-  active_p_key, best_calls, pos = _planner_slot_with_step_key(
-      step_idx, planner_tool_calls, emitted_tool_steps
-  )
-  unnumbered_bleed = meta.get("unnumbered_bleed") is True
-  structured = _structured_exit_code(step)
-  has_cmd_proof = (
-      structured is not None and meta_code in (None, structured)
-  ) or (meta_code is not None and step_code == meta_code)
-  if best_calls is not None:
-    if pos >= len(best_calls):
-      return False, ""
-    slot = best_calls[pos]
-    slot_name = str(slot.get("name") or "")
-    slot_id = str(slot.get("id") or "")
-    other_declared_ids: set[str] = set()
-    if meta_id and isinstance(planner_tool_calls, Mapping):
-      for raw_pk, raw_calls in planner_tool_calls.items():
-        if not isinstance(raw_calls, Sequence):
-          continue
-        for idx_c, call_item in enumerate(raw_calls):
-          if raw_pk == active_p_key and idx_c == pos:
-            continue
-          if isinstance(call_item, Mapping):
-            cid = str(call_item.get("id") or "")
-            if cid:
-              other_declared_ids.add(cid)
-    if slot_id:
-      if step_call_id and slot_id != step_call_id:
-        return False, ""
-      if meta_id:
-        if slot_id == meta_id:
-          return True, slot_name
-        # Planner call ID differs from hook call ID: only accept when both belong
-        # to the same proven active turn, hook ID is not declared on another
-        # planner slot, and tool name or command outcome confirms the call.
-        proven_same_turn = bool(meta_trace and trace_id and meta_trace == trace_id)
-        if (
-            not proven_same_turn
-            or unnumbered_bleed
-            or meta_id in other_declared_ids
-        ):
-          return False, ""
-        if slot_name and meta_tool and slot_name.lower() == meta_tool.lower():
-          return True, slot_name
-        if (
-            meta_tool.lower() in _COMMAND_TOOL_NAMES
-            and slot_name.lower() not in _KNOWN_NON_COMMAND_TOOLS
-            and has_cmd_proof
-        ):
-          return True, slot_name
-        return False, ""
-      if slot_name and meta_tool and meta_tool != "unknown":
-        if slot_name.lower() != meta_tool.lower():
-          if not (
-              meta_tool.lower() in _COMMAND_TOOL_NAMES
-              and slot_name.lower() not in _KNOWN_NON_COMMAND_TOOLS
-              and has_cmd_proof
-              and not unnumbered_bleed
-          ):
-            return False, ""
-      if unnumbered_bleed and not id_proven:
-        return False, ""
-      return True, slot_name
-
-    if unnumbered_bleed and not id_proven:
-      return False, ""
-    if meta_id and meta_id in other_declared_ids:
-      return False, ""
-    if not meta_tool or meta_tool == "unknown" or (
-        slot_name and slot_name.lower() == meta_tool.lower()
-    ):
-      return True, slot_name
-    if (
-        meta_tool.lower() in _COMMAND_TOOL_NAMES
-        and slot_name.lower() not in _KNOWN_NON_COMMAND_TOOLS
-        and has_cmd_proof
-    ):
-      return True, slot_name
-    return False, ""
-
-  if unnumbered_bleed and not id_proven:
-    return False, ""
-  return True, ""
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -1133,9 +589,6 @@ def steps_to_rows(
     transcript_emitted_user_hashes: list[str] | None = None,
     step_tool_meta: Mapping[str, Mapping[str, Any]] | None = None,
     pending_planner_tool_names: list[str] | None = None,
-    planner_tool_calls: dict[str, list[dict[str, str]]] | None = None,
-    emitted_tool_steps: set[int] | None = None,
-    emitted_tool_spans: list[str] | None = None,
     planner_call_indices: list[int | None] | None = None,
     planner_call_inferred: list[bool] | None = None,
     emitted_planner_meta: list[dict[str, int | None]] | None = None,
@@ -1219,37 +672,6 @@ def steps_to_rows(
       if pending_planner_tool_names is not None
       else []
   )
-  eff_planner_calls: dict[str, list[dict[str, str]]] = (
-      planner_tool_calls if planner_tool_calls is not None else {}
-  )
-  eff_emitted_tools: set[int] = (
-      emitted_tool_steps if emitted_tool_steps is not None else set()
-  )
-
-  def _record_emitted_tool_span(span_val: str) -> None:
-    if (
-        emitted_tool_spans is not None
-        and span_val
-        and span_val not in emitted_tool_spans
-    ):
-      emitted_tool_spans.append(span_val)
-      if len(emitted_tool_spans) > 256:
-        del emitted_tool_spans[:-256]
-
-  def _record_planner_slots(idx: int, slots: list[dict[str, str]]) -> None:
-    eff_planner_calls[str(idx)] = slots
-    if len(eff_planner_calls) > _MAX_PLANNER_CALL_HISTORY:
-      keep_keys = {
-          str(k)
-          for k in sorted(
-              int(rk)
-              for rk in eff_planner_calls
-              if isinstance(rk, str) and rk.isascii() and rk.isdigit()
-          )[-_MAX_PLANNER_CALL_HISTORY:]
-      }
-      for rk in list(eff_planner_calls):
-        if rk not in keep_keys:
-          eff_planner_calls.pop(rk, None)
 
   # Offline import derives stable per-turn trace/invocation IDs when none supplied.
   turn_num = 0
@@ -1288,8 +710,6 @@ def steps_to_rows(
 
     if stype == "USER_INPUT":
       _do(planner_tool_queue.clear)
-      if has_int_idx and step_idx >= 0:
-        _do(_record_planner_slots, step_idx, [])
       t_id, inv_id, p_span = _ensure_turn_ids(bump=True)
       text = extract_user_request_text(str(step.get("content") or ""))
       uhash = user_input_hash(text) if text else ""
@@ -1341,8 +761,6 @@ def steps_to_rows(
       )
       if has_int_idx and emitted_steps is not None:
         _do(emitted_steps.add, step_idx)
-      if has_int_idx and step_idx >= 0:
-        _do(eff_emitted_tools.add, step_idx)
       return row
 
     if stype == "PLANNER_RESPONSE":
@@ -1406,14 +824,12 @@ def steps_to_rows(
             raw_thinking.encode("utf-8", errors="replace")
         )
       planner_tcalls = step.get("tool_calls")
-      planner_slots = _extract_planner_slots(step)
-      if has_int_idx and step_idx >= 0:
-        _do(_record_planner_slots, step_idx, planner_slots)
       if planner_tcalls:
         content_obj["tool_calls"] = planner_tcalls
-        for slot in planner_slots:
-          if slot.get("name"):
-            _do(planner_tool_queue.append, slot["name"])
+        if isinstance(planner_tcalls, list):
+          for tc in planner_tcalls:
+            if isinstance(tc, Mapping) and tc.get("name"):
+              _do(planner_tool_queue.append, str(tc["name"]))
       if step.get("truncated_fields"):
         content_obj["truncated_fields"] = step["truncated_fields"]
 
@@ -1551,8 +967,6 @@ def steps_to_rows(
       )
       if has_int_idx and emitted_steps is not None:
         _do(emitted_steps.add, step_idx)
-      if denied and has_int_idx and step_idx >= 0:
-        _do(eff_emitted_tools.add, step_idx)
       if not denied:
         if has_int_idx and emitted_planner_steps is not None:
           _do(emitted_planner_steps.add, step_idx)
@@ -1571,124 +985,36 @@ def steps_to_rows(
       t_id, inv_id, p_span = _ensure_turn_ids(bump=False)
       meta_raw = (
           step_tool_meta.get(str(step_idx))
-          if has_int_idx and step_idx >= 0 and isinstance(step_tool_meta, Mapping)
+          if has_int_idx and isinstance(step_tool_meta, Mapping)
           else None
       )
-      meta_ok, matched_slot_name = (
-          step_matches_tool_meta(
-              step,
-              meta_raw,
-              trace_id=t_id,
-              planner_tool_calls=eff_planner_calls,
-              emitted_tool_steps=eff_emitted_tools,
-          )
-          if isinstance(meta_raw, Mapping)
-          else (False, "")
-      )
-      meta = meta_raw if meta_ok and isinstance(meta_raw, Mapping) else None
-
-      best_calls, slot_pos = (
-          _planner_slot_for_step(
-              step_idx, eff_planner_calls, eff_emitted_tools
-          )
-          if has_int_idx and step_idx >= 0
-          else (None, 0)
-      )
-      active_slot_name = (
-          str(best_calls[slot_pos].get("name") or "")
-          if best_calls is not None and slot_pos < len(best_calls)
-          else ""
-      )
+      meta = meta_raw if isinstance(meta_raw, Mapping) else None
 
       tool_name = stype.lower()
-      explicit_name, step_call_id = _step_tool_identity(step)
-      meta_tool_name = (
-          str(meta.get("tool_name") or "") if meta is not None else ""
-      )
-
-      def _trim_queue(count: int) -> None:
-        del planner_tool_queue[:count]
-
-      def _pop_queue_for(chosen: str) -> None:
-        if planner_tool_queue and planner_tool_queue[0] in (
-            chosen,
-            explicit_name,
-            matched_slot_name,
-            active_slot_name,
-        ):
-          _do(planner_tool_queue.pop, 0)
-
+      tool_calls = step.get("tool_calls")
+      explicit_name = ""
       if (
-          meta_tool_name
-          and meta_tool_name != "unknown"
-          and (
-              not explicit_name
-              or (
-                  meta_tool_name.lower() in _COMMAND_TOOL_NAMES
-                  and explicit_name.lower() not in _COMMAND_TOOL_NAMES
-                  and explicit_name.lower() not in _KNOWN_NON_COMMAND_TOOLS
-              )
-          )
+          isinstance(tool_calls, list)
+          and tool_calls
+          and isinstance(tool_calls[0], Mapping)
       ):
-        tool_name = meta_tool_name
-        _pop_queue_for(tool_name)
-      elif explicit_name:
+        explicit_name = str(tool_calls[0].get("name") or "")
+
+      if explicit_name:
         tool_name = explicit_name
-        _pop_queue_for(tool_name)
-      elif stype in ("GENERIC", "TOOL"):
-        stale_cmd = (
-            str(meta_raw.get("tool_name") or "")
-            if meta is None and isinstance(meta_raw, Mapping)
-            else ""
-        )
-        floor_c, _ = _created_bounds_ms(created_at)
-        stale_trace = (
-            str(meta_raw.get("trace_id") or "")
-            if isinstance(meta_raw, Mapping)
-            else ""
-        )
-        stale_ended = (
-            meta_raw.get("ended_ms") if isinstance(meta_raw, Mapping) else None
-        )
-        stale_time_ok = (
-            (not stale_trace or stale_trace == t_id)
-            or (
-                isinstance(stale_ended, int)
-                and not isinstance(stale_ended, bool)
-                and floor_c is not None
-                and floor_c <= stale_ended
-            )
-        )
-        if (
-            stale_cmd
-            and stale_cmd.lower() in _COMMAND_TOOL_NAMES
-            and _structured_exit_code(step) is not None
-            and stale_time_ok
-            and (
-                best_calls is None
-                or (
-                    slot_pos < len(best_calls)
-                    and active_slot_name.lower() not in _KNOWN_NON_COMMAND_TOOLS
-                )
-            )
-        ):
-          tool_name = stale_cmd
-          _pop_queue_for(tool_name)
-        elif active_slot_name:
-          tool_name = active_slot_name
-          if planner_tool_queue:
-            if planner_tool_queue[0] == active_slot_name:
-              _do(planner_tool_queue.pop, 0)
-            elif (
-                slot_pos < len(planner_tool_queue)
-                and planner_tool_queue[slot_pos] == active_slot_name
-            ):
-              _do(_trim_queue, slot_pos + 1)
-        elif best_calls is None and planner_tool_queue:
+        if planner_tool_queue and planner_tool_queue[0] == explicit_name:
+          _do(planner_tool_queue.pop, 0)
+      elif stype == "GENERIC":
+        if meta and meta.get("tool_name"):
+          tool_name = str(meta["tool_name"])
+          if planner_tool_queue and planner_tool_queue[0] == tool_name:
+            _do(planner_tool_queue.pop, 0)
+        elif planner_tool_queue:
           tool_name = planner_tool_queue[0]
           _do(planner_tool_queue.pop, 0)
       else:
-        _pop_queue_for(tool_name)
+        if planner_tool_queue and planner_tool_queue[0] == tool_name:
+          _do(planner_tool_queue.pop, 0)
 
       exit_code = extract_tool_exit_code(step, tool_name=tool_name)
       err_str = str(step.get("error") or "")
@@ -1702,7 +1028,7 @@ def steps_to_rows(
       raw_result = str(step.get("content") or "")
       row_span_id = span_id
       row_latency_ms: dict[str, int] | None = None
-      row_tool_call_id = step_call_id
+      row_tool_call_id = ""
       if meta:
         if meta.get("span_id"):
           row_span_id = str(meta["span_id"])
@@ -1714,20 +1040,6 @@ def steps_to_rows(
           } or None
         if meta.get("tool_call_id"):
           row_tool_call_id = str(meta["tool_call_id"])
-        if meta.get("span_id"):
-          _do(_record_emitted_tool_span, str(meta["span_id"]))
-      if (
-          not row_tool_call_id
-          and best_calls is not None
-          and slot_pos < len(best_calls)
-          and best_calls[slot_pos].get("id")
-          and (
-              not active_slot_name
-              or active_slot_name.lower() == tool_name.lower()
-              or (matched_slot_name and active_slot_name == matched_slot_name)
-          )
-      ):
-        row_tool_call_id = str(best_calls[slot_pos]["id"])
 
       content_obj = {
           "tool": tool_name,
@@ -1778,8 +1090,6 @@ def steps_to_rows(
       )
       if has_int_idx and emitted_steps is not None:
         _do(emitted_steps.add, step_idx)
-      if has_int_idx and step_idx >= 0:
-        _do(eff_emitted_tools.add, step_idx)
       return row
 
     return None

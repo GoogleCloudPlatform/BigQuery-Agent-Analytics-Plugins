@@ -781,16 +781,7 @@ class _RowBuilder:
         self.done = 0
         self._turn = 0
         self._queue: list[str] = []
-        self._planner_calls: dict[str, list[dict[str, str]]] = {}
-        self._emitted_tools: set[int] = set()
         self._fn, self._kwargs, self._is_tool = _converter()
-        try:
-            fn_params = inspect.signature(self._fn).parameters
-        except (TypeError, ValueError):
-            fn_params = {}
-        self._takes_planner_state = (
-            "planner_tool_calls" in fn_params and "emitted_tool_steps" in fn_params
-        )
         self._incremental = self._is_tool is not None
 
     def extend(self, steps: list[dict[str, Any]], end: int) -> list[dict[str, Any]]:
@@ -867,16 +858,11 @@ class _RowBuilder:
                     groups.append((turn, []))
                 groups[-1][1].append(step)
             for number, group in groups:
-                extra_state: dict[str, Any] = {}
-                if self._takes_planner_state:
-                    extra_state["planner_tool_calls"] = self._planner_calls
-                    extra_state["emitted_tool_steps"] = self._emitted_tools
                 rows = self._fn(
                     group,
                     self.cfg,
                     self.conversation_id,
                     pending_planner_tool_names=self._queue,
-                    **extra_state,
                     **_turn_ids(self.conversation_id, number),
                     **self._kwargs,
                 )
@@ -1053,6 +1039,86 @@ _INSPECT_COMMAND_TOOLS = frozenset({
     "execute_command",
     "command_status",
 })
+_KNOWN_NON_COMMAND_TOOLS = frozenset({
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "edit_file",
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "code_action",
+    "grep_search",
+    "code_search",
+    "list_dir",
+    "list_directory",
+    "find_by_name",
+    "search_web",
+    "read_url_content",
+    "view_content_chunk",
+    "send_message",
+    "invoke_subagent",
+    "define_subagent",
+    "manage_subagents",
+    "manage_task",
+    "update_focus",
+    "schedule",
+    "skill_search",
+    "moma_search",
+    "call_mcp_tool",
+    "mcp_tool",
+    "list_resources",
+    "read_resource",
+})
+_READ_FILE_TOOL_NAMES = frozenset({"read_file", "view_file"})
+_LIST_DIR_TOOL_NAMES = frozenset({"list_dir", "list_directory"})
+_WRITE_FILE_TOOL_NAMES = frozenset({"write_file", "write_to_file"})
+_CODE_ACTION_TOOL_NAMES = frozenset({
+    "code_action",
+    "write_to_file",
+    "write_file",
+    "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+})
+_MCP_GENERIC_TOOL_NAMES = frozenset({"mcp_tool", "call_mcp_tool"})
+_MCP_TOOL_NAMES = frozenset({
+    "mcp_tool",
+    "call_mcp_tool",
+    "list_resources",
+    "read_resource",
+})
+_SEARCH_CODE_TOOL_NAMES = frozenset({"grep_search", "code_search"})
+_KNOWN_STEP_TYPE_FAMILIES: Mapping[str, str] = {
+    "RUN_COMMAND": "run_command",
+    "COMMAND_STATUS": "run_command",
+    "VIEW_FILE": "read_file",
+    "READ_FILE": "read_file",
+    "LIST_DIRECTORY": "list_dir",
+    "LIST_DIR": "list_dir",
+    "CODE_ACTION": "code_action",
+    "WRITE_TO_FILE": "code_action",
+    "WRITE_FILE": "code_action",
+    "EDIT_FILE": "code_action",
+    "REPLACE_FILE_CONTENT": "code_action",
+    "MULTI_REPLACE_FILE_CONTENT": "code_action",
+    "MCP_TOOL": "mcp_tool",
+    "CALL_MCP_TOOL": "mcp_tool",
+    "GREP_SEARCH": "grep_search",
+    "CODE_SEARCH": "grep_search",
+    "FIND_BY_NAME": "find_by_name",
+    "SEARCH_WEB": "search_web",
+    "READ_URL_CONTENT": "read_url_content",
+    "VIEW_CONTENT_CHUNK": "view_content_chunk",
+    "VIEW_FILE_OUTLINE": "view_file_outline",
+    "VIEW_CODE_ITEM": "view_code_item",
+}
+_KNOWN_BUILTIN_NON_MCP_FAMILIES = frozenset(
+    fam for fam in _KNOWN_STEP_TYPE_FAMILIES.values() if fam != "mcp_tool"
+)
+_UNRESOLVED_TOOL_NAMES = frozenset({"", "generic", "tool", "unknown"})
 
 
 class _HookCall:
@@ -1138,26 +1204,55 @@ class _HookCall:
         return self.end_key or self.start_key or ()
 
 
-def _tool_compat_key(name: str) -> str:
-    tx_mod = _import_sibling("transcript")
-    key_fn = getattr(tx_mod, "tool_compat_key", None)
-    if callable(key_fn):
-        return str(key_fn(name))
-    if not name or name == "unknown":
+def _step_type_compat_key(step_type: str) -> str:
+    """Returns the canonical tool-family key for a known step type, or '' if unknown."""
+    st = step_type.strip().upper()
+    if not st or st in ("GENERIC", "TOOL"):
         return ""
-    if name in ("view_file", "read_file"):
-        return "read_file"
-    if name in _INSPECT_COMMAND_TOOLS:
+    return _KNOWN_STEP_TYPE_FAMILIES.get(st, "")
+
+
+def _tool_compat_key(name: str) -> str:
+    """Returns the canonical tool-alias key for a tool or step-derived name."""
+    raw = name.strip().lower()
+    if not raw or raw in _UNRESOLVED_TOOL_NAMES:
+        return ""
+    if raw in _INSPECT_COMMAND_TOOLS:
         return "run_command"
-    return name
+    if raw in _READ_FILE_TOOL_NAMES:
+        return "read_file"
+    if raw in _LIST_DIR_TOOL_NAMES:
+        return "list_dir"
+    if raw in _SEARCH_CODE_TOOL_NAMES:
+        return "grep_search"
+    if raw in _WRITE_FILE_TOOL_NAMES:
+        return "write_file"
+    if raw in _MCP_GENERIC_TOOL_NAMES:
+        return "mcp_tool"
+    return raw
+
+
+def _mcp_family_compatible(other_raw: str) -> bool:
+    other_key = _tool_compat_key(other_raw)
+    if not other_key or other_raw in _MCP_TOOL_NAMES or other_raw.startswith("mcp_"):
+        return True
+    return (
+        other_key not in _KNOWN_BUILTIN_NON_MCP_FAMILIES
+        and other_raw not in _KNOWN_NON_COMMAND_TOOLS
+        and other_raw not in _INSPECT_COMMAND_TOOLS
+    )
 
 
 def _tool_compat_family(name: str) -> str:
-    tx_mod = _import_sibling("transcript")
-    fam_fn = getattr(tx_mod, "tool_compat_family", None)
-    if callable(fam_fn):
-        return str(fam_fn(name))
-    return _tool_compat_key(name)
+    """Returns the canonical compatibility family key for umbrella bucketing."""
+    tk = _tool_compat_key(name)
+    if not tk:
+        return ""
+    if tk in _CODE_ACTION_TOOL_NAMES:
+        return "code_action"
+    if tk in _MCP_TOOL_NAMES or _mcp_family_compatible(tk):
+        return "mcp_tool"
+    return tk
 
 
 def _compat_bucket_queries(name: str) -> tuple[tuple[str, ...], str]:
@@ -1173,26 +1268,55 @@ def _compat_bucket_queries(name: str) -> tuple[tuple[str, ...], str]:
     return (tk, ""), ""
 
 
+def _tool_names_compatible(
+    a: str, b: str, *, allow_command_aliases: bool = False
+) -> bool:
+    al = a.strip().lower()
+    bl = b.strip().lower()
+    if al == bl:
+        return True
+    if al in _READ_FILE_TOOL_NAMES and bl in _READ_FILE_TOOL_NAMES:
+        return True
+    if al in _LIST_DIR_TOOL_NAMES and bl in _LIST_DIR_TOOL_NAMES:
+        return True
+    if al in _SEARCH_CODE_TOOL_NAMES and bl in _SEARCH_CODE_TOOL_NAMES:
+        return True
+    if al in _WRITE_FILE_TOOL_NAMES and bl in _WRITE_FILE_TOOL_NAMES:
+        return True
+    if (al == "code_action" and bl in _CODE_ACTION_TOOL_NAMES) or (
+        bl == "code_action" and al in _CODE_ACTION_TOOL_NAMES
+    ):
+        return True
+    if (al in _MCP_GENERIC_TOOL_NAMES and _mcp_family_compatible(bl)) or (
+        bl in _MCP_GENERIC_TOOL_NAMES and _mcp_family_compatible(al)
+    ):
+        return True
+    if (
+        allow_command_aliases
+        and al in _INSPECT_COMMAND_TOOLS
+        and bl in _INSPECT_COMMAND_TOOLS
+    ):
+        return True
+    return False
+
+
 def _tools_compatible(a: str, b: str, *, step_type: str = "") -> bool:
-    tx_mod = _import_sibling("transcript")
-    compat_fn = getattr(tx_mod, "tools_compatible", None)
-    if callable(compat_fn):
-        return bool(compat_fn(a, b, step_type=step_type))
+    if step_type and not _step_type_compat_key(step_type):
+        st_l = step_type.strip().lower()
+        if a.strip().lower() == st_l or b.strip().lower() == st_l:
+            return True
     ka = _tool_compat_key(a)
     kb = _tool_compat_key(b)
     if not ka or not kb:
         return True
-    return ka == kb
+    return _tool_names_compatible(a, b, allow_command_aliases=True)
 
 
 def _tx_row_tool_name(attrs: Mapping[str, Any], content: Mapping[str, Any]) -> str:
     s_tool = str(attrs.get("tool_name") or content.get("tool") or "").strip().lower()
     s_step_type = str(attrs.get("step_type") or "").strip().upper()
-    if s_step_type and s_tool == s_step_type.lower():
-        tx_mod = _import_sibling("transcript")
-        step_key_fn = getattr(tx_mod, "step_type_compat_key", None)
-        if callable(step_key_fn) and not step_key_fn(s_step_type):
-            return ""
+    if s_step_type and s_tool == s_step_type.lower() and not _step_type_compat_key(s_step_type):
+        return ""
     return s_tool
 
 
