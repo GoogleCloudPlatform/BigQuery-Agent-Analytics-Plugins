@@ -118,8 +118,6 @@ _EVENT_TYPE_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 _FILTERED_ERROR_RE = re.compile(
     r"(?:(?:error_code|exit_code)=-?[0-9]+ )*\[REDACTED: [0-9]+ bytes\]"
 )
-# metadata_only rows that fit_row_bytes() shrank keep this in their preview.
-_META_MARKER_RE = re.compile(r'"privacy_mode"\s*:\s*"metadata_only"')
 # IO_REPARSE_TAG_MOUNT_POINT (NTFS junction) and IO_REPARSE_TAG_SYMLINK.
 _LINK_REPARSE_TAGS = frozenset({0xA0000003, 0xA000000C})
 _POSIX_TEMP_DIRS = ("/tmp", "/var/tmp", "/usr/tmp")
@@ -4150,7 +4148,7 @@ def _stored_metadata_only(attrs: Mapping[str, Any], error: str | None) -> bool:
 
     fit_row_bytes() may replace oversized attributes with a truncated preview (or
     "{}"), which drops the privacy_mode key; then fall back to error text that
-    metadata_only filtered, or to the key inside that preview.
+    metadata_only filtered, or to the top-level key in that preview.
     """
     if "privacy_mode" in attrs:
         return attrs.get("privacy_mode") == "metadata_only"
@@ -4160,7 +4158,7 @@ def _stored_metadata_only(attrs: Mapping[str, Any], error: str | None) -> bool:
     return (
         attrs.get("truncated") is True
         and isinstance(preview, str)
-        and _META_MARKER_RE.search(preview) is not None
+        and _require("batch_exporter")._preview_top_level_privacy_mode(preview) == "metadata_only"
     )
 
 
