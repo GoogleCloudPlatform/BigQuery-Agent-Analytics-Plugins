@@ -1226,6 +1226,22 @@ def _prior_attempts_accounted_for_cand(
   return saw_prior
 
 
+def _is_timeout_meta(entry: Mapping[str, Any]) -> bool:
+  """Returns True for an ended call that failed without an exit code."""
+  return bool(
+      entry.get("failed") is True
+      and entry.get("exit_code") is None
+      and entry.get("ended_ms") is not None
+  )
+
+
+def _meta_started_ms(entry: Mapping[str, Any]) -> int | None:
+  ended, latency = entry.get("ended_ms"), entry.get("latency_ms")
+  if ended is None or not isinstance(latency, Mapping) or "total_ms" not in latency:
+    return None
+  return _nonneg_int(ended) - _nonneg_int(latency["total_ms"])
+
+
 def _is_prior_stopped_only_meta(entry: Mapping[str, Any], trace_id: str | None) -> bool:
   e_tr, e_end, e_stop = str(entry.get("trace_id") or ""), entry.get("ended_ms"), entry.get("stopped_ms")
   return bool(
@@ -2780,6 +2796,23 @@ def steps_to_rows(
           matched_cand_idx, meta, matched_slot_name = (
               z_override if z_override is not None else max(scored_meta_cands, key=lambda x: x[0])[1:]
           )
+          if _is_timeout_meta(meta) and not any(
+              isinstance(s_n, Mapping)
+              and s_n.get("step_index") == step_idx
+              and step_is_tool_step(s_n)
+              for s_n in steps[cur_step_pos + 1 :]
+          ):
+            # The last line is that of the retry if it is from after its start.
+            floor_l, _ = _created_bounds_ms(step.get("created_at"))
+            for _, *retry in scored_meta_cands:
+              start_r = _meta_started_ms(retry[1])
+              if (
+                  retry[0] > matched_cand_idx
+                  and start_r is not None
+                  and floor_l is not None
+                  and floor_l >= start_r
+              ):
+                matched_cand_idx, meta, matched_slot_name = retry
         elif unconsumed_candidates and has_int_idx:
           z_matched = _match_zero_exit_override_meta(
               step,
@@ -2848,6 +2881,7 @@ def steps_to_rows(
                 s_obj, c_meta, trace_id=t_id, planner_tool_calls=eff_planner_calls,
                 emitted_tool_steps=eff_emitted_tools, used_planner_slots=eff_used_slots,
                 explicit_used_planner_slots=eff_explicit_used_slots,
+                prior_attempts_accounted=True,
             )
             if not c_ok_f:
               return False
@@ -3063,6 +3097,25 @@ def steps_to_rows(
         err_str = f"Command exited with code {exit_code}"
       elif not err_str and is_err:
         err_str = "Tool execution failed"
+      # Lines come in the order of their calls. Once a retry has its line, a
+      # later one without a failure is no proof of an earlier timeout: a row
+      # with it would be newer than the retry's.
+      retry_has_line = bool(
+          meta is not None
+          and matched_cand_idx is not None
+          and _is_timeout_meta(meta)
+          and not (
+              sstatus in ("ERROR", "INVALID") or str(step.get("error") or "")
+          )
+          and extract_tool_exit_code(step, tool_name=tool_name) in (None, 0)
+          and any(
+              str(c.get("span_id") or "") in consumed
+              for c in _step_meta_candidates(
+                  step_tool_meta, step_tool_meta_queue, s_key_step
+              )[matched_cand_idx + 1 :]
+              for consumed in (batch_consumed_spans, reconciled_tool_spans or ())
+          )
+      )
       raw_result = str(step.get("content") or "")
       row_span_id = span_id
       row_latency_ms: dict[str, int] | None = None
@@ -3206,7 +3259,7 @@ def steps_to_rows(
           _do(_record_unhooked_tool_step, step_idx, tool_name)
         else:
           _do(_clear_unhooked_tool_step, step_idx)
-      return row
+      return None if retry_has_line else row
 
     return None
 

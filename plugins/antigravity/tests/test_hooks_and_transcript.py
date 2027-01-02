@@ -82525,7 +82525,7 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
     self.assertFalse(any(r["span_id"] == sp_to_c for r in tcs_c))
 
   def _tool_session(
-      self, tag: str
+      self, tag: str, log: list[tuple[str, dict[str, object]]] | None = None
   ) -> tuple[Callable[..., None], Path, list[str], Path]:
     """Returns (fire, tfile, done, state_dir) for one conversation.
 
@@ -82533,6 +82533,7 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
     conversation; the span that a PreToolUse opens is named `call`. `done` gets
     "<call> <status> <kind> <invocation>" for each TOOL_COMPLETED row, where
     kind is "pending", "override" or "final" and a span no hook opened is "new".
+    `log` gets (call, row) for every row.
     """
     env, tfile, state_dir = self._make_env(tag)
     base = {
@@ -82565,8 +82566,38 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
             kind = "override"
           inv = str(row["invocation_id"]).rsplit(":", 1)[-1]
           done.append(f"{names.get(span, 'new')} {row['status']} {kind} {inv}")
+        if log is not None:
+          log.append((names.get(span, "new"), row))
 
     return fire, tfile, done, state_dir
+
+  @staticmethod
+  def _final_rows(
+      log: list[tuple[str, dict[str, object]]],
+  ) -> list[tuple[str, str, str, int, str, str | None]]:
+    """Returns (call, status, invocation, sec, output, error) per final row.
+
+    `sec` is the row's timestamp in seconds into the conversation, and `output`
+    the last line of its result.
+    """
+    finals = []
+    for call, row in log:
+      if row["event_type"] != "TOOL_COMPLETED" or json.loads(
+          str(row["attributes"])
+      ).get("transcript_pending"):
+        continue
+      stamp = datetime.fromisoformat(
+          str(row["timestamp"]).replace("Z", "+00:00")
+      )
+      finals.append((
+          call,
+          str(row["status"]),
+          str(row["invocation_id"]).rsplit(":", 1)[-1],
+          int(stamp.timestamp()) - 1700000000,
+          str(json.loads(str(row["content"]))["result"]).strip().split("\n")[-1],
+          row["error_message"],
+      ))
+    return finals
 
   @staticmethod
   def _command_step(
@@ -82805,18 +82836,20 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
           ["c1 OK final inv-1", "c1 ERROR override inv-1", "n1 OK pending inv-2"],
       )
 
-    # A step or a hook of a newer call still opens the next turn.
-    for name, execution, steps in (
-        ("step written after the call", "e1", [self._command_step(20, "two")]),
-        ("other execution", "e2", [self._command_step(10, "two")]),
-        ("other call id", "e1", [self._command_step(20, "two", call_id="cz")]),
+    # Only another execution or call opens the next turn, however late the step.
+    own, new = "c1 ERROR final inv-1", "new OK final inv-2"
+    for name, execution, steps, expected in (
+        ("step written after the call", "e1", [self._command_step(20, "two")], own),
+        ("other execution", "e2", [self._command_step(10, "two")], new),
+        ("other call id", "e1", [self._command_step(20, "two", call_id="cz")], new),
         (
             "new prompt before the step",
             "e1",
             [{**prompt, "content": "y"}, self._command_step(20, "two")],
+            own,
         ),
     ):
-      with self.subTest("still a new turn", by=name):
+      with self.subTest("turn of a later step", by=name):
         fire, tfile, done, _ = stopped(
             f"p315_2_new_{name}".replace(" ", "_"), "ca", "timeout"
         )
@@ -82831,7 +82864,7 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
             error="",
             result="Command exited with code 0.\ntwo",
         )
-        self.assertEqual(done, ["new OK final inv-2"])
+        self.assertEqual(done, [expected])
 
   def test_transcript_rewrite_does_not_give_a_retry_the_earlier_result(
       self,
@@ -82901,6 +82934,368 @@ class TestProvisionalToolRowLeftovers(unittest.TestCase):
         fire("Stop", 43, executionId="e1")
         status = "OK" if second == "ok" else "ERROR"
         self.assertEqual(done[1:], [f"c2 {status} final inv-1"])
+
+  def test_retry_and_timeout_rows_have_their_own_step(self) -> None:
+    """The final rows of a timed-out call and its retry are not swapped."""
+    log = "building...\n" * 14
+    step = self._command_step
+    timed_out = "Command timed out"
+    # (end of c1, start of c2, its end): at once, after 30 s.
+    soon, late = (10.2, 10.5, 10.8), (10.4, 40.5, 41.8)
+    for name, times, before, after, result, expected in (
+        (
+            "exit code after the output",
+            soon,
+            [step(10, "success")],
+            [],
+            "success\nCommand exited with code 0.",
+            [("c2", "OK", "inv-1", 10, "Command exited with code 0.", None)],
+        ),
+        (
+            "equal output",
+            (40.2, 40.5, 41.3),
+            [step(10, "ok")],
+            [step(41, "ok")],
+            step(41, "ok")["content"],
+            [
+                ("c1", "ERROR", "inv-1", 10, "ok", timed_out),
+                ("c2", "OK", "inv-1", 41, "ok", None),
+            ],
+        ),
+        (
+            # The first step could be either's. The retry has one row, with its
+            # own output, and no later row of the timeout replaces it.
+            "output starts the same",
+            (10.2, 10.5, 11.3),
+            [step(10, log + "still waiting")],
+            [step(11, log)],
+            step(11, log)["content"],
+            [("c2", "OK", "inv-1", 10, "building...", None)],
+        ),
+        (
+            "scrubbed failed retry",
+            late,
+            [step(10, "first"), step(41, "second", code=3)],
+            [],
+            "",
+            [
+                ("c1", "ERROR", "inv-1", 10, "first", timed_out),
+                ("c2", "ERROR", "inv-1", 41, "second", "second"),
+            ],
+        ),
+        (
+            "only the step of a scrubbed failed retry",
+            late,
+            [step(41, "second", code=3)],
+            [],
+            "",
+            [("c2", "ERROR", "inv-1", 41, "second", "second")],
+        ),
+        (
+            "that step only after its hook",
+            late,
+            [],
+            [step(41, "second", code=3)],
+            "",
+            [("c2", "ERROR", "inv-1", 41, "second", "second")],
+        ),
+        (
+            # The hook's copy does not tell that the retry failed.
+            "failed retry without an exit code in its hook",
+            late,
+            [step(41, "second", code=3)],
+            [],
+            "second",
+            [("c2", "ERROR", "inv-1", 41, "second", "second")],
+        ),
+        (
+            "failed retry in the same second",
+            soon,
+            [step(10, "first"), step(10, "second", code=3)],
+            [],
+            "second\nCommand exited with code 3.",
+            [
+                ("c1", "ERROR", "inv-1", 10, "first", timed_out),
+                ("c2", "ERROR", "inv-1", 10, "Command exited with code 3.", "second"),
+            ],
+        ),
+    ):
+      for id1, id2 in (("ca", "cb"), ("ca", "ca"), ("", "")):
+        with self.subTest(name, ids=(id1, id2)):
+          rows: list[tuple[str, dict[str, object]]] = []
+          tag = f"p315_4_{name}_{id1}_{id2}".replace(" ", "_")
+          fire, tfile, _, _ = self._tool_session(tag, rows)
+          call1 = {"stepIdx": 2, "toolCall": self._command_call(id1)}
+          call2 = {"stepIdx": 2, "toolCall": self._command_call(id2)}
+          fire("PreInvocation", 9, lastUserInput="x")
+          fire("PreToolUse", 10, "c1", **call1)
+          fire("PostToolUse", times[0], error=timed_out, result="", **call1)
+          fire("PreToolUse", times[1], "c2", **call2)
+          self._append(tfile, *before)
+          fire("PostToolUse", times[2], error="", result=result, **call2)
+          self._append(tfile, *after)
+          fire("Stop", 43)
+          self.assertEqual(self._final_rows(rows), expected)
+
+    # In one second and with nothing from the hook, a failed retry is still not
+    # recorded as OK with the output of the timed-out call.
+    for flushed, step_id in itertools.product(("before", "after"), ("ca", "")):
+      with self.subTest("scrubbed, same second", flushed=flushed, step_id=step_id):
+        rows = []
+        fire, tfile, _, _ = self._tool_session(
+            f"p315_4_silent_{flushed}_{step_id}", rows
+        )
+        call = {"stepIdx": 2, "toolCall": self._command_call("ca")}
+        steps = (
+            step(10, "first", call_id=step_id),
+            step(10, "second", code=3, call_id=step_id),
+        )
+        fire("PreInvocation", 9, lastUserInput="x")
+        fire("PreToolUse", 10, "c1", **call)
+        fire("PostToolUse", 10.2, error=timed_out, result="", **call)
+        fire("PreToolUse", 10.5, "c2", **call)
+        if flushed == "before":
+          self._append(tfile, *steps)
+        fire("PostToolUse", 10.8, error="", result="", **call)
+        if flushed == "after":
+          self._append(tfile, *steps)
+        fire("Stop", 43)
+        finals = self._final_rows(rows)
+        self.assertNotIn(("c2", "OK"), [final[:2] for final in finals])
+        self.assertEqual(finals[-1][1:5], ("ERROR", "inv-1", 10, "second"))
+
+  def test_late_step_of_stopped_call_stays_in_its_turn(self) -> None:
+    """A hook that names the stopped execution never opens another turn."""
+    prompt = {
+        "step_index": 0,
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2023-11-14T22:13:29Z",
+        "content": "x",
+    }
+    following = {
+        **prompt,
+        "step_index": 4,
+        "created_at": "2023-11-14T22:13:40Z",
+        "content": "y",
+    }
+    timeout = {"error": "Command timed out", "result": ""}
+    scrubbed = {"error": "", "result": ""}
+    for name, sec, tail, in_next_hook in (
+        ("step alone", 10, ["step"], False),
+        ("written after the call", 11, ["step"], False),
+        ("without a time", None, ["step"], False),
+        ("then the next prompt", 10, ["step", "next"], True),
+        ("written later, then the next prompt", 11, ["step", "next"], True),
+        ("after the next prompt", 10, ["next", "step"], False),
+        ("in a new file", 10, ["first", "step"], False),
+    ):
+      for step_id, numbered, again in (
+          ("ca", True, timeout),
+          ("", True, timeout),
+          ("ca", False, timeout),
+          ("", False, timeout),
+          ("ca", True, scrubbed),
+          ("", False, scrubbed),
+      ):
+        with self.subTest(
+            name, step_id=step_id, numbered=numbered, again=again["error"]
+        ):
+          rows: list[tuple[str, dict[str, object]]] = []
+          fire, tfile, done, _ = self._tool_session(
+              f"p315_5_{name}_{step_id}_{numbered}_{len(again['error'])}".replace(
+                  " ", "_"
+              ).replace(",", ""),
+              rows,
+          )
+          call = {"toolCall": self._command_call("ca"), "executionId": "e1"}
+          first = {**call, "stepIdx": 2} if numbered else call
+          self._append(tfile, prompt)
+          fire("PreInvocation", 9, lastUserInput="x", executionId="e1")
+          fire("PreToolUse", 10, "c1", **first)
+          fire("PostToolUse", 10.4, **first, **timeout)
+          fire("Stop", 10.5, executionId="e1")
+          late = self._command_step(sec or 10, "fine", call_id=step_id)
+          if sec is None:
+            del late["created_at"]
+          target = tfile.with_suffix(".new") if "first" in tail else tfile
+          steps = {"first": prompt, "next": following, "step": late}
+          self._append(target, *(steps[key] for key in tail))
+          if target != tfile:
+            os.replace(target, tfile)
+          fire("PostToolUse", 20.5, stepIdx=2, **call, **again)
+          own = "c1 ERROR final inv-1"
+          self.assertEqual(done[1:], [] if in_next_hook else [own])
+          new = {"toolCall": self._command_call("cn"), "executionId": "e2"}
+          fire("PreInvocation", 21, lastUserInput="y", executionId="e2")
+          fire("PreToolUse", 21.1, "n1", stepIdx=5, **new)
+          fire("PostToolUse", 21.2, stepIdx=5, **new, error="", result="fine")
+          self.assertEqual(
+              done, ["c1 ERROR pending inv-1", own, "n1 OK pending inv-2"]
+          )
+          (final,) = self._final_rows(rows)
+          self.assertEqual(final[4], "fine")
+          if sec is not None:
+            self.assertEqual(final[3], sec)
+          if numbered or again is timeout:
+            self.assertEqual(final[5], "Command timed out")
+          if in_next_hook:
+            # The next turn keeps its prompt.
+            self.assertEqual(
+                [
+                    str(row["invocation_id"]).rsplit(":", 1)[-1]
+                    for _, row in rows
+                    if row["event_type"] == "USER_MESSAGE_RECEIVED"
+                    and json.loads(str(row["content"]))["text_summary"] == "y"
+                ],
+                ["inv-2"],
+            )
+
+    with self.subTest("no hook has a stepIdx"):
+      fire, tfile, done, _ = self._tool_session("p315_5_no_index")
+      call = {"toolCall": self._command_call("ca"), "executionId": "e1"}
+      self._append(tfile, prompt)
+      fire("PreInvocation", 9, lastUserInput="x", executionId="e1")
+      fire("PreToolUse", 10, "c1", **call)
+      fire("PostToolUse", 10.4, **call, **timeout)
+      fire("Stop", 10.5, executionId="e1")
+      self._append(tfile, following, self._command_step(10, "fine", call_id="ca"))
+      fire("PostToolUse", 20.5, **call, **timeout)
+      fire("PreInvocation", 21, lastUserInput="y", executionId="e2")
+      self.assertEqual({entry.rsplit(" ", 1)[-1] for entry in done}, {"inv-1"})
+      self.assertEqual(len(done), 2)
+
+    for step_ids in (("ca", "cb"), ("", "")):
+      with self.subTest("timeout and retry", step_ids=step_ids):
+        rows = []
+        fire, tfile, done, _ = self._tool_session(
+            f"p315_5_retry_{step_ids[0]}", rows
+        )
+        call1 = {"stepIdx": 2, "toolCall": self._command_call("ca")}
+        call2 = {"stepIdx": 2, "toolCall": self._command_call("cb")}
+        self._append(tfile, prompt)
+        fire("PreInvocation", 9, lastUserInput="x", executionId="e1")
+        fire("PreToolUse", 10, "c1", executionId="e1", **call1)
+        fire("PostToolUse", 10.4, executionId="e1", **call1, **timeout)
+        fire("PreToolUse", 12.5, "c2", executionId="e1", **call2)
+        fire("PostToolUse", 13.5, executionId="e1", **call2, **scrubbed)
+        fire("Stop", 13.6, executionId="e1")
+        self._append(
+            tfile,
+            self._command_step(10, "first", call_id=step_ids[0]),
+            self._command_step(13, "second", call_id=step_ids[1]),
+        )
+        fire("PostToolUse", 14.5, executionId="e1", **call2, **scrubbed)
+        self.assertEqual(
+            self._final_rows(rows),
+            [
+                ("c1", "ERROR", "inv-1", 10, "first", "Command timed out"),
+                ("c2", "OK", "inv-1", 13, "second", None),
+            ],
+        )
+        fire("PreInvocation", 21, lastUserInput="y", executionId="e2")
+        new = {"toolCall": self._command_call("cn"), "executionId": "e2"}
+        fire("PreToolUse", 21.1, "n1", stepIdx=5, **new)
+        fire("PostToolUse", 21.2, stepIdx=5, **new, error="", result="fine")
+        self.assertEqual(done[-1], "n1 OK pending inv-2")
+
+  def test_transcript_rewrite_keeps_each_line_with_its_call(self) -> None:
+    """A retry gets its own line from a transcript that is read again."""
+    planner = {
+        "step_index": 1,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2023-11-14T22:13:29Z",
+        "content": "run it twice",
+        "tool_calls": [self._command_call("ca"), self._command_call("cb")],
+    }
+    padding = {
+        "step_index": 0,
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2023-11-14T22:13:29Z",
+        "content": "x" * 900,
+    }
+    late, same_second = (40.5, 41.8, 41), (10.5, 10.9, 10)
+    for how, numbered, reworded, (start, end, sec), code in itertools.product(
+        ("replace", "shrink", "switch"),
+        (True, False),
+        (True, False),
+        (late, same_second),
+        (0, 3),
+    ):
+      for id2, plan in (("cb", [planner]), ("cb", []), ("ca", [])):
+        with self.subTest(
+            how=how, numbered=numbered, reworded=reworded, retry_sec=sec,
+            code=code, id2=id2, planned=bool(plan),
+        ):
+          rows: list[tuple[str, dict[str, object]]] = []
+          fire, tfile, _, _ = self._tool_session(
+              f"p315_6_{how}_{numbered}_{reworded}_{sec}_{code}_{id2}_{len(plan)}",
+              rows,
+          )
+          old = self._command_step(10, "old fail", code=1)
+          new = self._command_step(sec, "new", code=code)
+          call1 = {"stepIdx": 2, "toolCall": self._command_call("ca")}
+          call2 = {"toolCall": self._command_call(id2), "executionId": "e1"}
+          fire("PreInvocation", 9, lastUserInput="x", executionId="e1")
+          self._append(tfile, padding, *plan)
+          fire("PreToolUse", 10, "c1", executionId="e1", **call1)
+          self._append(tfile, old)
+          fire("PostToolUse", 10.1, executionId="e1", error="", result="", **call1)
+          fire(
+              "PreToolUse", start, "c2", **call2, **({"stepIdx": 2} if numbered else {})
+          )
+          if reworded:
+            old = self._command_step(10, "old fail [compacted]", code=1)
+          target = tfile if how == "shrink" else tfile.with_suffix(".new")
+          target.write_text("", encoding="utf-8")
+          self._append(target, *plan, old, new)
+          if how == "replace":
+            os.replace(target, tfile)
+          elif how == "switch":
+            call2["transcriptPath"] = str(target)
+          fire("PostToolUse", end, stepIdx=2, error="", result="", **call2)
+          fire("Stop", 43, executionId="e1", transcriptPath=call2.get(
+              "transcriptPath", str(tfile)
+          ))
+          self.assertEqual(
+              self._final_rows(rows),
+              [
+                  ("c1", "ERROR", "inv-1", 10, "old fail", "old fail"),
+                  (
+                      "c2",
+                      "ERROR" if code else "OK",
+                      "inv-1",
+                      sec,
+                      "new",
+                      "new" if code else None,
+                  ),
+              ],
+          )
+
+    with self.subTest("the retry's line is not there yet"):
+      rows = []
+      fire, tfile, _, _ = self._tool_session("p315_6_early", rows)
+      call1 = {"stepIdx": 2, "toolCall": self._command_call("ca")}
+      call2 = {"stepIdx": 2, "toolCall": self._command_call("cb")}
+      fire("PreInvocation", 9, lastUserInput="x")
+      self._append(tfile, padding, self._command_step(10, "old fail", code=1))
+      fire("PreToolUse", 10, "c1", **call1)
+      fire("PostToolUse", 10.1, error="", result="", **call1)
+      fire("PreToolUse", 40.5, "c2", **call2)
+      tfile.write_text("", encoding="utf-8")
+      self._append(tfile, self._command_step(10, "old fail, edited", code=1))
+      fire("PostToolUse", 41.8, error="", result="", **call2)
+      self._append(tfile, self._command_step(41, "new"))
+      fire("Stop", 43)
+      self.assertEqual(
+          self._final_rows(rows),
+          [
+              ("c1", "ERROR", "inv-1", 10, "old fail", "old fail"),
+              ("c2", "OK", "inv-1", 41, "new", None),
+          ],
+      )
 
 
 if __name__ == "__main__":

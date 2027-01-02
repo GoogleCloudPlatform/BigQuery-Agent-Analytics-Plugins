@@ -2717,7 +2717,7 @@ _CMD_RESULT_PREFIX_RE = re.compile(
 )
 
 _TRUNCATED_MARK_RE = re.compile(
-    r"\s*(?:\.\.\.)?\s*\[truncated\]\s*$", re.IGNORECASE
+    r"\s*(?:\.\.\.)?\s*(?:\[truncated\])?\s*$", re.IGNORECASE
 )
 
 
@@ -2737,15 +2737,12 @@ def _strip_cmd_result_prefix(text: str) -> str:
 def _hook_output_differs(hook_text: str, step_text: str) -> bool:
   """Returns True when a hook's output is not that of a transcript step.
 
-  Takes both without their command headers. The hook's copy may be cut short,
-  the step's only when it is marked so.
+  Either copy may be cut short or have an exit code line added, so they differ
+  only if neither holds the other.
   """
-  hook_text = _TRUNCATED_MARK_RE.sub("", hook_text)
-  step_text, step_cut = _TRUNCATED_MARK_RE.subn("", step_text)
-  return not (
-      step_text.startswith(hook_text)
-      or (step_cut > 0 and hook_text.startswith(step_text))
-  )
+  hook_text = " ".join(_TRUNCATED_MARK_RE.sub("", hook_text).split())
+  step_text = " ".join(_TRUNCATED_MARK_RE.sub("", step_text).split())
+  return hook_text not in step_text and step_text not in hook_text
 
 
 def _exit_code_contradicts_step(
@@ -3637,23 +3634,18 @@ def _peek_new_unread_tool_step(
   return False
 
 
-def _unread_since_stopped_call(
+def _unread_before_next_prompt(
     state: Mapping[str, Any],
     transcript_path: str,
-    step_idx: int,
-    call_meta: Mapping[str, Any],
+    step_idx: int | None,
     *,
     undrained_user_hash: str,
     transcript_mod: Any,
-) -> str:
-  """Returns what the unread steps mean for a repeated hook of a stopped call.
+) -> list[Mapping[str, Any]] | None:
+  """Returns the unread steps of a stopped turn if the next prompt is there too.
 
-  "step" if the call's own step is there, which the transcript may show only
-  after its turn's Stop. It is the only one at `step_idx`, fits the call and was
-  created before the call ended.
-  "prompt" if a new prompt is there and no later step at `step_idx`. The new
-  turn has to read it, with the call's own step if that is unread too.
-  "" if the hook may be that of a newer call.
+  Returns None without an unread new prompt, for a transcript that starts over,
+  and if a tool line follows the prompt at `step_idx`, or anywhere without one.
   """
   offset = int(state.get("transcript_offset") or 0)
   inode = int(state.get("transcript_inode") or 0)
@@ -3665,56 +3657,41 @@ def _unread_since_stopped_call(
         or (inode > 0 and st_info.st_ino != inode)
         or st_info.st_size < offset
     ):
-      return ""
+      return None
     unread, _, _ = transcript_mod.iter_transcript_steps(
         Path(transcript_path),
         offset=offset,
         prev_inode=(inode or None) if offset else None,
     )
   except Exception:
-    return ""
-  own_steps: list[Mapping[str, Any]] = []
+    return None
+  before: list[Mapping[str, Any]] = []
   new_prompt = False
   for step in unread:
     if not isinstance(step, Mapping):
+      continue
+    if new_prompt:
+      if step_idx in (
+          None, step.get("step_index")
+      ) and transcript_mod.step_is_tool_step(step):
+        return None
       continue
     if str(step.get("type") or "").upper() == "USER_INPUT":
       text = transcript_mod.extract_user_request_text(
           str(step.get("content") or "")
       )
       if (
-          not own_steps
-          and undrained_user_hash
-          and text
-          and transcript_mod.user_input_hash(text) == undrained_user_hash
+          before
+          or not undrained_user_hash
+          or not text
+          or transcript_mod.user_input_hash(text) != undrained_user_hash
       ):
-        # The stopped turn's own prompt, which is not read yet either.
-        undrained_user_hash = ""
-      else:
         new_prompt = True
-    elif _is_tool_line_at(step, step_idx, transcript_mod):
-      if new_prompt or own_steps:
-        return ""
-      own_steps.append(step)
-  if own_steps:
-    ended_ms = _safe_nonneg_int(call_meta.get("ended_ms"))
-    created_ms, _ = transcript_mod._created_bounds_ms(
-        own_steps[0].get("created_at")
-    )
-    if (
-        created_ms is None
-        or created_ms > ended_ms
-        or not transcript_mod.step_matches_tool_meta(
-            own_steps[0],
-            call_meta,
-            trace_id=str(call_meta.get("trace_id") or ""),
-            allow_zero_exit_override=True,
-        )[0]
-    ):
-      return ""
-  if new_prompt:
-    return "prompt"
-  return "step" if own_steps else ""
+        continue
+      # The stopped turn's own prompt, which is not read yet either.
+      undrained_user_hash = ""
+    before.append(step)
+  return before if new_prompt else None
 
 
 def _step_meta_spans(
@@ -3750,23 +3727,35 @@ def _split_after_known_line(
     steps: list[dict[str, Any]],
     step_idx: int,
     last_line_sig: str,
+    open_calls: int,
+    started_ms: int,
     *,
     transcript_mod: Any,
     privacy_mode: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
   """Splits a transcript read again after the last tool line known at a step.
 
-  `last_line_sig` is the signature of that line. If no line has it, all of the
-  steps count as new.
+  `last_line_sig` is the signature of that line. If the rewrite changed it, the
+  last lines at the step are new, one for each of the `open_calls` without one.
+  The newest of these started at `started_ms`, so no older line is its own.
   """
-  for pos, step in enumerate(steps):
-    if _is_tool_line_at(
-        step, step_idx, transcript_mod
-    ) and transcript_mod._tool_sig_matches(
-        step, last_line_sig, privacy_mode=privacy_mode
+  lines = [
+      pos
+      for pos, step in enumerate(steps)
+      if _is_tool_line_at(step, step_idx, transcript_mod)
+  ]
+  for pos in lines:
+    if transcript_mod._tool_sig_matches(
+        steps[pos], last_line_sig, privacy_mode=privacy_mode
     ):
       return steps[: pos + 1], steps[pos + 1 :]
-  return [], steps
+  older = 0
+  for pos in lines:
+    _, ceil_ms = transcript_mod._created_bounds_ms(steps[pos].get("created_at"))
+    older += ceil_ms is not None and ceil_ms < started_ms
+  known = lines[: max(0, len(lines) - open_calls, older - open_calls + 1)]
+  split = known[-1] + 1 if known else 0
+  return steps[:split], steps[split:]
 
 
 def _extract_bounds_map(
@@ -10498,34 +10487,64 @@ def handle_hook(
           )
       )
 
+      lst_dirty = False
       if new_step_unread:
-        # The hook names the stopped execution, so it may still be of its call.
-        unread = ""
         if (
-            matched_meta is not None
-            and matched_meta_step is not None
-            and str(matched_meta.get("exec_fp") or "") == pt_exec_fp_open
+            str(matched_meta.get("exec_fp") or "") != pt_exec_fp_open
+            if matched_meta is not None
+            else not lst.get("has_x")
         ):
-          unread = _unread_since_stopped_call(
+          return False
+        # The hook names the stopped execution, so the call's step is one of the
+        # stopped turn, however late the transcript shows it.
+        if matched_meta is None or _meta_entry_is_unreconciled(
+            matched_meta, reconciled_tool_spans
+        ):
+          call_step = step_idx if has_step_idx else matched_meta_step
+          before_prompt = _unread_before_next_prompt(
               st,
               transcript_path,
-              matched_meta_step,
-              matched_meta,
+              call_step,
               undrained_user_hash=undrained_lst_uh,
               transcript_mod=transcript_mod,
           )
-        if unread == "step" and _meta_entry_is_unreconciled(
-            matched_meta, reconciled_tool_spans
-        ):
-          stopped_call.update(
-              step=matched_meta_step,
-              meta=matched_meta,
-              repeat=already_failed or not hook_failed,
-          )
-        if unread != "prompt":
-          return False
+          repeat = already_failed or not hook_failed
+          if matched_meta is None and call_step is not None:
+            # Only this hook gives the call's step.
+            repeat = not hook_failed
+            matched_meta = {
+                "tool_name": str(matched_tl.get("n") or tool_name),
+                "tool_call_id": tool_call_id,
+                "span_id": str(matched_tl.get("sp") or ""),
+                "trace_id": lst_trace,
+                "exec_fp": pt_exec_fp_open,
+                "ended_ms": now_ms,
+                "failed": already_failed,
+                "opened": bool(matched_tl.get("h")),
+            }
+            if matched_tl.get("ec") is not None:
+              matched_meta["exit_code"] = matched_tl["ec"]
+            if hook_error and cfg.privacy_mode == "full":
+              matched_meta["hook_error"] = state_mod.sanitize_mod.redact_text(
+                  hook_error
+              )[:256]
+            matched_metas.append(matched_meta)
+            if str(call_step) in step_tool_meta:
+              step_tool_meta_queue.setdefault(str(call_step), []).append(
+                  matched_meta
+              )
+            else:
+              step_tool_meta[str(call_step)] = matched_meta
+          if before_prompt is None:
+            stopped_call.update(
+                step=call_step, meta=matched_meta, repeat=repeat
+            )
+            return False
+          if any(map(transcript_mod.step_is_tool_step, before_prompt)):
+            # The next turn reads the prompt, and these steps for the stopped one.
+            lst = {**lst, "df": True}
+            lst_dirty = True
 
-      lst_dirty = False
       if matched_tl is not None and tool_call_id and not matched_tl.get("id"):
         matched_tl["id"] = tool_call_id
         lst_dirty = True
@@ -12720,7 +12739,7 @@ def handle_hook(
       )
       if stopped_call:
         step_idx = stopped_call["step"]
-        has_step_idx = True
+        has_step_idx = step_idx is not None
       hook_error = str(payload.get("error") or "")
       hook_result = str(payload.get("result") or "")
 
@@ -12857,20 +12876,22 @@ def handle_hook(
       # known at the step of an open call stays: it tells that call's line from
       # the lines of earlier attempts, which are read again as well.
       own_step_key = str(step_idx) if has_step_idx else ""
-      keep_own_step = isinstance(span_entry, Mapping) and (
-          _meta_entry_is_unreconciled(
-              _find_existing_step_meta(
-                  step_tool_meta,
-                  step_tool_meta_queue,
-                  own_step_key,
-                  tool_span=tool_span,
-                  tool_call_id=tool_call_id,
-                  allow_span_match=True,
-                  trace_id=call_trace_id,
-                  exec_fp=pt_exec_fp,
-              ),
-              reconciled_tool_spans,
-          )
+      own_step_meta = stopped_call.get("meta") or _find_existing_step_meta(
+          step_tool_meta,
+          step_tool_meta_queue,
+          own_step_key,
+          tool_span=tool_span,
+          tool_call_id=tool_call_id,
+          allow_span_match=True,
+          trace_id=call_trace_id,
+          exec_fp=pt_exec_fp,
+      )
+      # Without an entry, this hook is the first to give the call's step.
+      keep_own_step = bool(
+          stopped_call.get("meta") or isinstance(span_entry, Mapping)
+      ) and (
+          own_step_meta is None
+          or _meta_entry_is_unreconciled(own_step_meta, reconciled_tool_spans)
       )
       kept_meta = step_tool_meta.get(own_step_key)
       kept_queue = step_tool_meta_queue.get(own_step_key)
@@ -12921,6 +12942,14 @@ def handle_hook(
               new_steps,
               step_idx,
               kept_line_sig,
+              (own_step_meta is None)
+              + sum(
+                  _meta_entry_is_unreconciled(call, reconciled_tool_spans)
+                  for call in transcript_mod._step_meta_candidates(
+                      step_tool_meta, step_tool_meta_queue, own_step_key
+                  )
+              ),
+              _safe_nonneg_int((span_entry or {}).get("started_ms")),
               transcript_mod=transcript_mod,
               privacy_mode=cfg.privacy_mode,
           )
@@ -13145,7 +13174,7 @@ def handle_hook(
               completed_spans.pop(comp_key_stored, None)
               comp_key_stored = None
           break
-      if stopped_call:
+      if stopped_call.get("meta") is not None:
         existing_pt_meta = stopped_call["meta"]
       same_call = existing_pt_meta is not None
       prev_meta_failed = bool(
@@ -13475,6 +13504,14 @@ def handle_hook(
             meta_entry["reused_step"] = True
           if isinstance(span_entry, Mapping):
             meta_entry["opened"] = True
+            if not any(
+                _meta_entry_is_unreconciled(call, reconciled_tool_spans)
+                for call in transcript_mod._step_meta_candidates(
+                    step_tool_meta, step_tool_meta_queue, s_key_pt
+                )
+            ):
+              # The earlier attempts have their lines: a new one is this call's.
+              meta_entry["prior_tx_caught_up"] = True
           step_tool_meta[s_key_pt] = meta_entry
 
         if tool_span:
@@ -14502,6 +14539,31 @@ def handle_hook(
             else:
               unended_older_pt.append(old_c)
 
+          has_hook_signal = (
+              bool(hook_result)
+              or bool(hook_error)
+              or hook_exit_code is not None
+          )
+          own_started_ms = (
+              _safe_nonneg_int(span_entry.get("started_ms"))
+              if isinstance(span_entry, Mapping)
+              else 0
+          )
+
+          def _only_line_of_retry(
+              cand_pos: int, old_c: Mapping[str, Any]
+          ) -> bool:
+            """Returns True for a last line from after `old_c` and this start."""
+            floor_ms, _ = transcript_mod._created_bounds_ms(
+                new_steps[cand_pos].get("created_at")
+            )
+            return (
+                cand_pos == cand_positions[-1]
+                and floor_ms is not None
+                and floor_ms >= own_started_ms
+                and floor_ms > _safe_nonneg_int(old_c.get("ended_ms"))
+            )
+
           reserved_for_older: set[int] = set()
           soft_reserved_for_unended: set[int] = set()
           # Steps that an attempt which timed out may have written.
@@ -14523,11 +14585,17 @@ def handle_hook(
               old_failed = (
                   raw_old_failed if isinstance(raw_old_failed, bool) else None
               )
+              old_timed_out = old_ended and old_failed is True and old_ec is None
+              if old_timed_out and (hook_failed_pt or not has_hook_signal):
+                # A failed line may just as well be this call's: Pass 1.5 gives
+                # the timeout the first line instead.
+                continue
               old_tool_r = str(old_c.get("tool_name") or "") or tool_name
               for cand_pos in cand_positions:
                 if (
                     cand_pos in reserved_for_older
                     or cand_pos in soft_reserved_for_unended
+                    or (old_timed_out and _only_line_of_retry(cand_pos, old_c))
                 ):
                   continue
                 cand_step_r = new_steps[cand_pos]
@@ -14596,8 +14664,9 @@ def handle_hook(
                   break
 
           # Pass 1.5: allow unclaimed command timeouts (failed=True, exit_code=None)
-          # to soft-reserve their earliest matching zero-exit step across all
-          # cand_positions before Pass 2 scores matching_cands.
+          # to reserve their earliest matching step across all cand_positions
+          # before Pass 2 scores matching_cands. A zero-exit step is only
+          # soft-reserved.
           for old_c in (*ended_older_pt, *unended_older_pt):
             if id(old_c) in claimed_older_ids:
               continue
@@ -14626,6 +14695,7 @@ def handle_hook(
               if (
                   cand_pos in reserved_for_older
                   or cand_pos in soft_reserved_for_unended
+                  or _only_line_of_retry(cand_pos, old_c)
               ):
                 continue
               cand_step_s = new_steps[cand_pos]
@@ -14647,8 +14717,6 @@ def handle_hook(
                   or bool(cand_err_s)
                   or (cand_ec_s is not None and cand_ec_s != 0)
               )
-              if cand_failed_s or (cand_ec_s is not None and cand_ec_s != 0):
-                continue
               c_planner_s, c_emitted_s, c_used_s, c_exp_s = cand_batch_states[
                   cand_pos
               ]
@@ -14688,7 +14756,10 @@ def handle_hook(
                       allow_zero_exit_override=True,
                   )
               if old_soft_ok:
-                soft_reserved_for_unended.add(cand_pos)
+                if cand_failed_s:
+                  reserved_for_older.add(cand_pos)
+                else:
+                  soft_reserved_for_unended.add(cand_pos)
                 old_end_s = old_c.get("ended_ms")
                 if isinstance(old_end_s, int) and not isinstance(old_end_s, bool):
                   f_to_s, _ = transcript_mod._created_bounds_ms(cand_step_s.get("created_at"))
@@ -14794,18 +14865,8 @@ def handle_hook(
                   for old_c in older_unrec_pt
               )
           )
-          has_hook_signal = (
-              bool(hook_result)
-              or bool(hook_error)
-              or hook_exit_code is not None
-          )
           norm_hook_result = _strip_cmd_result_prefix(hook_result)
-          own_started_ms = (
-              _safe_nonneg_int(span_entry.get("started_ms"))
-              if isinstance(span_entry, Mapping)
-              else 0
-          )
-          # Those of them that are not this call's.
+          # Those of them that are not this call's, unless others are left.
           timed_out_attempt_steps: set[int] = set()
           scored_cands: list[
               tuple[tuple[int, int, int, int, int, int], tuple[int, int, str]]
@@ -14872,19 +14933,17 @@ def handle_hook(
                 cand_step.get("created_at")
             )
             if cand_pos in timeout_reserved_steps and (
+                # Written before this call started, whatever it says.
+                (cand_ceil is not None and cand_ceil < own_started_ms)
+                # The hook tells nothing, and a line follows for this call.
+                or (not has_hook_signal and cand_pos != cand_positions[-1])
+            ):
+              continue
+            if cand_pos in timeout_reserved_steps and (
                 outcome_score < 0
                 or (
-                    text_score < 2
-                    and (
-                        # Written before this call started.
-                        (cand_ceil is not None and cand_ceil < own_started_ms)
-                        or (
-                            bool(norm_hook_result and cand_content.strip())
-                            and _hook_output_differs(
-                                norm_hook_result, norm_cand_content
-                            )
-                        )
-                    )
+                    bool(norm_hook_result and cand_content.strip())
+                    and _hook_output_differs(norm_hook_result, norm_cand_content)
                 )
             ):
               timed_out_attempt_steps.add(cand_pos)
