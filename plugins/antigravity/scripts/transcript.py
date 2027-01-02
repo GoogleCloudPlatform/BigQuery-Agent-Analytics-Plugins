@@ -1226,6 +1226,15 @@ def _prior_attempts_accounted_for_cand(
   return saw_prior
 
 
+def _is_prior_stopped_only_meta(entry: Mapping[str, Any], trace_id: str | None) -> bool:
+  e_tr, e_end, e_stop = str(entry.get("trace_id") or ""), entry.get("ended_ms"), entry.get("stopped_ms")
+  return bool(
+      not (isinstance(e_end, int) and not isinstance(e_end, bool))
+      and isinstance(e_stop, int) and not isinstance(e_stop, bool) and e_stop > 0
+      and trace_id and e_tr and e_tr != trace_id
+  )
+
+
 def step_matches_tool_meta(
     step: Mapping[str, Any],
     meta: Mapping[str, Any] | None,
@@ -2156,6 +2165,8 @@ def steps_to_rows(
       return None
     matches: list[tuple[int, Mapping[str, Any], str]] = []
     for c_idx, cand in candidates:
+      if _is_prior_stopped_only_meta(cand, t_id_val):
+        continue
       z_ok, z_slot = step_matches_tool_meta(
           cand_step,
           cand,
@@ -2678,7 +2689,7 @@ def steps_to_rows(
             step_status_s in ("DONE", "ERROR", "INVALID") or not step_status_s
         )
         scored_meta_cands: list[
-            tuple[tuple[int, int, int, int, int], int, Mapping[str, Any], str]
+            tuple[tuple[int, int, int, int, int, int], int, Mapping[str, Any], str]
         ] = []
         if matched_id_candidates:
           matched_to_score = matched_id_candidates
@@ -2753,15 +2764,21 @@ def steps_to_rows(
           )
           no_contradict = 0 if ec_score < 0 else 1
           ended_pref = cand_ended if step_completed_s else 0
+          not_prior_stopped = 0 if _is_prior_stopped_only_meta(cand, t_id) else 1
           scored_meta_cands.append((
-              (no_contradict, ended_pref, err_score, ec_score, -cand_idx),
+              (not_prior_stopped, no_contradict, ended_pref, err_score, ec_score, -cand_idx),
               cand_idx,
               cand,
               c_slot,
           ))
         if scored_meta_cands:
-          _, matched_cand_idx, meta, matched_slot_name = max(
-              scored_meta_cands, key=lambda x: x[0]
+          z_override = (
+              _match_zero_exit_override_meta(step, unconsumed_candidates, step_index=step_idx, cur_step_pos=cur_step_pos, t_id_val=t_id)
+              if has_int_idx and all(_is_prior_stopped_only_meta(c, t_id) for _, _, c, _ in scored_meta_cands)
+              else None
+          )
+          matched_cand_idx, meta, matched_slot_name = (
+              z_override if z_override is not None else max(scored_meta_cands, key=lambda x: x[0])[1:]
           )
         elif unconsumed_candidates and has_int_idx:
           z_matched = _match_zero_exit_override_meta(
@@ -2782,6 +2799,7 @@ def steps_to_rows(
       ):
         meta_cid_cur = str(meta.get("tool_call_id") or "")
         early_timeout_match: tuple[int, Mapping[str, Any], str] | None = None
+        step_floor_et, _ = _created_bounds_ms(step.get("created_at"))
         for e_idx, e_cand in unconsumed_candidates:
           if e_idx >= matched_cand_idx:
             break
@@ -2793,6 +2811,8 @@ def steps_to_rows(
               and e_cand.get("failed") is True
               and not (isinstance(e_ec, int) and not isinstance(e_ec, bool))
           ):
+            continue
+          if step_floor_et is not None and e_ended > 0 and step_floor_et > e_ended:
             continue
           if (
               step_call_id
