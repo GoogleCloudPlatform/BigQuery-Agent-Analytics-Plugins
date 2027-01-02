@@ -2069,8 +2069,12 @@ tool, exit code, latency, and a preview of its payload. Spool rows are listed in
 the order they happened. A transcript row's `timestamp` is when its step was
 created, in whole seconds, so it can be earlier than that of a hook row listed
 above it, such as the `TOOL_STARTING` row of the same call. A provisional
-`TOOL_COMPLETED` row (`attributes.transcript_pending`) is hidden once its
-transcript row is there, by the same rule as in the SQL views; the header line
+`TOOL_COMPLETED` row (`attributes.transcript_pending`) is hidden once a
+compatible non-denied transcript row for that call is present, matched by
+invocation, span or call id, step index, tool, and outcome (when not matched by
+exact invocation and span or call id), whereas the SQL views collapse
+`TOOL_COMPLETED` rows per `(session_id, step_index)`, preferring non-provisional
+rows; the header line
 and `provisional_hidden` in `--json` count the hidden rows. A provisional row
 that is still listed, a model call's hook row included, has `provisional=yes`;
 `tail` prints the transcript row as a new event when it comes. The preview masks the

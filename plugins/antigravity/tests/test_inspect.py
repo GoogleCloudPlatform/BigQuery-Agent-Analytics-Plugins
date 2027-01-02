@@ -3381,7 +3381,8 @@ class InspectAndTailTests(unittest.TestCase):
                 switched = reader.collect(preferred=x)
                 self.assertEqual(switched.session_id, y)
                 self.assertEqual(
-                    switched.baseline, frozenset(row["event_id"] for row in switched.rows)
+                    switched.baseline,
+                    frozenset(ti._SeenRows.tx_baseline_key(row) for row in switched.rows),
                 )
                 self.assertEqual(switched.epoch, 0)
                 # Only the cursor of the session shown keeps its steps in memory.
@@ -3399,7 +3400,10 @@ class InspectAndTailTests(unittest.TestCase):
                 self.assertEqual((changed.session_id, len(changed.rows)), (y, 1))
                 self.assertEqual((changed.baseline, changed.epoch), (frozenset(), 1))
                 # Numbered from 0 again: only the epoch tells this row from the old one.
-                self.assertIn(changed.rows[0]["event_id"], switched.baseline)
+                self.assertIn(
+                    ti._SeenRows.tx_baseline_key(changed.rows[0]),
+                    switched.baseline,
+                )
                 # Read again from its new start, so the next poll finds it unchanged.
                 again = reader.collect(preferred=y)
                 self.assertEqual((len(again.rows), again.epoch), (1, 1))
@@ -3721,7 +3725,9 @@ class InspectAndTailTests(unittest.TestCase):
             rows = cursor.rows_for(conv, cfg)
             keys = cursor.baseline_keys(conv, cfg)
         self.assertEqual((len(rows), cursor.epoch), (4, 0))
-        self.assertEqual(keys, frozenset(ti._row_key(row) for row in rows[:3]))
+        self.assertEqual(
+            keys, frozenset(ti._SeenRows.tx_baseline_key(row) for row in rows[:3])
+        )
 
     def test_cursor_seeded_after_a_release_reads_only_new_bytes(self) -> None:
         ti = _trace_inspector()
@@ -4204,6 +4210,3746 @@ class InspectAndTailTests(unittest.TestCase):
                 ti._config_warnings(synthetic_cfg),
                 ["Ignoring invalid JSON in config file: (custom path)"],
             )
+
+
+class TestInspectProvisionalLeftovers(unittest.TestCase):
+    """Regression tests for inspect/tail provisional replacement and reused step ordering."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.tmpdir = self.root / "tmp"
+        self.tmpdir.mkdir()
+        self.workspace = self.root / "work" / "demo-app"
+        self.workspace.mkdir(parents=True)
+        self.config_path = self.home / "missing-bqaa.json"
+        self.spool_dir = self.root / "spool"
+        self.state_dir = self.root / "state"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _env(self) -> dict[str, str]:
+        env = {
+            "HOME": str(self.home),
+            "TMPDIR": str(self.tmpdir),
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "BQAA_SPOOL_DIR": str(self.spool_dir),
+            "BQAA_STATE_DIR": str(self.state_dir),
+            "BQAA_CONFIG_PATH": str(self.config_path),
+            "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+        }
+        if os.name == "nt":
+            env["USERPROFILE"] = str(self.home)
+            env["TEMP"] = str(self.tmpdir)
+            env["TMP"] = str(self.tmpdir)
+            env["PYTHONUTF8"] = "1"
+        return env
+
+    def _main(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        common = ["--workspace", str(self.workspace), "--config", str(self.config_path)]
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = bqaa_agy.main([*argv, *common])
+        return rc, out.getvalue(), err.getvalue()
+
+    def _main_json(self, argv: list[str]) -> dict[str, Any]:
+        rc, out, err = self._main([*argv, "--json"])
+        self.assertEqual(rc, 0, err or out)
+        return json.loads(out)
+
+    def _enqueue(self, rows: list[dict[str, Any]], *, dry_run: bool = True) -> list[Path]:
+        return spool.enqueue_rows(_FixtureCfg(self.spool_dir, dry_run=dry_run), rows)
+
+    def _write_transcript(self, conv: str, steps: list[dict[str, Any]]) -> Path:
+        logs = self.root / "brain" / conv / ".system_generated" / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        path = logs / "transcript_full.jsonl"
+        path.write_bytes(
+            b"".join(json.dumps(step).encode("utf-8") + b"\n" for step in steps)
+        )
+        return path
+
+    def _write_state(
+        self,
+        conversation_id: str,
+        transcript_path: str,
+        *,
+        updated_at: float,
+        **extra: Any,
+    ) -> Path:
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = self.state_dir / f"conv-{state._conv_digest(conversation_id)}.json"
+        data: dict[str, Any] = {
+            "version": 1,
+            "conversation_id": conversation_id,
+            "transcript_path": transcript_path,
+            "updated_at": updated_at,
+            "privacy_mode": "full",
+            "trace_id": "",
+        }
+        data.update(extra)
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def _write_dry_envelope(self, rows: list[dict[str, Any]], name: str) -> Path:
+        dest = self.spool_dir / "dry-run" / "dest-0000000000000000"
+        dest.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (self.spool_dir / "dry-run").chmod(0o700)
+        self.spool_dir.chmod(0o700)
+        envelope = {"version": 1, "destination": {}, "enqueued_at": 1.0, "rows": rows}
+        path = dest / name
+        path.write_text(json.dumps(envelope), encoding="utf-8")
+        return path
+
+    def _follow(
+        self, argv: list[str], on_first_sleep: Callable[[], None]
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        ti = _trace_inspector()
+        calls: list[float] = []
+
+        def fake_sleep(seconds: float) -> None:
+            calls.append(seconds)
+            if len(calls) > 1:
+                raise AssertionError("tail kept polling after the expected events")
+            on_first_sleep()
+
+        with mock.patch.object(ti, "_sleep", side_effect=fake_sleep):
+            rc, out, err = self._main(["tail", "--json", "--interval", "0.01", *argv])
+        self.assertEqual(rc, 0, err)
+        lines = [json.loads(line) for line in out.splitlines() if line.strip()]
+        self.assertEqual(lines[-1]["kind"], "summary")
+        return [line for line in lines if line["kind"] == "event"], lines[-1]
+
+    def test_hook_fallback_llm_response_stays_before_subsequent_tool_steps(self) -> None:
+        rows_hooked = [
+            _live_row("begin", "INVOCATION_STARTING", "21:39:10.500000", initial_num_steps=1),
+            _live_row(
+                "hook-llm",
+                "LLM_RESPONSE",
+                "21:39:14.031797",
+                step_index=1,
+                source="hook",
+                transcript_pending=True,
+            ),
+            _live_row(
+                "tool-start",
+                "TOOL_STARTING",
+                "21:39:14.250668",
+                step_index=2,
+                tool_name="run_command",
+                tool_call_id="tc-1",
+            ),
+            _live_row(
+                "tool-end",
+                "TOOL_COMPLETED",
+                "21:39:11",
+                step_index=2,
+                tool_name="run_command",
+                tool_call_id="tc-1",
+                exit_code=2,
+            ),
+        ]
+        self._write_dry_envelope(rows_hooked, "outbox-1-hook-llm.json")
+        payload = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in payload["events"]],
+            ["begin", "hook-llm", "tool-start", "tool-end"],
+        )
+        self.assertEqual(payload["provisional_hidden"], 0)
+
+        rows_unhooked = [
+            _live_row("begin", "INVOCATION_STARTING", "21:39:10.500000", initial_num_steps=1),
+            _live_row(
+                "hook-llm",
+                "LLM_RESPONSE",
+                "21:39:14.031797",
+                step_index=1,
+                source="hook",
+                transcript_pending=True,
+            ),
+            _live_row(
+                "unhooked-end",
+                "TOOL_COMPLETED",
+                "21:39:11",
+                step_index=2,
+                tool_name="run_command",
+                exit_code=2,
+            ),
+            _live_row(
+                "denied-end",
+                "TOOL_COMPLETED",
+                "21:39:14",
+                step_index=3,
+                denied=True,
+                exit_code=1,
+            ),
+        ]
+        self._write_dry_envelope(rows_unhooked, "outbox-1-hook-llm.json")
+        payload_unhooked = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in payload_unhooked["events"]],
+            ["begin", "hook-llm", "unhooked-end", "denied-end"],
+        )
+        self.assertEqual(payload_unhooked["provisional_hidden"], 0)
+
+    def test_reused_step_across_turns_keeps_unreplaced_provisional_error_visible(
+        self,
+    ) -> None:
+        rows = [
+            _live_row("begin1", "INVOCATION_STARTING", "18:58:52.100000", inv="inv-1", initial_num_steps=1),
+            _live_row("start1", "TOOL_STARTING", "18:58:53.200000", inv="inv-1", step_index=2, tool_name="run_command", tool_call_id="tc-1"),
+            _live_row("prov1", "TOOL_COMPLETED", "18:58:53.800000", inv="inv-1", step_index=2, tool_name="run_command", tool_call_id="tc-1", transcript_pending=True),
+            _live_row("end1-tx", "TOOL_COMPLETED", "18:58:53", inv="inv-1", step_index=2, tool_name="run_command", tool_call_id="tc-1", exit_code=0),
+            _live_row("done1", "INVOCATION_COMPLETED", "18:58:55.000000", inv="inv-1"),
+            # Late Turn 1 step flushed alongside restarted Turn 2 (initial_num_steps=0).
+            _live_row("late1-llm", "LLM_RESPONSE", "18:58:54", inv="inv-1", step_index=3),
+            _live_row("begin2", "INVOCATION_STARTING", "18:59:10.100000", inv="inv-2", initial_num_steps=0),
+            _live_row("start2", "TOOL_STARTING", "18:59:10.500000", inv="inv-2", step_index=2, tool_name="run_command", tool_call_id="tc-2"),
+            _live_row("prov2-err", "TOOL_COMPLETED", "18:59:11.200000", inv="inv-2", step_index=2, tool_name="run_command", tool_call_id="tc-2", exit_code=2, transcript_pending=True),
+            _live_row("done2", "INVOCATION_COMPLETED", "18:59:12.000000", inv="inv-2"),
+        ]
+        self._write_dry_envelope(rows, "outbox-1-reused-step.json")
+        payload = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in payload["events"]],
+            ["begin1", "start1", "end1-tx", "late1-llm", "done1", "begin2", "start2", "prov2-err", "done2"],
+        )
+        self.assertEqual(payload["provisional_hidden"], 1)
+        prov2 = next(e for e in payload["events"] if e["event_id"] == "prov2-err")
+        self.assertEqual((prov2["status"], prov2["exit_code"], prov2["provisional"]), ("ERROR", 2, True))
+
+    def test_imported_older_step_and_drained_prior_turn_never_hide_or_reorder_provisional(
+        self,
+    ) -> None:
+        # (a) Drained Turn 1 + older imported row must neither hide Turn 2's
+        # provisional row (ERROR or OK) nor move inside Turn 2.
+        for prov_code in (2, None):
+            with self.subTest(prov_code=prov_code):
+                extra = {"exit_code": prov_code} if prov_code is not None else {}
+                rows = [
+                    _live_row("begin2", "INVOCATION_STARTING", "11:00:00.100000", inv="inv-2", initial_num_steps=1),
+                    _live_row("start2", "TOOL_STARTING", "11:00:00.500000", inv="inv-2", step_index=2, tool_name="run_command", tool_call_id="tc-2"),
+                    _live_row("prov2", "TOOL_COMPLETED", "11:00:01.200000", inv="inv-2", step_index=2, tool_name="run_command", tool_call_id="tc-2", transcript_pending=True, **extra),
+                    _live_row("end2", "INVOCATION_COMPLETED", "11:00:02.000000", inv="inv-2"),
+                    _live_row("old-import", "TOOL_COMPLETED", "10:00:00", inv="inv-import-1", step_index=2, tool_name="run_command", exit_code=0),
+                ]
+                self._write_dry_envelope(rows, "outbox-1-drained.json")
+                payload = self._main_json(["inspect"])
+                self.assertEqual(
+                    [e["event_id"] for e in payload["events"]],
+                    ["old-import", "begin2", "start2", "prov2", "end2"],
+                )
+                self.assertEqual(payload["provisional_hidden"], 0)
+
+        # (b) Interrupted Turn 1 (only INVOCATION_STARTING) still advances last_hook_at
+        # so Turn 1's older step does not move into Turn 2; and a same-second older OK
+        # imported step stays before a fast-failing provisional ERROR.
+        rows_b = [
+            _live_row("begin1", "INVOCATION_STARTING", "00:00:00.500000", inv="inv-1", initial_num_steps=0),
+            _live_row("t1-tool", "TOOL_COMPLETED", "00:00:02", inv="inv-import-1", step_index=3, tool_name="run_command", exit_code=0),
+            _live_row("begin2", "INVOCATION_STARTING", "00:00:20.100000", inv="inv-2", initial_num_steps=0),
+            _live_row("samesec-ok-import", "TOOL_COMPLETED", "00:00:22", inv="inv-import-2", step_index=3, tool_name="run_command", exit_code=0),
+            _live_row("start2", "TOOL_STARTING", "00:00:22.200000", inv="inv-2", step_index=3, tool_name="run_command", tool_call_id="tc-fail"),
+            _live_row("prov2-fail", "TOOL_COMPLETED", "00:00:22.800000", inv="inv-2", step_index=3, tool_name="run_command", tool_call_id="tc-fail", exit_code=2, transcript_pending=True),
+        ]
+        self._write_dry_envelope(rows_b, "outbox-1-drained.json")
+        payload_b = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in payload_b["events"]],
+            ["begin1", "t1-tool", "begin2", "samesec-ok-import", "start2", "prov2-fail"],
+        )
+        latest_tool = self._main_json(["inspect", "--event-type", "TOOL_COMPLETED", "--limit", "1"])["events"]
+        self.assertEqual(len(latest_tool), 1)
+        self.assertEqual((latest_tool[0]["event_id"], latest_tool[0]["status"]), ("prov2-fail", "ERROR"))
+
+    def test_denied_step_and_out_of_order_tool_starting_preserve_provisional_matching(
+        self,
+    ) -> None:
+        rows = [
+            _live_row("begin1", "INVOCATION_STARTING", "00:00:09.100000", inv="inv-1", initial_num_steps=1),
+            # Out-of-order provisional completion arriving before its TOOL_STARTING.
+            _live_row("prov1", "TOOL_COMPLETED", "00:00:10.400000", inv="inv-1", step_index=2, tool_name="run_command", exit_code=2, transcript_pending=True),
+            _live_row("start1-late", "TOOL_STARTING", "00:00:10.100000", inv="inv-1", step_index=2, tool_name="run_command"),
+            _live_row("end1", "INVOCATION_COMPLETED", "00:00:10.500000", inv="inv-1"),
+            _live_row("begin2", "INVOCATION_STARTING", "00:00:10.600000", inv="inv-2", initial_num_steps=1),
+            # Denied step at step_index=2 must never hide Turn 1's provisional row.
+            _live_row("denied2", "TOOL_COMPLETED", "00:00:10", inv="inv-2", step_index=2, denied=True, exit_code=1),
+            # Second call at step_index=2 in Turn 2 remains distinct after start1-late closed Call 1.
+            _live_row("start2", "TOOL_STARTING", "00:00:11.100000", inv="inv-2", step_index=2, tool_name="run_command", tool_call_id="tc-2"),
+            _live_row("prov2", "TOOL_COMPLETED", "00:00:11.400000", inv="inv-2", step_index=2, tool_name="run_command", tool_call_id="tc-2", transcript_pending=True),
+        ]
+        self._write_dry_envelope(rows, "outbox-1-denied-ooo.json")
+        payload = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in payload["events"]],
+            ["begin1", "start1-late", "prov1", "end1", "begin2", "denied2", "start2", "prov2"],
+        )
+        self.assertEqual(payload["provisional_hidden"], 0)
+
+        # Once Call 1's authoritative transcript row arrives, ONLY prov1 is hidden.
+        rows.append(
+            _live_row("tx1", "TOOL_COMPLETED", "00:00:10", inv="inv-1", step_index=2, tool_name="run_command", exit_code=2)
+        )
+        self._write_dry_envelope(rows, "outbox-1-denied-ooo.json")
+        payload_after = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in payload_after["events"]],
+            ["begin1", "start1-late", "tx1", "end1", "begin2", "denied2", "start2", "prov2"],
+        )
+        self.assertEqual(payload_after["provisional_hidden"], 1)
+
+        # Once Call 2's ID-less transcript row also arrives in the same second, it
+        # matches Call 2 (not already-matched Call 1), hiding prov2 as well.
+        rows_both = [
+            _live_row("begin1", "INVOCATION_STARTING", "00:00:10.050000", inv="inv-1", initial_num_steps=1),
+            _live_row("start1", "TOOL_STARTING", "00:00:10.150000", inv="inv-1", step_index=2, tool_name="run_command"),
+            _live_row("prov1-ok", "TOOL_COMPLETED", "00:00:10.300000", inv="inv-1", step_index=2, tool_name="run_command", exit_code=0, transcript_pending=True),
+            _live_row("tx1-ok", "TOOL_COMPLETED", "00:00:10", inv="", step_index=2, tool_name="run_command", exit_code=0),
+            _live_row("begin2", "INVOCATION_STARTING", "00:00:10.500000", inv="inv-2", initial_num_steps=1),
+            _live_row("start2", "TOOL_STARTING", "00:00:10.650000", inv="inv-2", step_index=2, tool_name="run_command"),
+            _live_row("prov2-ok", "TOOL_COMPLETED", "00:00:10.800000", inv="inv-2", step_index=2, tool_name="run_command", exit_code=0, transcript_pending=True),
+            _live_row("tx2-ok", "TOOL_COMPLETED", "00:00:10", inv="", step_index=2, tool_name="run_command", exit_code=0),
+        ]
+        self._write_dry_envelope(rows_both, "outbox-1-denied-ooo.json")
+        payload_both = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in payload_both["events"]],
+            ["begin1", "start1", "tx1-ok", "begin2", "start2", "tx2-ok"],
+        )
+        self.assertEqual(payload_both["provisional_hidden"], 2)
+
+    def test_tail_reports_reused_step_failure_across_state_spool_and_envelope(
+        self,
+    ) -> None:
+        # (a) state -> spool live transition: Turn 1's step 2 (seen in state backlog)
+        # is not re-emitted when spooled, while Turn 2's reused step 2 ERROR (sharing
+        # the deterministic event_id for step 2 on a newer invocation) IS emitted.
+        conv = "sess-tail-reused"
+        tx = self._write_transcript(
+            conv,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-29T18:00:00Z", "content": "hi"},
+                {"step_index": 2, "type": "RUN_COMMAND", "created_at": "2026-12-29T18:00:01Z", "exit_code": 0, "status": "DONE", "content": "ok"},
+            ],
+        )
+        self._write_state(conv, str(tx), updated_at=_epoch("2026-12-29T18:00:02Z"))
+        reused_tx_id = schema.deterministic_event_id(conv, "TOOL_COMPLETED", 2, "tool")
+        reused_prov_id = schema.deterministic_event_id(conv, "TOOL_COMPLETED", 2, "hook_fallback")
+
+        def go_live_to_spool() -> None:
+            self._write_state(
+                conv,
+                "",
+                updated_at=_epoch("2026-12-29T18:01:02Z"),
+                dry_run=False,
+                privacy_mode="metadata_only",
+                transcript_path_hash="ab" * 32,
+            )
+            self._enqueue(
+                [
+                    schema.make_row(
+                        event_type="TOOL_COMPLETED",
+                        session_id=conv,
+                        invocation_id=f"{conv}:inv-1",
+                        trace_id=_TRACE,
+                        span_id="1111111111111111",
+                        content={"tool": "run_command", "result": "ok", "exit_code": 0},
+                        attributes={"tool_name": "run_command", "step_index": 2, "exit_code": 0},
+                        status="OK",
+                        event_id=reused_tx_id,
+                        timestamp="2026-12-29T18:00:01.000000Z",
+                    ),
+                    schema.make_row(
+                        event_type="TOOL_COMPLETED",
+                        session_id=conv,
+                        invocation_id=f"{conv}:inv-2",
+                        trace_id=_OLD_TRACE,
+                        span_id="2222222222222222",
+                        content={"tool": "run_command", "result": "fail", "exit_code": 2},
+                        attributes={
+                            "tool_name": "run_command",
+                            "step_index": 2,
+                            "exit_code": 2,
+                        },
+                        status="ERROR",
+                        error_message="Command exited with code 2",
+                        event_id=reused_tx_id,
+                        timestamp="2026-12-29T18:01:01.500000Z",
+                    ),
+                ],
+                dry_run=False,
+            )
+
+        events, summary = self._follow(["--count", "1", "--limit", "0"], go_live_to_spool)
+        self.assertEqual(summary["new_events"], 1)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(
+            (events[0]["event_id"], events[0]["invocation_id"], events[0]["status"], events[0]["exit_code"]),
+            (reused_tx_id, f"{conv}:inv-2", "ERROR", 2),
+        )
+
+        # (b) Direct --transcript <envelope.json> also keys seen-row tokens by
+        # invocation_id when step_index=2 reuses the same deterministic event_id.
+        env_file = self._write_dry_envelope(
+            [_live_row(reused_prov_id, "TOOL_COMPLETED", "18:00:01.200000", inv="inv-1", step_index=2, tool_name="run_command", exit_code=0, transcript_pending=True)],
+            "outbox-1-env-tail.json",
+        )
+
+        def append_turn2_to_envelope() -> None:
+            doc = json.loads(env_file.read_text(encoding="utf-8"))
+            doc["rows"].append(
+                _live_row(
+                    reused_prov_id,
+                    "TOOL_COMPLETED",
+                    "18:01:02.400000",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="run_command",
+                    exit_code=2,
+                    transcript_pending=True,
+                )
+            )
+            env_file.write_text(json.dumps(doc), encoding="utf-8")
+
+        env_events, env_summary = self._follow(
+            ["--transcript", str(env_file), "--count", "1", "--limit", "0"],
+            append_turn2_to_envelope,
+        )
+        self.assertEqual(env_summary["new_events"], 1)
+        self.assertEqual(
+            (env_events[0]["event_id"], env_events[0]["invocation_id"], env_events[0]["status"], env_events[0]["exit_code"]),
+            (reused_prov_id, "inv-2", "ERROR", 2),
+        )
+
+        # (c) Even if Turn 1's spooled row already drained before tail switched
+        # from state to spool, Turn 2's reused-step ERROR is still emitted.
+        conv_drained = "sess-tail-drained"
+        tx_d = self._write_transcript(
+            conv_drained,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-29T18:05:00Z", "content": "hi"},
+                {"step_index": 2, "type": "RUN_COMMAND", "created_at": "2026-12-29T18:05:01Z", "exit_code": 0, "status": "DONE", "content": "ok"},
+            ],
+        )
+        self._write_state(conv_drained, str(tx_d), updated_at=_epoch("2026-12-29T18:05:02Z"))
+        drained_tx_id = schema.deterministic_event_id(conv_drained, "TOOL_COMPLETED", 2, "tool")
+
+        def go_live_only_turn2_remaining() -> None:
+            self._write_state(
+                conv_drained,
+                "",
+                updated_at=_epoch("2026-12-29T18:06:02Z"),
+                dry_run=False,
+                privacy_mode="metadata_only",
+                transcript_path_hash="cd" * 32,
+            )
+            self._enqueue(
+                [
+                    schema.make_row(
+                        event_type="TOOL_COMPLETED",
+                        session_id=conv_drained,
+                        invocation_id=f"{conv_drained}:inv-2",
+                        trace_id=_OLD_TRACE,
+                        span_id="3333333333333333",
+                        content={"tool": "run_command", "result": "fail", "exit_code": 2},
+                        attributes={"tool_name": "run_command", "step_index": 2, "exit_code": 2},
+                        status="ERROR",
+                        error_message="Command exited with code 2",
+                        event_id=drained_tx_id,
+                        timestamp="2026-12-29T18:06:01.500000Z",
+                    ),
+                ],
+                dry_run=False,
+            )
+
+        d_events, d_summary = self._follow(
+            ["--session", conv_drained, "--count", "1", "--limit", "0"],
+            go_live_only_turn2_remaining,
+        )
+        self.assertEqual(d_summary["new_events"], 1)
+        self.assertEqual(
+            (d_events[0]["event_id"], d_events[0]["status"], d_events[0]["exit_code"]),
+            (drained_tx_id, "ERROR", 2),
+        )
+
+        # (d) Multi-session spool switch: background session already known at Poll 1
+        # keeps Turn 1's spooled row in baseline while emitting Turn 2's reused-step ERROR.
+        front_sid = "sess-tail-front"
+        bg_sid = "sess-tail-bg"
+        bg_reused_id = schema.deterministic_event_id(bg_sid, "TOOL_COMPLETED", 2, "hook_fallback")
+        front_env = self._write_dry_envelope(
+            [{**_live_row("front-1", "TOOL_COMPLETED", "18:10:05.000000", inv="inv-1", step_index=1, tool_name="run_command", exit_code=0), "session_id": front_sid}],
+            "outbox-2-front.json",
+        )
+        bg_env = self._write_dry_envelope(
+            [{**_live_row(bg_reused_id, "TOOL_COMPLETED", "18:10:01.000000", inv="inv-1", step_index=2, tool_name="run_command", exit_code=0, transcript_pending=True), "session_id": bg_sid}],
+            "outbox-3-bg.json",
+        )
+
+        def switch_to_bg_turn2() -> None:
+            doc = json.loads(bg_env.read_text(encoding="utf-8"))
+            doc["rows"].append(
+                {
+                    **_live_row(
+                        bg_reused_id,
+                        "TOOL_COMPLETED",
+                        "18:11:02.000000",
+                        inv="inv-2",
+                        step_index=2,
+                        tool_name="run_command",
+                        exit_code=2,
+                        transcript_pending=True,
+                    ),
+                    "session_id": bg_sid,
+                }
+            )
+            bg_env.write_text(json.dumps(doc), encoding="utf-8")
+
+        _ = front_env
+        sw_events, sw_summary = self._follow(
+            ["--source", "dry-run", "--count", "1", "--limit", "0"],
+            switch_to_bg_turn2,
+        )
+        self.assertEqual(sw_summary["new_events"], 1)
+        self.assertEqual(
+            (sw_events[0]["session_id"], sw_events[0]["event_id"], sw_events[0]["status"], sw_events[0]["exit_code"]),
+            (bg_sid, bg_reused_id, "ERROR", 2),
+        )
+
+    def test_deterministic_span_collision_never_hides_cross_turn_provisional_or_inverts_order(
+        self,
+    ) -> None:
+        shared_span = schema.deterministic_span("agy:sess-live:tool:step:2", chars=16)
+        for case, t1_ts, t1_inv, t1_tool, t1_extra, t2_extra in (
+            ("cross_tool_collision", "22:13:30", "inv-1", "read_file", {}, {}),
+            ("same_error_collision", "22:13:30", "inv-1", "run_command", {"exit_code": 2}, {"exit_code": 2}),
+            ("same_second_cross_turn_collision", "22:13:40", "inv-1", "run_command", {"exit_code": 2}, {"exit_code": 2}),
+            ("same_second_unattributed_tool_mismatch", "22:13:40", "", "read_file", {}, {}),
+        ):
+            with self.subTest(case=case):
+                rows = [
+                    {
+                        **_live_row(
+                            "t1-end",
+                            "TOOL_COMPLETED",
+                            t1_ts,
+                            inv=t1_inv,
+                            step_index=2,
+                            tool_name=t1_tool,
+                            **t1_extra,
+                        ),
+                        "span_id": shared_span,
+                    },
+                    _live_row(
+                        "begin2",
+                        "INVOCATION_STARTING",
+                        "22:13:40.200000",
+                        inv="inv-2",
+                        initial_num_steps=1,
+                    ),
+                    {
+                        **_live_row(
+                            "start2",
+                            "TOOL_STARTING",
+                            "22:13:40.400000",
+                            inv="inv-2",
+                            step_index=2,
+                            tool_name="run_command",
+                        ),
+                        "span_id": shared_span,
+                    },
+                    {
+                        **_live_row(
+                            "prov2",
+                            "TOOL_COMPLETED",
+                            "22:13:40.500000",
+                            inv="inv-2",
+                            step_index=2,
+                            tool_name="run_command",
+                            transcript_pending=True,
+                            **t2_extra,
+                        ),
+                        "span_id": shared_span,
+                    },
+                ]
+                self._write_dry_envelope(rows, "outbox-1-span-collide.json")
+                payload = self._main_json(["inspect"])
+                self.assertEqual(payload["provisional_hidden"], 0)
+                self.assertEqual(
+                    [e["event_id"] for e in payload["events"]],
+                    ["t1-end", "begin2", "start2", "prov2"],
+                )
+
+    def test_older_imported_same_inv_and_out_of_order_tools_preserve_causal_timeline(
+        self,
+    ) -> None:
+        # (a) An older imported step sharing inv="inv-2" must not be dragged
+        # after live Turn 2 INVOCATION_STARTING.
+        with self.subTest(case="older_imported_same_inv"):
+            rows_p4 = [
+                _live_row("begin1", "INVOCATION_STARTING", "22:13:20.100000", inv="inv-1", initial_num_steps=0),
+                _live_row("done1", "INVOCATION_COMPLETED", "22:13:25.000000", inv="inv-1"),
+                _live_row("old-imp", "TOOL_COMPLETED", "22:13:29", inv="inv-2", step_index=2, tool_name="read_file"),
+                _live_row("begin2", "INVOCATION_STARTING", "22:13:40.500000", inv="inv-2", initial_num_steps=1),
+                _live_row("hook-llm2", "LLM_RESPONSE", "22:13:41.200000", inv="inv-2", step_index=1, source="hook", transcript_pending=True),
+            ]
+            self._write_dry_envelope(rows_p4, "outbox-1-order.json")
+            payload_p4 = self._main_json(["inspect"])
+            self.assertEqual(
+                [e["event_id"] for e in payload_p4["events"]],
+                ["begin1", "done1", "old-imp", "begin2", "hook-llm2"],
+            )
+
+        # (b) An out-of-order higher-step tool (step=5) must not erase
+        # earlier tool (step=2) floor for LLM_RESPONSE(step=3).
+        with self.subTest(case="out_of_order_higher_step_tool"):
+            rows_p7 = [
+                _live_row("begin", "INVOCATION_STARTING", "00:00:10.100000", inv="inv-1", initial_num_steps=1),
+                _live_row("start2", "TOOL_STARTING", "00:00:12.000000", inv="inv-1", step_index=2, tool_name="run_command", tool_call_id="tc-2"),
+                _live_row("prov2", "TOOL_COMPLETED", "00:00:12.500000", inv="inv-1", step_index=2, tool_name="run_command", tool_call_id="tc-2", transcript_pending=True),
+                _live_row("tx2", "TOOL_COMPLETED", "00:00:10", inv="inv-1", step_index=2, tool_name="run_command", tool_call_id="tc-2", exit_code=0),
+                _live_row("start5", "TOOL_STARTING", "00:00:12.100000", inv="inv-1", step_index=5, tool_name="run_command", tool_call_id="tc-5"),
+                _live_row("prov5", "TOOL_COMPLETED", "00:00:12.600000", inv="inv-1", step_index=5, tool_name="run_command", tool_call_id="tc-5", transcript_pending=True),
+                _live_row("tx5", "TOOL_COMPLETED", "00:00:10", inv="inv-1", step_index=5, tool_name="run_command", tool_call_id="tc-5", exit_code=0),
+                _live_row("llm3", "LLM_RESPONSE", "00:00:11", inv="inv-1", step_index=3),
+            ]
+            self._write_dry_envelope(rows_p7, "outbox-1-order.json")
+            payload_p7 = self._main_json(["inspect"])
+            ids_p7 = [e["event_id"] for e in payload_p7["events"]]
+            self.assertLess(ids_p7.index("tx2"), ids_p7.index("llm3"))
+
+        # (c) An unreplaced provisional tool constrains subsequent
+        # same-invocation LLM_RESPONSE under whole-second created_at skew.
+        with self.subTest(case="unreplaced_provisional_whole_second_skew"):
+            rows_pc = [
+                _live_row("begin", "INVOCATION_STARTING", "21:39:10.100000", inv="inv-2", initial_num_steps=1),
+                _live_row("start", "TOOL_STARTING", "21:39:15.200000", inv="inv-2", step_index=2, tool_name="run_command", tool_call_id="tc-c"),
+                _live_row("prov", "TOOL_COMPLETED", "21:39:15.800000", inv="inv-2", step_index=2, tool_name="run_command", tool_call_id="tc-c", exit_code=2, transcript_pending=True),
+                _live_row("llm3", "LLM_RESPONSE", "21:39:14", inv="inv-2", step_index=3),
+            ]
+            self._write_dry_envelope(rows_pc, "outbox-1-order.json")
+            payload_pc = self._main_json(["inspect"])
+            self.assertEqual(
+                [e["event_id"] for e in payload_pc["events"]],
+                ["begin", "start", "prov", "llm3"],
+            )
+
+    def test_seen_rows_epoch_zero_spool_to_state_does_not_suppress_new_turn_reused_step(
+        self,
+    ) -> None:
+        ti = _trace_inspector()
+        seen = ti._SeenRows()
+        rk = schema.deterministic_event_id("sess-p12", "TOOL_COMPLETED", 2, "tool")
+        seen.mark(
+            "sess-p12",
+            spooled=True,
+            epoch=0,
+            sig=("sess-p12:inv-1", "span-1", "tc-1", "OK", None),
+            rk=rk,
+        )
+        # Same turn / non-conflicting state-or-transcript fallback stays suppressed.
+        self.assertTrue(
+            seen.check_or_mark(
+                "sess-p12",
+                spooled=False,
+                epoch=0,
+                sig=("sess-p12:inv-1", "", "", "OK", None),
+                rk=rk,
+            )
+        )
+        # New Turn 2 reused step at epoch 0 must NOT be suppressed.
+        seen2 = ti._SeenRows()
+        seen2.mark(
+            "sess-p12",
+            spooled=True,
+            epoch=0,
+            sig=("sess-p12:inv-1", "span-1", "tc-1", "OK", None),
+            rk=rk,
+        )
+        self.assertFalse(
+            seen2.check_or_mark(
+                "sess-p12",
+                spooled=False,
+                epoch=0,
+                sig=("sess-p12:inv-2", "span-2", "tc-2", "OK", None),
+                rk=rk,
+            )
+        )
+
+    def test_timeline_scales_sublinearly_per_row_on_two_thousand_reused_steps(self) -> None:
+        ti = _trace_inspector()
+
+        def build_reused(turns: int) -> list[tuple[tuple[float, str, int], dict[str, Any]]]:
+            out: list[tuple[tuple[float, str, int], dict[str, Any]]] = []
+            seq = 0
+            for turn in range(turns):
+                inv = f"inv-{turn}"
+                base = 1_700_000_000.0 + turn * 10.0
+                turn_specs = [
+                    (0.1, f"b-{turn}", "INVOCATION_STARTING", {"initial_num_steps": 0}),
+                    (1.2, f"s-{turn}", "TOOL_STARTING", {"step_index": 2, "tool_name": "run_command", "tool_call_id": f"tc-{turn}"}),
+                    (1.8, f"p-{turn}", "TOOL_COMPLETED", {"step_index": 2, "tool_name": "run_command", "tool_call_id": f"tc-{turn}", "exit_code": 2, "transcript_pending": True}),
+                ]
+                if turn < turns - 1:
+                    turn_specs.append(
+                        (1.0, f"t-{turn}", "TOOL_COMPLETED", {"step_index": 2, "tool_name": "run_command", "tool_call_id": f"tc-{turn}", "exit_code": 2})
+                    )
+                for offset, eid, etype, extra in turn_specs:
+                    row = schema.make_row(
+                        event_type=etype,
+                        session_id="sess-scale",
+                        invocation_id=inv,
+                        trace_id=_TRACE,
+                        span_id=f"{turn:016x}",
+                        content={"tool": "run_command"},
+                        attributes=extra,
+                        status="ERROR" if extra.get("exit_code") else "OK",
+                        event_id=eid,
+                        timestamp="2026-12-29T00:00:00Z",
+                    )
+                    out.append(((base + offset, "env.json", seq), row))
+                    seq += 1
+            return out
+
+        items_2000 = build_reused(2000)
+        t0 = time.perf_counter()
+        ordered = ti._timeline(items_2000)
+        elapsed_2000 = time.perf_counter() - t0
+        self.assertEqual(len(ordered), 2000 * 3)
+        self.assertEqual(ordered[-1]["event_id"], "p-1999")
+        self.assertLess(
+            elapsed_2000,
+            3.0,
+            f"_timeline({len(items_2000)} reused-step rows) took {elapsed_2000:.3f}s",
+        )
+        self.assertEqual(
+            [r["event_id"] for r in ordered[:6]],
+            ["b-0", "s-0", "t-0", "b-1", "s-1", "t-1"],
+        )
+
+        # Also exercise same-invocation 2,000-step hook_llm + unreplaced provisional
+        # causal floor scaling under whole-second created_at skew.
+        same_inv_items: list[tuple[tuple[float, str, int], dict[str, Any]]] = []
+        base_inv = 1_700_100_000.0
+        same_inv_items.append((
+            (base_inv + 0.05, "env.json", 0),
+            schema.make_row(
+                event_type="INVOCATION_STARTING",
+                session_id="sess-same-inv",
+                invocation_id="inv-big",
+                trace_id=_TRACE,
+                span_id=f"{1:016x}",
+                content={},
+                attributes={"initial_num_steps": 1},
+                status="OK",
+                event_id="b-big",
+                timestamp="2026-12-29T00:00:00Z",
+            ),
+        ))
+        for k in range(1, 501):
+            s_llm = k * 4 - 3
+            s_unrep = k * 4 - 2
+            s_tx_llm = k * 4 - 1
+            s_tx_tool = k * 4
+            t_wall = base_inv + k * 2.0
+            same_inv_items.extend([
+                (
+                    (t_wall + 0.1, "env.json", s_llm),
+                    schema.make_row(
+                        event_type="LLM_RESPONSE",
+                        session_id="sess-same-inv",
+                        invocation_id="inv-big",
+                        trace_id=_TRACE,
+                        span_id=f"{s_llm + 10:016x}",
+                        content={},
+                        attributes={"step_index": s_llm, "source": "hook", "transcript_pending": True},
+                        status="OK",
+                        event_id=f"hl-{k}",
+                        timestamp="2026-12-29T00:00:00Z",
+                    ),
+                ),
+                (
+                    (t_wall + 0.5, "env.json", s_unrep),
+                    schema.make_row(
+                        event_type="TOOL_COMPLETED",
+                        session_id="sess-same-inv",
+                        invocation_id="inv-big",
+                        trace_id=_TRACE,
+                        span_id=f"{s_unrep + 10:016x}",
+                        content={"tool": "run_command"},
+                        attributes={"step_index": s_unrep, "tool_name": "run_command", "transcript_pending": True},
+                        status="OK",
+                        event_id=f"up-{k}",
+                        timestamp="2026-12-29T00:00:00Z",
+                    ),
+                ),
+                (
+                    (float(int(t_wall) - 1), "env.json", s_tx_llm),
+                    schema.make_row(
+                        event_type="LLM_RESPONSE",
+                        session_id="sess-same-inv",
+                        invocation_id="inv-big",
+                        trace_id=_TRACE,
+                        span_id=f"{s_tx_llm + 10:016x}",
+                        content={},
+                        attributes={"step_index": s_tx_llm},
+                        status="OK",
+                        event_id=f"tl-{k}",
+                        timestamp="2026-12-29T00:00:00Z",
+                    ),
+                ),
+                (
+                    (float(int(t_wall) - 1), "env.json", s_tx_tool),
+                    schema.make_row(
+                        event_type="TOOL_COMPLETED",
+                        session_id="sess-same-inv",
+                        invocation_id="inv-big",
+                        trace_id=_TRACE,
+                        span_id=f"{s_tx_tool + 10:016x}",
+                        content={"tool": "run_command"},
+                        attributes={"step_index": s_tx_tool, "tool_name": "run_command"},
+                        status="OK",
+                        event_id=f"tt-{k}",
+                        timestamp="2026-12-29T00:00:00Z",
+                    ),
+                ),
+            ])
+        t1 = time.perf_counter()
+        ordered_same = ti._timeline(same_inv_items)
+        elapsed_same = time.perf_counter() - t1
+        self.assertEqual(len(ordered_same), 2001)
+        self.assertEqual(
+            [r["event_id"] for r in ordered_same[:5]],
+            ["b-big", "hl-1", "up-1", "tl-1", "tt-1"],
+        )
+        self.assertEqual(ordered_same[-1]["event_id"], "tt-500")
+        self.assertLess(
+            elapsed_same,
+            1.5,
+            f"_timeline({len(same_inv_items)} same-inv rows) took {elapsed_same:.3f}s",
+        )
+
+    def test_turn_start_negative_second_skew_stays_anchored_to_invocation(
+        self,
+    ) -> None:
+        with self.subTest(case="llm_1s_negative_skew"):
+            rows_llm = [
+                _live_row(
+                    "begin",
+                    "INVOCATION_STARTING",
+                    "21:39:11.050000",
+                    inv="inv-2",
+                    initial_num_steps=1,
+                ),
+                _live_row(
+                    "hook-llm",
+                    "LLM_RESPONSE",
+                    "21:39:11.200000",
+                    inv="inv-2",
+                    step_index=1,
+                    source="hook",
+                    transcript_pending=True,
+                ),
+                _live_row(
+                    "start",
+                    "TOOL_STARTING",
+                    "21:39:11.500000",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="run_command",
+                    tool_call_id="tc-skew-1",
+                ),
+                _live_row(
+                    "prov",
+                    "TOOL_COMPLETED",
+                    "21:39:11.800000",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="run_command",
+                    tool_call_id="tc-skew-1",
+                    exit_code=2,
+                    transcript_pending=True,
+                ),
+                _live_row(
+                    "llm3",
+                    "LLM_RESPONSE",
+                    "21:39:10",
+                    inv="inv-2",
+                    step_index=3,
+                ),
+            ]
+            self._write_dry_envelope(rows_llm, "outbox-1-skew.json")
+            payload_llm = self._main_json(["inspect"])
+            self.assertEqual(
+                [e["event_id"] for e in payload_llm["events"]],
+                ["begin", "hook-llm", "start", "prov", "llm3"],
+            )
+
+        with self.subTest(case="unhooked_tool_1s_negative_skew"):
+            rows_tool = [
+                _live_row(
+                    "begin",
+                    "INVOCATION_STARTING",
+                    "21:39:11.050000",
+                    inv="inv-2",
+                    initial_num_steps=1,
+                ),
+                _live_row(
+                    "hook-llm",
+                    "LLM_RESPONSE",
+                    "21:39:11.200000",
+                    inv="inv-2",
+                    step_index=1,
+                    source="hook",
+                    transcript_pending=True,
+                ),
+                _live_row(
+                    "tx2",
+                    "TOOL_COMPLETED",
+                    "21:39:10",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="run_command",
+                ),
+            ]
+            self._write_dry_envelope(rows_tool, "outbox-1-skew.json")
+            payload_tool = self._main_json(["inspect"])
+            self.assertEqual(
+                [e["event_id"] for e in payload_tool["events"]],
+                ["begin", "hook-llm", "tx2"],
+            )
+
+        with self.subTest(case="prior_turn_boundary_preserved"):
+            rows_boundary = [
+                _live_row(
+                    "begin1",
+                    "INVOCATION_STARTING",
+                    "21:39:05.100000",
+                    inv="inv-1",
+                    initial_num_steps=0,
+                ),
+                _live_row(
+                    "done1",
+                    "INVOCATION_COMPLETED",
+                    "21:39:08.500000",
+                    inv="inv-1",
+                ),
+                _live_row(
+                    "old-pre",
+                    "TOOL_COMPLETED",
+                    "21:39:08",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="read_file",
+                ),
+                _live_row(
+                    "begin2",
+                    "INVOCATION_STARTING",
+                    "21:39:11.050000",
+                    inv="inv-2",
+                    initial_num_steps=1,
+                ),
+                _live_row(
+                    "hook-llm2",
+                    "LLM_RESPONSE",
+                    "21:39:11.200000",
+                    inv="inv-2",
+                    step_index=1,
+                    source="hook",
+                    transcript_pending=True,
+                ),
+                _live_row(
+                    "tx2-live",
+                    "TOOL_COMPLETED",
+                    "21:39:10",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="run_command",
+                ),
+            ]
+            self._write_dry_envelope(rows_boundary, "outbox-1-skew.json")
+            payload_boundary = self._main_json(["inspect"])
+            self.assertEqual(
+                [e["event_id"] for e in payload_boundary["events"]],
+                ["begin1", "old-pre", "done1", "begin2", "hook-llm2", "tx2-live"],
+            )
+
+    def test_hook_pairing_rejects_cross_turn_and_distinct_span_collisions(
+        self,
+    ) -> None:
+        s1 = "aaaa1111bbbb2222"
+        s2 = "cccc3333dddd4444"
+
+        with self.subTest(case="cross_turn_colliding_span_unreplaced"):
+            rows_a1 = [
+                _live_row(
+                    "b-1",
+                    "INVOCATION_STARTING",
+                    "00:00:10.050000",
+                    inv="inv-1",
+                    initial_num_steps=1,
+                ),
+                {
+                    **_live_row(
+                        "start-1",
+                        "TOOL_STARTING",
+                        "00:00:10.200000",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "tx-1",
+                        "TOOL_COMPLETED",
+                        "00:00:10",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        exit_code=0,
+                    ),
+                    "span_id": s1,
+                },
+                _live_row(
+                    "b-2",
+                    "INVOCATION_STARTING",
+                    "00:00:20.050000",
+                    inv="inv-2",
+                    initial_num_steps=1,
+                ),
+                {
+                    **_live_row(
+                        "prov-2",
+                        "TOOL_COMPLETED",
+                        "00:00:20.300000",
+                        inv="inv-2",
+                        step_index=2,
+                        tool_name="run_command",
+                        exit_code=0,
+                        transcript_pending=True,
+                    ),
+                    "span_id": s1,
+                },
+            ]
+            self._write_dry_envelope(rows_a1, "outbox-1-pair.json")
+            payload_a1 = self._main_json(["inspect"])
+            self.assertEqual(payload_a1["provisional_hidden"], 0)
+            self.assertEqual(
+                [e["event_id"] for e in payload_a1["events"]],
+                ["b-1", "start-1", "tx-1", "b-2", "prov-2"],
+            )
+
+        with self.subTest(case="cross_turn_colliding_span_distinct_id_replaced"):
+            rows_a2 = [
+                _live_row(
+                    "b-1",
+                    "INVOCATION_STARTING",
+                    "00:00:10.050000",
+                    inv="inv-1",
+                    initial_num_steps=1,
+                ),
+                {
+                    **_live_row(
+                        "start-1",
+                        "TOOL_STARTING",
+                        "00:00:10.200000",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        tool_call_id="tc-1",
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "tx-1",
+                        "TOOL_COMPLETED",
+                        "00:00:10",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        tool_call_id="tc-1",
+                        exit_code=0,
+                    ),
+                    "span_id": s1,
+                },
+                _live_row(
+                    "b-2",
+                    "INVOCATION_STARTING",
+                    "00:00:20.050000",
+                    inv="inv-2",
+                    initial_num_steps=1,
+                ),
+                {
+                    **_live_row(
+                        "prov-2",
+                        "TOOL_COMPLETED",
+                        "00:00:20.300000",
+                        inv="inv-2",
+                        step_index=2,
+                        tool_name="read_file",
+                        tool_call_id="tc-2",
+                        transcript_pending=True,
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "tx-2",
+                        "TOOL_COMPLETED",
+                        "00:00:20",
+                        inv="inv-2",
+                        step_index=2,
+                        tool_name="read_file",
+                        tool_call_id="tc-2",
+                    ),
+                    "span_id": s1,
+                },
+            ]
+            self._write_dry_envelope(rows_a2, "outbox-1-pair.json")
+            payload_a2 = self._main_json(["inspect"])
+            self.assertEqual(payload_a2["provisional_hidden"], 1)
+            self.assertEqual(
+                [e["event_id"] for e in payload_a2["events"]],
+                ["b-1", "start-1", "tx-1", "b-2", "tx-2"],
+            )
+
+        with self.subTest(case="same_turn_distinct_span_unreplaced"):
+            rows_b = [
+                _live_row(
+                    "b-1",
+                    "INVOCATION_STARTING",
+                    "00:00:10.050000",
+                    inv="inv-1",
+                    initial_num_steps=1,
+                ),
+                {
+                    **_live_row(
+                        "start-1",
+                        "TOOL_STARTING",
+                        "00:00:10.200000",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "tx-1",
+                        "TOOL_COMPLETED",
+                        "00:00:10",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        exit_code=0,
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "prov-2",
+                        "TOOL_COMPLETED",
+                        "00:00:12.400000",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        exit_code=2,
+                        transcript_pending=True,
+                    ),
+                    "span_id": s2,
+                },
+            ]
+            self._write_dry_envelope(rows_b, "outbox-1-pair.json")
+            payload_b = self._main_json(["inspect"])
+            self.assertEqual(payload_b["provisional_hidden"], 0)
+            self.assertEqual(
+                [e["event_id"] for e in payload_b["events"]],
+                ["b-1", "start-1", "tx-1", "prov-2"],
+            )
+
+        with self.subTest(case="same_turn_colliding_span_distinct_id_unmerged"):
+            rows_b2 = [
+                _live_row(
+                    "b-1",
+                    "INVOCATION_STARTING",
+                    "00:00:10.050000",
+                    inv="inv-1",
+                    initial_num_steps=1,
+                ),
+                {
+                    **_live_row(
+                        "start-1",
+                        "TOOL_STARTING",
+                        "00:00:10.200000",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        tool_call_id="tc-1",
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "prov-2",
+                        "TOOL_COMPLETED",
+                        "00:00:12.400000",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        tool_call_id="tc-2",
+                        exit_code=2,
+                        transcript_pending=True,
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "tx-1",
+                        "TOOL_COMPLETED",
+                        "00:00:10",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        tool_call_id="tc-1",
+                        exit_code=0,
+                    ),
+                    "span_id": s1,
+                },
+            ]
+            self._write_dry_envelope(rows_b2, "outbox-1-pair.json")
+            payload_b2 = self._main_json(["inspect"])
+            self.assertEqual(payload_b2["provisional_hidden"], 0)
+            self.assertEqual(
+                [e["event_id"] for e in payload_b2["events"]],
+                ["b-1", "start-1", "tx-1", "prov-2"],
+            )
+
+        with self.subTest(case="same_turn_colliding_span_incompatible_tool_and_ooo_start"):
+            # Same-turn colliding span with incompatible tools must not merge;
+            # out-of-order TOOL_STARTING across invocations/distinct spans must not hijack prov-1.
+            rows_c = [
+                _live_row(
+                    "b-1",
+                    "INVOCATION_STARTING",
+                    "00:00:10.050000",
+                    inv="inv-1",
+                    initial_num_steps=1,
+                ),
+                {
+                    **_live_row(
+                        "prov-1",
+                        "TOOL_COMPLETED",
+                        "00:00:10.200000",
+                        inv="inv-1",
+                        step_index=2,
+                        tool_name="run_command",
+                        exit_code=0,
+                        transcript_pending=True,
+                    ),
+                    "span_id": s1,
+                },
+                _live_row(
+                    "b-2",
+                    "INVOCATION_STARTING",
+                    "00:00:20.050000",
+                    inv="inv-2",
+                    initial_num_steps=1,
+                ),
+                {
+                    **_live_row(
+                        "start-2",
+                        "TOOL_STARTING",
+                        "00:00:20.200000",
+                        inv="inv-2",
+                        step_index=2,
+                        tool_name="run_command",
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "prov-2-diff-tool",
+                        "TOOL_COMPLETED",
+                        "00:00:20.400000",
+                        inv="inv-2",
+                        step_index=2,
+                        tool_name="read_file",
+                        transcript_pending=True,
+                    ),
+                    "span_id": s1,
+                },
+                {
+                    **_live_row(
+                        "tx-2-run",
+                        "TOOL_COMPLETED",
+                        "00:00:20",
+                        inv="inv-2",
+                        step_index=2,
+                        tool_name="run_command",
+                        exit_code=0,
+                    ),
+                    "span_id": s1,
+                },
+            ]
+            self._write_dry_envelope(rows_c, "outbox-1-pair.json")
+            payload_c = self._main_json(["inspect"])
+            self.assertEqual(payload_c["provisional_hidden"], 0)
+            self.assertEqual(
+                [e["event_id"] for e in payload_c["events"]],
+                ["b-1", "prov-1", "b-2", "start-2", "tx-2-run", "prov-2-diff-tool"],
+            )
+
+    def test_negative_clock_skew_replaces_provisional_and_preserves_resumed_and_reused_order(
+        self,
+    ) -> None:
+        with self.subTest(case="negative_skew_tool_replaces_provisional"):
+            rows_skew = [
+                _live_row(
+                    "begin",
+                    "INVOCATION_STARTING",
+                    "10:00:10.200000",
+                    inv="inv-1",
+                    initial_num_steps=1,
+                ),
+                _live_row(
+                    "start",
+                    "TOOL_STARTING",
+                    "10:00:10.300000",
+                    inv="inv-1",
+                    step_index=2,
+                    tool_name="run_command",
+                    tool_call_id="c1",
+                ),
+                _live_row(
+                    "prov",
+                    "TOOL_COMPLETED",
+                    "10:00:10.500000",
+                    inv="inv-1",
+                    step_index=2,
+                    tool_name="run_command",
+                    tool_call_id="c1",
+                    transcript_pending=True,
+                ),
+                _live_row(
+                    "auth",
+                    "TOOL_COMPLETED",
+                    "10:00:09",
+                    inv="inv-1",
+                    step_index=2,
+                    tool_name="run_command",
+                    tool_call_id="c1",
+                    exit_code=0,
+                ),
+            ]
+            self._write_dry_envelope(rows_skew, "outbox-1-skew.json")
+            payload = self._main_json(["inspect"])
+            self.assertEqual(payload["provisional_hidden"], 1)
+            self.assertEqual(
+                [e["event_id"] for e in payload["events"]],
+                ["begin", "start", "auth"],
+            )
+
+        with self.subTest(case="negative_skew_does_not_cross_prior_turn_boundary"):
+            rows_cross = [
+                _live_row(
+                    "begin1",
+                    "INVOCATION_STARTING",
+                    "10:00:05.100000",
+                    inv="inv-1",
+                    initial_num_steps=0,
+                ),
+                _live_row(
+                    "done1",
+                    "INVOCATION_COMPLETED",
+                    "10:00:09.000000",
+                    inv="inv-1",
+                ),
+                _live_row(
+                    "t1-auth",
+                    "TOOL_COMPLETED",
+                    "10:00:08",
+                    inv="inv-1",
+                    step_index=2,
+                    tool_name="run_command",
+                    exit_code=0,
+                ),
+                _live_row(
+                    "begin2",
+                    "INVOCATION_STARTING",
+                    "10:00:10.200000",
+                    inv="inv-2",
+                    initial_num_steps=1,
+                ),
+                _live_row(
+                    "start2",
+                    "TOOL_STARTING",
+                    "10:00:10.300000",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="run_command",
+                ),
+                _live_row(
+                    "prov2",
+                    "TOOL_COMPLETED",
+                    "10:00:10.500000",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="run_command",
+                    transcript_pending=True,
+                ),
+            ]
+            self._write_dry_envelope(rows_cross, "outbox-1-skew.json")
+            payload_cross = self._main_json(["inspect"])
+            self.assertEqual(payload_cross["provisional_hidden"], 0)
+            self.assertEqual(
+                [e["event_id"] for e in payload_cross["events"]],
+                ["begin1", "t1-auth", "done1", "begin2", "start2", "prov2"],
+            )
+
+        with self.subTest(case="resumed_first_turn_reused_step_stays_after_begin"):
+            rows_resumed = [
+                _live_row(
+                    "begin",
+                    "INVOCATION_STARTING",
+                    "10:00:30.500000",
+                    inv="inv-1",
+                    initial_num_steps=10,
+                ),
+                _live_row(
+                    "llm2",
+                    "LLM_RESPONSE",
+                    "10:00:30",
+                    inv="inv-1",
+                    step_index=2,
+                ),
+            ]
+            self._write_dry_envelope(rows_resumed, "outbox-1-skew.json")
+            payload_resumed = self._main_json(["inspect"])
+            self.assertEqual(
+                [e["event_id"] for e in payload_resumed["events"]],
+                ["begin", "llm2"],
+            )
+
+        with self.subTest(case="same_turn_reused_provisional_after_higher_step_llm"):
+            rows_reused = [
+                _live_row(
+                    "begin",
+                    "INVOCATION_STARTING",
+                    "10:00:10.000000",
+                    inv="inv-1",
+                    initial_num_steps=0,
+                ),
+                _live_row(
+                    "llm5",
+                    "LLM_RESPONSE",
+                    "10:00:10",
+                    inv="inv-1",
+                    step_index=5,
+                ),
+                _live_row(
+                    "prov2",
+                    "TOOL_COMPLETED",
+                    "10:00:20.000000",
+                    inv="inv-1",
+                    step_index=2,
+                    tool_name="run_command",
+                    transcript_pending=True,
+                ),
+            ]
+            self._write_dry_envelope(rows_reused, "outbox-1-skew.json")
+            payload_reused = self._main_json(["inspect"])
+            self.assertEqual(
+                [e["event_id"] for e in payload_reused["events"]],
+                ["begin", "llm5", "prov2"],
+            )
+
+    def test_seen_rows_keeps_distinct_same_epoch_non_spooled_reused_steps(
+        self,
+    ) -> None:
+        ti = _trace_inspector()
+        seen = ti._SeenRows()
+        rk = schema.deterministic_event_id("sess-nonspooled", "TOOL_COMPLETED", 2, "tool")
+        self.assertFalse(
+            seen.check_or_mark(
+                "sess-nonspooled",
+                spooled=False,
+                epoch=0,
+                sig=("sess-nonspooled:inv-1", "span-1", "tc-1", "OK", 0),
+                rk=rk,
+            )
+        )
+        # Re-polling the identical non-spooled row stays deduplicated.
+        self.assertTrue(
+            seen.check_or_mark(
+                "sess-nonspooled",
+                spooled=False,
+                epoch=0,
+                sig=("sess-nonspooled:inv-1", "span-1", "tc-1", "OK", 0),
+                rk=rk,
+            )
+        )
+        # A distinct reused-step non-spooled row at the same (sid, epoch, rk)
+        # must NOT be dropped.
+        self.assertFalse(
+            seen.check_or_mark(
+                "sess-nonspooled",
+                spooled=False,
+                epoch=0,
+                sig=("sess-nonspooled:inv-2", "span-2", "tc-2", "ERROR", 2),
+                rk=rk,
+            )
+        )
+
+    def test_hook_failure_override_merges_into_reconciled_tool_span_without_duplicates(
+        self,
+    ) -> None:
+        # (a) When a lagging hook reports a failure override for an already
+        # reconciled OK transcript span, inspect merges it into a single ERROR
+        # TOOL_COMPLETED row (no duplicate, no stranded provisional row).
+        span_id = "ad1e1f1cea302211"
+        tx_row = {
+            **_live_row(
+                "tx-ok",
+                "TOOL_COMPLETED",
+                "18:00:01",
+                inv="inv-1",
+                step_index=5,
+                tool_name="run_command",
+                tool_call_id="cid-1",
+            ),
+            "span_id": span_id,
+            "content": json.dumps(
+                {"tool": "run_command", "tool_call_id": "cid-1", "result": "partial output"}
+            ),
+        }
+        override_row = {
+            **_live_row(
+                "hook-fail-ov",
+                "TOOL_COMPLETED",
+                "18:00:01.400000",
+                inv="inv-1",
+                step_index=5,
+                tool_name="run_command",
+                tool_call_id="cid-1",
+                exit_code=2,
+            ),
+            "span_id": span_id,
+            "status": "ERROR",
+            "error_message": "Command exited with code 2",
+            "attributes": json.dumps({
+                "tool_name": "run_command",
+                "tool_call_id": "cid-1",
+                "step_index": 5,
+                "exit_code": 2,
+                "hook_failure_override": True,
+            }),
+        }
+        self._write_dry_envelope(
+            [
+                _live_row(
+                    "begin",
+                    "INVOCATION_STARTING",
+                    "18:00:00.500000",
+                    inv="inv-1",
+                    initial_num_steps=0,
+                ),
+                {
+                    **_live_row(
+                        "start-1",
+                        "TOOL_STARTING",
+                        "18:00:00.800000",
+                        inv="inv-1",
+                        step_index=5,
+                        tool_name="run_command",
+                        tool_call_id="cid-1",
+                    ),
+                    "span_id": span_id,
+                },
+                tx_row,
+                override_row,
+            ],
+            "outbox-1-override-merge.json",
+        )
+        payload = self._main_json(["inspect"])
+        self.assertEqual(payload["provisional_hidden"], 1)
+        self.assertEqual(payload["total_events"], 3)
+        tcs = [
+            e
+            for e in payload["events"]
+            if e["event_type"] == "TOOL_COMPLETED" and e["span_id"] == span_id
+        ]
+        self.assertEqual(len(tcs), 1)
+        self.assertEqual(tcs[0]["status"], "ERROR")
+        self.assertFalse(tcs[0].get("provisional", False))
+        self.assertEqual(tcs[0]["error_message"], "Command exited with code 2")
+        self.assertEqual(tcs[0]["exit_code"], 2)
+
+        # (b) When the earlier OK transcript row was already drained from spool,
+        # the standalone hook_failure_override row is still surfaced.
+        self._write_dry_envelope([override_row], "outbox-1-override-merge.json")
+        payload_solo = self._main_json(["inspect"])
+        self.assertEqual(payload_solo["provisional_hidden"], 0)
+        tcs_solo = [
+            e
+            for e in payload_solo["events"]
+            if e["event_type"] == "TOOL_COMPLETED" and e["span_id"] == span_id
+        ]
+        self.assertEqual(len(tcs_solo), 1)
+        self.assertEqual(tcs_solo[0]["status"], "ERROR")
+        self.assertFalse(tcs_solo[0].get("provisional", False))
+
+    def test_override_merge_overwrites_zero_exit_code_with_nonzero(self) -> None:
+        """Non-zero hook_failure_override exit_code replaces stale exit_code=0."""
+        span_id = "dddd4444eeee5555"
+        tx_row = {
+            "event_id": "tx-zero",
+            "event_type": "TOOL_COMPLETED",
+            "span_id": span_id,
+            "status": "OK",
+            "error_message": None,
+            "attributes": json.dumps({
+                "tool_name": "run_command",
+                "tool_call_id": "cid-z",
+                "step_index": 5,
+                "exit_code": 0,
+            }),
+            "content": json.dumps({
+                "tool": "run_command",
+                "tool_call_id": "cid-z",
+                "exit_code": 0,
+                "result": "out",
+            }),
+        }
+        ov_nonzero = {
+            "event_id": "ov-2",
+            "event_type": "TOOL_COMPLETED",
+            "span_id": span_id,
+            "status": "ERROR",
+            "error_message": "Command exited with code 2",
+            "attributes": json.dumps({
+                "tool_name": "run_command",
+                "tool_call_id": "cid-z",
+                "step_index": 5,
+                "exit_code": 2,
+                "hook_failure_override": True,
+            }),
+            "content": json.dumps({
+                "tool": "run_command",
+                "tool_call_id": "cid-z",
+                "exit_code": 2,
+                "result": "err",
+            }),
+        }
+        ti = _trace_inspector()
+        merged = ti._merge_hook_failure_override(tx_row, ov_nonzero)
+        self.assertEqual(merged["status"], "ERROR")
+        self.assertEqual(json.loads(merged["attributes"])["exit_code"], 2)
+        self.assertEqual(json.loads(merged["content"])["exit_code"], 2)
+
+        # A zero override exit_code must never overwrite an existing non-zero exit_code.
+        ov_zero = dict(
+            ov_nonzero,
+            attributes=json.dumps({
+                "tool_name": "run_command",
+                "exit_code": 0,
+                "hook_failure_override": True,
+            }),
+            content=json.dumps({"tool": "run_command", "exit_code": 0}),
+        )
+        kept = ti._merge_hook_failure_override(merged, ov_zero)
+        self.assertEqual(json.loads(kept["attributes"])["exit_code"], 2)
+        self.assertEqual(json.loads(kept["content"])["exit_code"], 2)
+
+    def test_overlapping_reused_step_provisional_rows_and_out_of_order_closed_calls(
+        self,
+    ) -> None:
+        """Overlapping reused-step calls pair with their provisional rows and sort closed ends."""
+        items = [
+            (
+                (10.0, 0),
+                _live_row(
+                    "b-1",
+                    "INVOCATION_STARTING",
+                    "00:00:10.000000",
+                    inv="inv-1",
+                    initial_num_steps=0,
+                ),
+            ),
+            (
+                (10.1, 1),
+                {
+                    **_live_row(
+                        "s-1",
+                        "TOOL_STARTING",
+                        "00:00:10.100000",
+                        inv="inv-1",
+                        step_index=5,
+                        tool_name="run_command",
+                        tool_call_id="c1",
+                    ),
+                    "span_id": "aaaa1111aaaa1111",
+                },
+            ),
+            (
+                (10.2, 2),
+                {
+                    **_live_row(
+                        "s-2",
+                        "TOOL_STARTING",
+                        "00:00:10.200000",
+                        inv="inv-1",
+                        step_index=5,
+                        tool_name="run_command",
+                        tool_call_id="c2",
+                    ),
+                    "span_id": "bbbb2222bbbb2222",
+                },
+            ),
+            # c2 finishes BEFORE c1 (out-of-order closed end times).
+            (
+                (10.3, 3),
+                {
+                    **_live_row(
+                        "p-2",
+                        "TOOL_COMPLETED",
+                        "00:00:10.300000",
+                        inv="inv-1",
+                        step_index=5,
+                        tool_name="run_command",
+                        tool_call_id="c2",
+                        transcript_pending=True,
+                    ),
+                    "span_id": "bbbb2222bbbb2222",
+                },
+            ),
+            (
+                (10.9, 4),
+                {
+                    **_live_row(
+                        "p-1",
+                        "TOOL_COMPLETED",
+                        "00:00:10.900000",
+                        inv="inv-1",
+                        step_index=5,
+                        tool_name="run_command",
+                        tool_call_id="c1",
+                        transcript_pending=True,
+                    ),
+                    "span_id": "aaaa1111aaaa1111",
+                },
+            ),
+            (
+                (10.0, 5),
+                {
+                    **_live_row(
+                        "tx-2",
+                        "TOOL_COMPLETED",
+                        "00:00:10",
+                        inv="inv-1",
+                        step_index=5,
+                        tool_name="run_command",
+                        tool_call_id="c2",
+                    ),
+                    "span_id": "bbbb2222bbbb2222",
+                },
+            ),
+            (
+                (10.0, 6),
+                {
+                    **_live_row(
+                        "tx-1",
+                        "TOOL_COMPLETED",
+                        "00:00:10",
+                        inv="inv-1",
+                        step_index=5,
+                        tool_name="run_command",
+                        tool_call_id="c1",
+                    ),
+                    "span_id": "aaaa1111aaaa1111",
+                },
+            ),
+        ]
+        ti = _trace_inspector()
+        tl = ti._timeline(items)
+        tcs = [r for r in tl if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual([r["event_id"] for r in tcs], ["tx-2", "tx-1"])
+        self.assertTrue(
+            all(
+                not json.loads(str(r["attributes"])).get("transcript_pending")
+                for r in tcs
+            )
+        )
+
+        # Direct _StepCallIndex test: C0 ends at 10.9 while C1 ends at 10.3;
+        # closed_end_ats is sorted ascending and matches C0 at step_at=10.5.
+        c0 = ti._HookCall(
+            inv="inv-a",
+            step=5,
+            span_id="sp0",
+            tool_name="read_file",
+            tool_call_id="",
+            turn_start_at=10.0,
+            first_step=0,
+            prev_turn_at=0.0,
+            earlier_end_at=0.0,
+            started=True,
+            start_key=(10.1, 0),
+            end_key=(10.9, 2),
+        )
+        c1 = ti._HookCall(
+            inv="inv-b",
+            step=5,
+            span_id="sp1",
+            tool_name="read_file",
+            tool_call_id="",
+            turn_start_at=10.0,
+            first_step=0,
+            prev_turn_at=0.0,
+            earlier_end_at=10.1,
+            started=True,
+            start_key=(10.2, 1),
+            end_key=(10.3, 3),
+        )
+        idx = ti._StepCallIndex([c0, c1])
+        self.assertEqual(idx.closed_indices, [0, 1])
+        matched = idx.match(
+            step_at=10.5,
+            s_inv="",
+            s_span="",
+            s_tool="read_file",
+            s_id="",
+            s_code=None,
+            s_failed=False,
+        )
+        self.assertIs(matched, c0)
+
+    def test_non_spooled_tail_baseline_composite_key_and_hook_llm_skew_cap(
+        self,
+    ) -> None:
+        """Non-spooled tail uses composite baseline keys and respects hook_llm skew cap."""
+        # (a) Non-spooled _TranscriptCursor.baseline_keys stores composite
+        # ((inv, cid, status, ec), rk) keys so Turn-2 reused-step rows are not dropped.
+        tx_path = self.root / "tail_composite.jsonl"
+        tx_path.write_text(
+            json.dumps({
+                "step_index": 0,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "content": "turn 1",
+                "created_at": "2026-04-01T10:00:00Z",
+            })
+            + "\n"
+            + json.dumps({
+                "step_index": 5,
+                "source": "MODEL",
+                "type": "RUN_COMMAND",
+                "status": "DONE",
+                "tool_call_id": "c1",
+                "content": "ok",
+                "created_at": "2026-04-01T10:00:01Z",
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        ti = _trace_inspector()
+        b_size = ti._baseline_size(tx_path)
+        cursor = ti._TranscriptCursor(tx_path, baseline=b_size)
+        with tx_path.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({
+                    "step_index": 1,
+                    "source": "USER",
+                    "type": "USER_INPUT",
+                    "content": "turn 2",
+                    "created_at": "2026-04-01T10:01:00Z",
+                })
+                + "\n"
+                + json.dumps({
+                    "step_index": 5,
+                    "source": "MODEL",
+                    "type": "RUN_COMMAND",
+                    "status": "DONE",
+                    "tool_call_id": "c2",
+                    "content": "ok",
+                    "created_at": "2026-04-01T10:01:01Z",
+                })
+                + "\n"
+            )
+        cursor.poll()
+        cfg = importlib.import_module("config").resolve_config(env=self._env())
+        bkeys = cursor.baseline_keys("conv-tail-comp", cfg)
+        self.assertIsNotNone(bkeys)
+        assert bkeys is not None
+        self.assertTrue(all(isinstance(k, tuple) and len(k) == 2 for k in bkeys))
+
+        t_rows = [
+            _live_row("ev-u1", "USER_MESSAGE_RECEIVED", "10:00:00", inv="conv:inv-1"),
+            _live_row(
+                "ev-s5",
+                "TOOL_COMPLETED",
+                "10:00:01",
+                inv="conv:inv-1",
+                step_index=5,
+                tool_name="run_command",
+                tool_call_id="c1",
+            ),
+            _live_row("ev-u2", "USER_MESSAGE_RECEIVED", "10:01:00", inv="conv:inv-2"),
+            _live_row(
+                "ev-s5",
+                "TOOL_COMPLETED",
+                "10:01:01",
+                inv="conv:inv-2",
+                step_index=5,
+                tool_name="run_command",
+                tool_call_id="c2",
+            ),
+        ]
+        base_set = frozenset(
+            ti._SeenRows.tx_baseline_key(r) for r in t_rows[:2]
+        )
+        opts = ti._ViewOptions(
+            source="auto",
+            transcript=None,
+            session=None,
+            event_types=None,
+            limit=0,
+            mode="full",
+            config_mode="full",
+            mode_flag="full",
+        )
+        tr = ti._TailRun(opts, as_json=True, once=False)
+        tr._started = True
+        tr._known_at_start = frozenset({"conv-tail-comp"})
+        sel = ti._Selection(
+            "conv-tail-comp",
+            "state",
+            [],
+            t_rows,
+            [],
+            known=frozenset({"conv-tail-comp"}),
+            baseline=base_set,
+            epoch=0,
+        )
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            tr.observe(sel, None)
+        self.assertEqual(tr.new_events, 2)
+
+        # (b) hook_llm_live_cursor skew cap: a hook LLM_RESPONSE within
+        # _TURN_START_SKEW_SEC advances a live-turn tool row, while one beyond
+        # the skew cap does not pull the earlier tool row after it.
+        within_skew = [
+            _live_row(
+                "beg",
+                "INVOCATION_STARTING",
+                "10:00:10.000000",
+                inv="inv-skew",
+                initial_num_steps=0,
+            ),
+            _live_row(
+                "hook-llm-near",
+                "LLM_RESPONSE",
+                "10:00:12.000000",
+                inv="inv-skew",
+                step_index=1,
+                source="hook",
+            ),
+            _live_row(
+                "tx-tool",
+                "TOOL_COMPLETED",
+                "10:00:10",
+                inv="inv-skew",
+                step_index=2,
+                tool_name="read_file",
+            ),
+        ]
+        self._write_dry_envelope(within_skew, "outbox-1-skew-near.json")
+        p_near = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in p_near["events"]],
+            ["beg", "hook-llm-near", "tx-tool"],
+        )
+
+        beyond_skew = [
+            _live_row(
+                "beg",
+                "INVOCATION_STARTING",
+                "10:00:10.000000",
+                inv="inv-skew",
+                initial_num_steps=0,
+            ),
+            _live_row(
+                "hook-llm-far",
+                "LLM_RESPONSE",
+                "10:00:25.000000",
+                inv="inv-skew",
+                step_index=1,
+                source="hook",
+            ),
+            _live_row(
+                "tx-tool",
+                "TOOL_COMPLETED",
+                "10:00:10",
+                inv="inv-skew",
+                step_index=2,
+                tool_name="read_file",
+            ),
+        ]
+        self._write_dry_envelope(beyond_skew, "outbox-1-skew-near.json")
+        p_far = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in p_far["events"]],
+            ["beg", "tx-tool", "hook-llm-far"],
+        )
+
+    def test_overlapping_same_step_calls_hide_both_provisional_rows(
+        self,
+    ) -> None:
+        """Overlapping same-step calls in one turn hide both provisional rows."""
+        import trace_inspector as ti
+
+        def _mk(
+            ts: float,
+            et: str,
+            inv: str,
+            span: str,
+            step: int | None,
+            tool: str,
+            cid: str,
+            *,
+            prov: bool = False,
+        ) -> tuple[tuple[object, ...], dict[str, object]]:
+            attrs: dict[str, object] = {}
+            if step is not None:
+                attrs["step_index"] = step
+            if tool:
+                attrs["tool_name"] = tool
+            if cid:
+                attrs["tool_call_id"] = cid
+            if prov:
+                attrs["transcript_pending"] = True
+            return (
+                (ts, "f", int(ts * 1000)),
+                {
+                    "event_type": et,
+                    "invocation_id": inv,
+                    "span_id": span,
+                    "status": "OK",
+                    "attributes": json.dumps(attrs),
+                    "content": json.dumps({"tool": tool, "tool_call_id": cid}),
+                },
+            )
+
+        for tx_ts in (10.0, 10.15):
+            with self.subTest(tx_ts=tx_ts):
+                items = [
+                    _mk(10.0, "INVOCATION_STARTING", "inv-1", "inv1", None, "", ""),
+                    _mk(10.2, "TOOL_STARTING", "inv-1", "s-cmd", 5, "run_command", "c1"),
+                    _mk(10.3, "TOOL_STARTING", "inv-1", "s-rf", 5, "read_file", "c2"),
+                    _mk(10.5, "TOOL_COMPLETED", "inv-1", "s-rf", 5, "read_file", "c2", prov=True),
+                    _mk(10.8, "TOOL_COMPLETED", "inv-1", "s-cmd", 5, "run_command", "c1", prov=True),
+                    _mk(tx_ts, "TOOL_COMPLETED", "inv-1", "tx-s1", 5, "run_command", ""),
+                    _mk(tx_ts, "TOOL_COMPLETED", "inv-1", "tx-s2", 5, "read_file", ""),
+                ]
+                out = ti._timeline(items)
+                comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+                self.assertEqual(len(comps), 2)
+                self.assertTrue(
+                    all(
+                        not json.loads(str(r["attributes"])).get("transcript_pending")
+                        for r in comps
+                    )
+                )
+
+    def test_failure_override_is_invocation_scoped_when_call_id_and_span_repeat(
+        self,
+    ) -> None:
+        """Turn-2 hook_failure_override never leaks onto Turn-1 rows sharing span or call ID."""
+        import trace_inspector as ti
+
+        items = [
+            (
+                (10.0, "f", 1),
+                {
+                    "event_type": "INVOCATION_STARTING",
+                    "invocation_id": "inv-1",
+                    "span_id": "i1",
+                    "attributes": "{}",
+                    "content": "{}",
+                },
+            ),
+            (
+                (10.5, "f", 2),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": "span-call0",
+                    "status": "OK",
+                    "attributes": json.dumps(
+                        {"step_index": 2, "tool_name": "run_command", "tool_call_id": "call_0", "exit_code": 0}
+                    ),
+                    "content": json.dumps(
+                        {"tool": "run_command", "tool_call_id": "call_0", "exit_code": 0}
+                    ),
+                },
+            ),
+            (
+                (20.0, "f", 3),
+                {
+                    "event_type": "INVOCATION_STARTING",
+                    "invocation_id": "inv-2",
+                    "span_id": "i2",
+                    "attributes": "{}",
+                    "content": "{}",
+                },
+            ),
+            (
+                (20.5, "f", 4),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-2",
+                    "span_id": "span-call0",
+                    "status": "OK",
+                    "attributes": json.dumps(
+                        {"step_index": 2, "tool_name": "run_command", "tool_call_id": "call_0", "exit_code": 0}
+                    ),
+                    "content": json.dumps(
+                        {"tool": "run_command", "tool_call_id": "call_0", "exit_code": 0}
+                    ),
+                },
+            ),
+            (
+                (20.8, "f", 5),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-2",
+                    "span_id": "span-call0",
+                    "status": "ERROR",
+                    "error_message": "turn2 boom",
+                    "attributes": json.dumps(
+                        {
+                            "step_index": 2,
+                            "tool_name": "run_command",
+                            "tool_call_id": "call_0",
+                            "exit_code": 2,
+                            "hook_failure_override": True,
+                        }
+                    ),
+                    "content": json.dumps(
+                        {"tool": "run_command", "tool_call_id": "call_0", "exit_code": 2}
+                    ),
+                },
+            ),
+        ]
+        out = ti._timeline(items)
+        comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(comps), 2)
+        by_inv = {r["invocation_id"]: r for r in comps}
+        self.assertEqual(by_inv["inv-1"]["status"], "OK")
+        self.assertEqual(by_inv["inv-2"]["status"], "ERROR")
+        self.assertEqual(
+            json.loads(str(by_inv["inv-2"]["attributes"])).get("exit_code"), 2
+        )
+
+    def test_exact_id_and_span_match_survive_subsec_and_cross_second_sibling(
+        self,
+    ) -> None:
+        """Exact ID/span matches survive subsecond timestamps and later-second sibling ends."""
+        import trace_inspector as ti
+
+        def _mk(
+            ts: float,
+            et: str,
+            inv: str,
+            span: str,
+            step: int | None,
+            tool: str,
+            cid: str,
+            *,
+            prov: bool = False,
+        ) -> tuple[tuple[object, ...], dict[str, object]]:
+            attrs: dict[str, object] = {}
+            if step is not None:
+                attrs["step_index"] = step
+            if tool:
+                attrs["tool_name"] = tool
+            if cid:
+                attrs["tool_call_id"] = cid
+            if prov:
+                attrs["transcript_pending"] = True
+            return (
+                (ts, "f", int(ts * 1000)),
+                {
+                    "event_type": et,
+                    "invocation_id": inv,
+                    "span_id": span,
+                    "status": "OK",
+                    "attributes": json.dumps(attrs),
+                    "content": json.dumps({"tool": tool, "tool_call_id": cid}),
+                },
+            )
+
+        for cid_pair in (("c1", "c2"), ("", "")):
+            with self.subTest(cid_pair=cid_pair):
+                items = [
+                    _mk(10.0, "INVOCATION_STARTING", "inv-1", "i1", None, "", ""),
+                    _mk(10.05, "TOOL_STARTING", "inv-1", "s1", 5, "run_command", cid_pair[0]),
+                    _mk(11.5, "TOOL_COMPLETED", "inv-1", "s1", 5, "run_command", cid_pair[0], prov=True),
+                    _mk(11.6, "TOOL_STARTING", "inv-1", "s2", 5, "run_command", cid_pair[1]),
+                    _mk(11.8, "TOOL_COMPLETED", "inv-1", "s2", 5, "run_command", cid_pair[1], prov=True),
+                    _mk(10.1, "TOOL_COMPLETED", "inv-1", "s1", 5, "run_command", cid_pair[0]),
+                    _mk(10.1, "TOOL_COMPLETED", "inv-1", "s2", 5, "run_command", cid_pair[1]),
+                ]
+                out = ti._timeline(items)
+                comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+                self.assertEqual(len(comps), 2)
+                self.assertTrue(
+                    all(
+                        not json.loads(str(r["attributes"])).get("transcript_pending")
+                        for r in comps
+                    )
+                )
+
+    def test_step_call_index_nested_lifo_closed_calls_match_in_order(
+        self,
+    ) -> None:
+        """Segment-tree closed call matcher handles deeply nested LIFO intervals cleanly."""
+        import trace_inspector as ti
+
+        n = 500
+        items: list[tuple[tuple[object, ...], dict[str, object]]] = []
+        seq = 0
+        for i in range(n):
+            inv = f"inv-{i}"
+            t_start = 1000.0 + i * 0.001
+            t_end = 10000.0 - i * 0.001
+            seq += 1
+            items.append((
+                (t_start, "f", seq),
+                {
+                    "event_type": "TOOL_STARTING",
+                    "invocation_id": inv,
+                    "span_id": f"s-{i}",
+                    "status": "OK",
+                    "attributes": json.dumps({"step_index": 5, "tool_name": "run_command"}),
+                    "content": json.dumps({"tool": "run_command"}),
+                },
+            ))
+            seq += 1
+            items.append((
+                (t_end, "f", seq),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": inv,
+                    "span_id": f"s-{i}",
+                    "status": "OK",
+                    "attributes": json.dumps(
+                        {"step_index": 5, "tool_name": "run_command", "transcript_pending": True}
+                    ),
+                    "content": json.dumps({"tool": "run_command"}),
+                },
+            ))
+            seq += 1
+            items.append((
+                (t_start + 0.0005, "f", seq),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "",
+                    "span_id": f"tx-{i}",
+                    "status": "OK",
+                    "attributes": json.dumps({"step_index": 5, "tool_name": "run_command"}),
+                    "content": json.dumps({"tool": "run_command"}),
+                },
+            ))
+        out = ti._timeline(items)
+        comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(comps), n)
+
+    def test_sequential_same_turn_parallel_siblings_with_starts_reconcile_in_timeline(
+        self,
+    ) -> None:
+        """Sequential started parallel siblings sharing a coarse step timestamp reconcile cleanly."""
+        import trace_inspector as ti
+
+        def _mk(
+            ts: float,
+            et: str,
+            inv: str,
+            span: str,
+            step: int | None,
+            tool: str,
+            cid: str,
+            *,
+            prov: bool = False,
+        ) -> tuple[tuple[object, ...], dict[str, object]]:
+            attrs: dict[str, object] = {}
+            if step is not None:
+                attrs["step_index"] = step
+            if tool:
+                attrs["tool_name"] = tool
+            if cid:
+                attrs["tool_call_id"] = cid
+            if prov:
+                attrs["transcript_pending"] = True
+            return (
+                (ts, "f", int(ts * 1000)),
+                {
+                    "event_type": et,
+                    "invocation_id": inv,
+                    "span_id": span,
+                    "status": "OK",
+                    "attributes": json.dumps(attrs),
+                    "content": json.dumps({"tool": tool, "tool_call_id": cid}),
+                },
+            )
+
+        cases = (
+            ("distinct_ids_diff_tools", "run_command", "c1", "view_file", "c2"),
+            ("distinct_ids_same_tool", "run_command", "c1", "run_command", "c2"),
+            ("idless_incompatible_tools", "run_command", "", "view_file", ""),
+        )
+        for label, t1, id1, t2, id2 in cases:
+            with self.subTest(case=label):
+                items = [
+                    _mk(9.0, "INVOCATION_STARTING", "inv-1", "i1", None, "", ""),
+                    _mk(10.1, "TOOL_STARTING", "inv-1", "sp-1", 5, t1, id1),
+                    _mk(11.2, "TOOL_COMPLETED", "inv-1", "sp-1", 5, t1, id1, prov=True),
+                    _mk(11.3, "TOOL_STARTING", "inv-1", "sp-2", 5, t2, id2),
+                    _mk(11.4, "TOOL_COMPLETED", "inv-1", "sp-2", 5, t2, id2, prov=True),
+                    _mk(10.0, "TOOL_COMPLETED", "inv-1", "tx-1", 5, t1, ""),
+                    _mk(10.0, "TOOL_COMPLETED", "inv-1", "tx-2", 5, t2, ""),
+                ]
+                out = ti._timeline(items)
+                comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+                self.assertEqual(len(comps), 2)
+                self.assertTrue(
+                    all(
+                        not json.loads(str(r["attributes"])).get("transcript_pending")
+                        for r in comps
+                    )
+                )
+
+        # Negative control: same-tool ID-less sequential retry still keeps earlier_end_at.
+        retry_items = [
+            _mk(9.0, "INVOCATION_STARTING", "inv-1", "i1", None, "", ""),
+            _mk(10.1, "TOOL_STARTING", "inv-1", "sp-1", 5, "run_command", ""),
+            _mk(11.2, "TOOL_COMPLETED", "inv-1", "sp-1", 5, "run_command", "", prov=True),
+            _mk(11.3, "TOOL_STARTING", "inv-1", "sp-2", 5, "run_command", ""),
+            _mk(11.4, "TOOL_COMPLETED", "inv-1", "sp-2", 5, "run_command", "", prov=True),
+            _mk(10.0, "TOOL_COMPLETED", "inv-1", "tx-1", 5, "run_command", ""),
+        ]
+        retry_out = ti._timeline(retry_items)
+        retry_comps = [r for r in retry_out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(retry_comps), 2)
+        retry_prov = [
+            r
+            for r in retry_comps
+            if json.loads(str(r["attributes"])).get("transcript_pending")
+        ]
+        self.assertEqual(len(retry_prov), 1)
+        self.assertEqual(retry_prov[0]["span_id"], "sp-2")
+
+    def test_step_call_index_handles_non_monotonic_late_tool_starting_skew(
+        self,
+    ) -> None:
+        """Non-monotonic start timestamps from skewed TOOL_STARTING do not skip earlier next_ats."""
+        import trace_inspector as ti
+
+        c0 = ti._HookCall(
+            inv="inv-1",
+            step=5,
+            span_id="s0",
+            tool_name="run_command",
+            tool_call_id="",
+            turn_start_at=9.0,
+            first_step=1,
+            prev_turn_at=0.0,
+            earlier_end_at=0.0,
+            started=True,
+            start_key=(10.0, "f", 1),
+            end_key=(10.5, "f", 2),
+        )
+        c1 = ti._HookCall(
+            inv="inv-1",
+            step=5,
+            span_id="s1",
+            tool_name="run_command",
+            tool_call_id="",
+            turn_start_at=9.0,
+            first_step=1,
+            prev_turn_at=0.0,
+            earlier_end_at=0.0,
+            started=True,
+            start_key=(15.0, "f", 5),
+            end_key=(11.0, "f", 3),
+        )
+        c2 = ti._HookCall(
+            inv="inv-1",
+            step=5,
+            span_id="s2",
+            tool_name="view_file",
+            tool_call_id="",
+            turn_start_at=9.0,
+            first_step=1,
+            prev_turn_at=0.0,
+            earlier_end_at=0.0,
+            started=True,
+            start_key=(10.2, "f", 4),
+            end_key=(11.2, "f", 6),
+        )
+        c3 = ti._HookCall(
+            inv="inv-1",
+            step=5,
+            span_id="s3",
+            tool_name="run_command",
+            tool_call_id="",
+            turn_start_at=9.0,
+            first_step=1,
+            prev_turn_at=0.0,
+            earlier_end_at=0.0,
+            started=True,
+            start_key=(11.4, "f", 7),
+            end_key=(11.5, "f", 8),
+        )
+        idx = ti._StepCallIndex([c0, c1, c2, c3])
+        self.assertEqual(idx.next_ats[0], c1.max_at)
+        self.assertEqual(idx.next_ats[1], c3.max_at)
+
+    def test_promoted_unattributed_tool_starting_migrates_unpassed_invocation(
+        self,
+    ) -> None:
+        """Promoting an unattributed TOOL_STARTING onto an invocation migrates unpassed tracking."""
+        import trace_inspector as ti
+
+        def _mk(
+            ts: float,
+            seq: int,
+            et: str,
+            inv: str,
+            span: str,
+            step: int | None,
+            tool: str,
+            cid: str = "",
+            *,
+            prov: bool = False,
+        ) -> tuple[tuple[object, ...], dict[str, object]]:
+            attrs: dict[str, object] = {}
+            if step is not None:
+                attrs["step_index"] = step
+            if tool:
+                attrs["tool_name"] = tool
+            if cid:
+                attrs["tool_call_id"] = cid
+            if prov:
+                attrs["transcript_pending"] = True
+            return (
+                (ts, "f", seq),
+                {
+                    "event_type": et,
+                    "invocation_id": inv,
+                    "span_id": span,
+                    "status": "OK",
+                    "attributes": json.dumps(attrs),
+                    "content": json.dumps({"tool": tool, "tool_call_id": cid}),
+                },
+            )
+
+        items = [
+            _mk(9.0, 0, "INVOCATION_STARTING", "inv-1", "i1", None, ""),
+            _mk(10.0, 1, "TOOL_STARTING", "", "sp-1", 5, "run_command", "c1"),
+            _mk(10.5, 2, "TOOL_COMPLETED", "inv-1", "sp-1", 5, "run_command", "c1", prov=True),
+            _mk(10.8, 3, "TOOL_STARTING", "inv-1", "sp-2", 5, "view_file", "c2"),
+            _mk(11.0, 4, "TOOL_COMPLETED", "inv-1", "sp-2", 5, "view_file", "c2", prov=True),
+            _mk(10.0, 5, "TOOL_COMPLETED", "inv-1", "tx-1", 5, "run_command", ""),
+            _mk(10.0, 6, "TOOL_COMPLETED", "inv-1", "tx-2", 5, "view_file", ""),
+        ]
+        out = ti._timeline(items)
+        comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(comps), 2)
+        self.assertTrue(
+            all(
+                not json.loads(str(r["attributes"])).get("transcript_pending")
+                for r in comps
+            )
+        )
+
+
+        # Also verify a delayed transcript flush attributed to a later turn
+        # still reconciles sp-1 (proving sp-1 was not falsely marked passed by
+        # its same-invocation parallel sibling sp-2 after inv promotion).
+        delayed_items = [
+            _mk(9.0, 0, "INVOCATION_STARTING", "inv-1", "i1", None, ""),
+            _mk(10.0, 1, "TOOL_STARTING", "", "sp-1", 5, "run_command", "c1"),
+            _mk(10.5, 2, "TOOL_COMPLETED", "inv-1", "sp-1", 5, "run_command", "c1", prov=True),
+            _mk(10.8, 3, "TOOL_STARTING", "inv-1", "sp-2", 5, "view_file", "c2"),
+            _mk(11.0, 4, "TOOL_COMPLETED", "inv-1", "sp-2", 5, "view_file", "c2", prov=True),
+            _mk(10.0, 5, "TOOL_COMPLETED", "inv-2", "tx-1", 5, "run_command", ""),
+            _mk(10.0, 6, "TOOL_COMPLETED", "inv-1", "tx-2", 5, "view_file", ""),
+        ]
+        delayed_out = ti._timeline(delayed_items)
+        delayed_comps = [r for r in delayed_out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(delayed_comps), 2)
+        self.assertTrue(
+            all(
+                not json.loads(str(r["attributes"])).get("transcript_pending")
+                for r in delayed_comps
+            )
+        )
+
+    def test_promoted_unattributed_and_wildcard_hooks_do_not_poison_earlier_end(
+        self,
+    ) -> None:
+        """Promoting inv or wildcard tool identity clears stale earlier_end_at trackers (>1s offset)."""
+        import trace_inspector as ti
+
+        def _mk(
+            ts: float,
+            seq: int,
+            et: str,
+            inv: str,
+            span: str,
+            step: int | None,
+            tool: str,
+            cid: str = "",
+            prov: bool = False,
+        ) -> tuple[tuple[float, str, int], dict[str, Any]]:
+            attrs: dict[str, Any] = {}
+            if step is not None:
+                attrs["step_index"] = step
+            if tool:
+                attrs["tool_name"] = tool
+            if cid:
+                attrs["tool_call_id"] = cid
+            if prov:
+                attrs["transcript_pending"] = True
+            return (
+                (ts, "f", seq),
+                {
+                    "event_type": et,
+                    "invocation_id": inv,
+                    "span_id": span,
+                    "status": "OK",
+                    "attributes": json.dumps(attrs),
+                    "content": json.dumps({"tool": tool, "tool_call_id": cid}),
+                },
+            )
+
+        # Case A: unattributed TOOL_STARTING promoted by attributed provisional.
+        items_a = [
+            _mk(9.0, 0, "INVOCATION_STARTING", "inv-1", "i1", None, ""),
+            _mk(11.2, 1, "TOOL_STARTING", "", "sp-1", 5, "run_command", "c1"),
+            _mk(11.5, 2, "TOOL_COMPLETED", "inv-1", "sp-1", 5, "run_command", "c1", prov=True),
+            _mk(11.8, 3, "TOOL_STARTING", "inv-1", "sp-2", 5, "view_file", "c2"),
+            _mk(11.9, 4, "TOOL_COMPLETED", "inv-1", "sp-2", 5, "view_file", "c2", prov=True),
+            _mk(10.0, 5, "TOOL_COMPLETED", "inv-1", "tx-1", 5, "run_command", ""),
+            _mk(10.0, 6, "TOOL_COMPLETED", "inv-1", "tx-2", 5, "view_file", ""),
+        ]
+        # Case B: unattributed provisional promoted by attributed late TOOL_STARTING.
+        items_b = [
+            _mk(9.0, 0, "INVOCATION_STARTING", "inv-1", "i1", None, ""),
+            _mk(11.2, 1, "TOOL_COMPLETED", "", "sp-1", 5, "run_command", "c1", prov=True),
+            _mk(11.5, 2, "TOOL_STARTING", "inv-1", "sp-1", 5, "run_command", "c1"),
+            _mk(11.8, 3, "TOOL_STARTING", "inv-1", "sp-2", 5, "view_file", "c2"),
+            _mk(11.9, 4, "TOOL_COMPLETED", "inv-1", "sp-2", 5, "view_file", "c2", prov=True),
+            _mk(10.0, 5, "TOOL_COMPLETED", "inv-1", "tx-1", 5, "run_command", ""),
+            _mk(10.0, 6, "TOOL_COMPLETED", "inv-1", "tx-2", 5, "view_file", ""),
+        ]
+        # Case C: attributed wildcard provisional upgraded by late TOOL_STARTING.
+        items_c = [
+            _mk(9.0, 0, "INVOCATION_STARTING", "inv-1", "i1", None, ""),
+            _mk(11.2, 1, "TOOL_COMPLETED", "inv-1", "sp-1", 5, "", "", prov=True),
+            _mk(11.5, 2, "TOOL_STARTING", "inv-1", "sp-1", 5, "run_command", "c1"),
+            _mk(11.8, 3, "TOOL_STARTING", "inv-1", "sp-2", 5, "view_file", "c2"),
+            _mk(11.9, 4, "TOOL_COMPLETED", "inv-1", "sp-2", 5, "view_file", "c2", prov=True),
+            _mk(10.0, 5, "TOOL_COMPLETED", "inv-1", "tx-1", 5, "run_command", ""),
+            _mk(10.0, 6, "TOOL_COMPLETED", "inv-1", "tx-2", 5, "view_file", ""),
+        ]
+        for label, items in (("start_to_prov", items_a), ("prov_to_start", items_b), ("wildcard_upgrade", items_c)):
+            with self.subTest(case=label):
+                out = ti._timeline(items)
+                comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+                self.assertEqual(len(comps), 2)
+                self.assertTrue(
+                    all(
+                        not json.loads(str(r["attributes"])).get("transcript_pending")
+                        for r in comps
+                    )
+                )
+
+        # Negative control: when an actual unattributed call stays unpromoted on
+        # step 5 at 11.2s, a later inv-1 sibling at 11.8s must still reject an
+        # older 10.0s transcript row from before that unattributed call.
+        items_unpromoted = [
+            _mk(9.0, 0, "INVOCATION_STARTING", "inv-1", "i1", None, ""),
+            _mk(11.2, 1, "TOOL_STARTING", "", "sp-unattr", 5, "run_command", "c0"),
+            _mk(11.8, 2, "TOOL_STARTING", "inv-1", "sp-2", 5, "view_file", "c2"),
+            _mk(11.9, 3, "TOOL_COMPLETED", "inv-1", "sp-2", 5, "view_file", "c2", prov=True),
+            _mk(10.0, 4, "TOOL_COMPLETED", "inv-1", "tx-2", 5, "view_file", ""),
+        ]
+        out_unpromoted = ti._timeline(items_unpromoted)
+        leftovers = [
+            r
+            for r in out_unpromoted
+            if r["event_type"] == "TOOL_COMPLETED"
+            and json.loads(str(r["attributes"])).get("transcript_pending") is True
+        ]
+        self.assertEqual([r["span_id"] for r in leftovers], ["sp-2"])
+
+    def test_failure_override_1to1_matching_and_zero_exit_clearing(self) -> None:
+        """Overrides match 1-to-1 by span/step/tool, consume duplicates, and clear exit_code=0."""
+        import trace_inspector as ti
+
+        def _row(
+            ts: float,
+            seq: int,
+            inv: str,
+            span: str,
+            step: int,
+            tool: str,
+            cid: str,
+            *,
+            status: str = "OK",
+            exit_code: int | None = None,
+            override: bool = False,
+            error_msg: str | None = None,
+        ) -> tuple[tuple[float, str, int], dict[str, Any]]:
+            attrs: dict[str, Any] = {
+                "step_index": step,
+                "tool_name": tool,
+                "tool_call_id": cid,
+            }
+            content: dict[str, Any] = {"tool": tool, "tool_call_id": cid}
+            if exit_code is not None:
+                attrs["exit_code"] = exit_code
+                content["exit_code"] = exit_code
+            if override:
+                attrs["hook_failure_override"] = True
+            return (
+                (ts, "f", seq),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": inv,
+                    "span_id": span,
+                    "status": status,
+                    "error_message": error_msg,
+                    "attributes": json.dumps(attrs),
+                    "content": json.dumps(content),
+                },
+            )
+
+        items = [
+            _row(10.0, 1, "inv-1", "sp-1", 5, "run_command", "cid-dup", exit_code=0),
+            _row(10.5, 2, "inv-1", "sp-2", 6, "run_command", "cid-dup", exit_code=0),
+            _row(
+                10.6,
+                3,
+                "inv-1",
+                "sp-2",
+                6,
+                "run_command",
+                "cid-dup",
+                status="ERROR",
+                override=True,
+                error_msg="Command timed out",
+            ),
+            # Duplicate override for sp-2 must be consumed with zero ghost rows.
+            _row(
+                10.7,
+                4,
+                "inv-1",
+                "sp-2",
+                6,
+                "run_command",
+                "cid-dup",
+                status="ERROR",
+                override=True,
+                error_msg="Command timed out",
+            ),
+        ]
+        out = ti._timeline(items)
+        comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(comps), 2)
+        by_span = {r["span_id"]: r for r in comps}
+        self.assertEqual(by_span["sp-1"]["status"], "OK")
+        self.assertEqual(
+            json.loads(str(by_span["sp-1"]["attributes"])).get("exit_code"), 0
+        )
+        self.assertEqual(by_span["sp-2"]["status"], "ERROR")
+        self.assertIn("timed out", str(by_span["sp-2"].get("error_message") or ""))
+        self.assertNotIn("exit_code", json.loads(str(by_span["sp-2"]["attributes"])))
+        self.assertNotIn("exit_code", json.loads(str(by_span["sp-2"]["content"])))
+
+        # Same-step (step=5) conflicting spans sharing tool_call_id must NOT merge.
+        same_step_items = [
+            _row(10.0, 1, "inv-1", "sp-2", 5, "run_command", "cid-dup", exit_code=0),
+            _row(
+                10.5,
+                2,
+                "inv-1",
+                "sp-1",
+                5,
+                "run_command",
+                "cid-dup",
+                status="ERROR",
+                override=True,
+                error_msg="attempt 1 failed",
+            ),
+        ]
+        same_step_out = ti._timeline(same_step_items)
+        same_step_by_span = {
+            r["span_id"]: r
+            for r in same_step_out
+            if r["event_type"] == "TOOL_COMPLETED"
+        }
+        self.assertEqual(len(same_step_by_span), 2)
+        self.assertEqual(same_step_by_span["sp-2"]["status"], "OK")
+        self.assertEqual(
+            json.loads(str(same_step_by_span["sp-2"]["attributes"])).get("exit_code"), 0
+        )
+        self.assertEqual(same_step_by_span["sp-1"]["status"], "ERROR")
+
+        # Unattributed legacy row (inv == "", span == "") cannot steal a later
+        # invocation-scoped override via call_id-only fallback.
+        unattr_items = [
+            _row(10.0, 1, "", "", 5, "run_command", "cid-dup", exit_code=0),
+            _row(
+                20.0,
+                2,
+                "inv-2",
+                "sp-inv2",
+                5,
+                "run_command",
+                "cid-dup",
+                status="ERROR",
+                override=True,
+                error_msg="turn 2 fail",
+            ),
+        ]
+        unattr_out = ti._timeline(unattr_items)
+        unattr_comps = [r for r in unattr_out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(unattr_comps), 2)
+        self.assertEqual(unattr_comps[0]["status"], "OK")
+        self.assertEqual(unattr_comps[1]["status"], "ERROR")
+        self.assertEqual(unattr_comps[1]["span_id"], "sp-inv2")
+
+    def test_same_invocation_reconciled_provisional_hidden_despite_outcome_mismatch(
+        self,
+    ) -> None:
+        """Provisional row reconciled under same invocation+span/id is hidden even if outcome differs."""
+        import trace_inspector as ti
+
+        items = [
+            (
+                (10.0, "f", 1),
+                {
+                    "event_type": "INVOCATION_STARTING",
+                    "invocation_id": "inv-1",
+                    "span_id": "i1",
+                    "attributes": "{}",
+                    "content": "{}",
+                },
+            ),
+            (
+                (10.2, "f", 2),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": "sp-same",
+                    "status": "OK",
+                    "attributes": json.dumps(
+                        {
+                            "step_index": 5,
+                            "tool_name": "run_command",
+                            "tool_call_id": "c-1",
+                            "exit_code": 0,
+                            "transcript_pending": True,
+                        }
+                    ),
+                    "content": json.dumps(
+                        {"tool": "run_command", "tool_call_id": "c-1", "exit_code": 0}
+                    ),
+                },
+            ),
+            (
+                (10.4, "f", 3),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": "sp-same",
+                    "status": "ERROR",
+                    "error_message": "Command exited with code 1",
+                    "attributes": json.dumps(
+                        {
+                            "step_index": 5,
+                            "tool_name": "command_status",
+                            "tool_call_id": "c-1",
+                            "exit_code": 1,
+                        }
+                    ),
+                    "content": json.dumps(
+                        {"tool": "command_status", "tool_call_id": "c-1", "exit_code": 1}
+                    ),
+                },
+            ),
+        ]
+        out = ti._timeline(items)
+        comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(comps), 1)
+        self.assertEqual(comps[0]["status"], "ERROR")
+        self.assertNotIn("transcript_pending", json.loads(str(comps[0]["attributes"])))
+
+        # Non-command tool (read_file): OK provisional reconciled with ERROR transcript row.
+        rf_items = [
+            items[0],
+            (
+                (10.2, "f", 2),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": "sp-rf",
+                    "status": "OK",
+                    "attributes": json.dumps(
+                        {
+                            "step_index": 6,
+                            "tool_name": "read_file",
+                            "tool_call_id": "rf-1",
+                            "transcript_pending": True,
+                        }
+                    ),
+                    "content": json.dumps({"tool": "read_file", "tool_call_id": "rf-1"}),
+                },
+            ),
+            (
+                (10.4, "f", 3),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": "sp-rf",
+                    "status": "ERROR",
+                    "error_message": "file not found",
+                    "attributes": json.dumps(
+                        {
+                            "step_index": 6,
+                            "tool_name": "read_file",
+                            "tool_call_id": "rf-1",
+                        }
+                    ),
+                    "content": json.dumps({"tool": "read_file", "tool_call_id": "rf-1"}),
+                },
+            ),
+        ]
+        rf_out = ti._timeline(rf_items)
+        rf_comps = [r for r in rf_out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(rf_comps), 1)
+        self.assertEqual(rf_comps[0]["status"], "ERROR")
+        self.assertNotIn("transcript_pending", json.loads(str(rf_comps[0]["attributes"])))
+
+    def test_same_turn_retry_with_distinct_spans_kept_and_ordered(self) -> None:
+        """Same-turn retry sharing tool_call_id with distinct spans keeps both calls visible and ordered."""
+        import trace_inspector as ti
+
+        def _ev(
+            ts: float,
+            seq: int,
+            et: str,
+            span: str,
+            *,
+            status: str = "OK",
+            pending: bool = False,
+            exit_code: int | None = None,
+            tag: str = "",
+        ) -> tuple[tuple[float, str, int], dict[str, Any]]:
+            attrs: dict[str, Any] = {
+                "step_index": 5,
+                "tool_name": "run_command",
+                "tool_call_id": "cid-retry",
+            }
+            if pending:
+                attrs["transcript_pending"] = True
+            if exit_code is not None:
+                attrs["exit_code"] = exit_code
+            content: dict[str, Any] = {
+                "tool": "run_command",
+                "tool_call_id": "cid-retry",
+            }
+            if tag:
+                content["result"] = tag
+            return (
+                (ts, "f", seq),
+                {
+                    "event_type": et,
+                    "invocation_id": "inv-1",
+                    "span_id": span,
+                    "status": status,
+                    "attributes": json.dumps(attrs),
+                    "content": json.dumps(content),
+                },
+            )
+
+        begin = (
+            (10.0, "f", 1),
+            {
+                "event_type": "INVOCATION_STARTING",
+                "invocation_id": "inv-1",
+                "span_id": "i1",
+                "attributes": "{}",
+                "content": "{}",
+            },
+        )
+
+        # (a) Attempt 1 reconciled OK + Attempt 2 provisional ERROR -> prov-2 stays visible.
+        out_a = ti._timeline(
+            [
+                begin,
+                _ev(10.1, 2, "TOOL_STARTING", "sp-1"),
+                _ev(10.2, 3, "TOOL_COMPLETED", "sp-1", status="OK", exit_code=0, tag="tx-1"),
+                _ev(10.3, 4, "TOOL_STARTING", "sp-2"),
+                _ev(10.4, 5, "TOOL_COMPLETED", "sp-2", status="ERROR", pending=True, exit_code=2, tag="prov-2"),
+            ]
+        )
+        comps_a = [r for r in out_a if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual([(r["span_id"], r["status"]) for r in comps_a], [("sp-1", "OK"), ("sp-2", "ERROR")])
+
+        # (b) Both provisional, only tx-2 present -> prov-1 stays visible, prov-2 hidden.
+        out_b = ti._timeline(
+            [
+                begin,
+                _ev(10.1, 2, "TOOL_STARTING", "sp-1"),
+                _ev(10.2, 3, "TOOL_COMPLETED", "sp-1", status="ERROR", pending=True, exit_code=2, tag="prov-1"),
+                _ev(10.3, 4, "TOOL_STARTING", "sp-2"),
+                _ev(10.4, 5, "TOOL_COMPLETED", "sp-2", status="OK", pending=True, exit_code=0, tag="prov-2"),
+                _ev(10.5, 6, "TOOL_COMPLETED", "sp-2", status="OK", exit_code=0, tag="tx-2"),
+            ]
+        )
+        comps_b = [r for r in out_b if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(
+            [
+                (r["span_id"], json.loads(str(r["content"])).get("result"))
+                for r in comps_b
+            ],
+            [("sp-1", "prov-1"), ("sp-2", "tx-2")],
+        )
+
+        # (c) Both transcript rows present -> tx-1 ordered before tx-2.
+        out_c = ti._timeline(
+            [
+                begin,
+                _ev(10.1, 2, "TOOL_STARTING", "sp-1"),
+                _ev(10.2, 3, "TOOL_COMPLETED", "sp-1", status="ERROR", pending=True, exit_code=2, tag="prov-1"),
+                _ev(10.3, 4, "TOOL_STARTING", "sp-2"),
+                _ev(10.4, 5, "TOOL_COMPLETED", "sp-2", status="OK", pending=True, exit_code=0, tag="prov-2"),
+                _ev(10.5, 6, "TOOL_COMPLETED", "sp-1", status="ERROR", exit_code=2, tag="tx-1"),
+                _ev(10.6, 7, "TOOL_COMPLETED", "sp-2", status="OK", exit_code=0, tag="tx-2"),
+            ]
+        )
+        comps_c = [r for r in out_c if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(
+            [
+                (r["span_id"], json.loads(str(r["content"])).get("result"))
+                for r in comps_c
+            ],
+            [("sp-1", "tx-1"), ("sp-2", "tx-2")],
+        )
+
+    def test_step_type_family_compatibility_deduplicates_provisional_rows(
+        self,
+    ) -> None:
+        """Known step-type families and unknown step types deduplicate without hiding conflicts."""
+        ti = _trace_inspector()
+        begin = (
+            (10.0, "f", 1),
+            {
+                "event_type": "INVOCATION_STARTING",
+                "invocation_id": "inv-1",
+                "span_id": "i1",
+                "attributes": "{}",
+                "content": "{}",
+            },
+        )
+
+        def _pair(
+            hook_tool: str,
+            tx_step_type: str,
+            tx_tool: str,
+        ) -> list[dict[str, Any]]:
+            prov = (
+                (10.2, "f", 2),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": f"sp-{hook_tool}",
+                    "status": "OK",
+                    "attributes": json.dumps({
+                        "tool_name": hook_tool,
+                        "step_index": 2,
+                        "transcript_pending": True,
+                        "source": "hook",
+                    }),
+                    "content": json.dumps({"tool": hook_tool}),
+                },
+            )
+            tx = (
+                (10.1, "f", 3),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": f"tx-{tx_tool}",
+                    "status": "OK",
+                    "attributes": json.dumps({
+                        "tool_name": tx_tool,
+                        "step_type": tx_step_type,
+                        "step_index": 2,
+                        "source": "transcript",
+                    }),
+                    "content": json.dumps({"tool": tx_tool, "result": "ok"}),
+                },
+            )
+            out = ti._timeline([begin, prov, tx])
+            return [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+
+        for hook_tool, tx_step_type, tx_tool in (
+            ("list_dir", "LIST_DIRECTORY", "list_directory"),
+            ("write_to_file", "CODE_ACTION", "code_action"),
+            ("edit_file", "CODE_ACTION", "code_action"),
+            ("call_mcp_tool", "MCP_TOOL", "mcp_tool"),
+            ("custom_mcp_query", "MCP_TOOL", "mcp_tool"),
+            ("my_widget", "CUSTOM_WIDGET", "custom_widget"),
+        ):
+            with self.subTest(compat=(hook_tool, tx_step_type, tx_tool)):
+                comps = _pair(hook_tool, tx_step_type, tx_tool)
+                self.assertEqual(len(comps), 1)
+                self.assertEqual(comps[0]["span_id"], f"tx-{tx_tool}")
+
+        for hook_tool, tx_step_type, tx_tool in (
+            ("write_to_file", "RUN_COMMAND", "run_command"),
+            ("read_file", "MCP_TOOL", "mcp_tool"),
+            ("run_command", "MCP_TOOL", "mcp_tool"),
+            ("edit_file", "CODE_ACTION", "write_file"),
+        ):
+            with self.subTest(conflict=(hook_tool, tx_step_type, tx_tool)):
+                comps = _pair(hook_tool, tx_step_type, tx_tool)
+                self.assertEqual(len(comps), 2)
+
+    def test_tool_compat_aliases_and_step_call_index_family_bucketing(
+        self,
+    ) -> None:
+        """Tool alias pairs deduplicate and family bucketing separates consecutive calls."""
+        ti = _trace_inspector()
+        begin = (
+            (10.0, "f", 1),
+            {
+                "event_type": "INVOCATION_STARTING",
+                "invocation_id": "inv-1",
+                "span_id": "i1",
+                "attributes": "{}",
+                "content": "{}",
+            },
+        )
+
+        def _pair(
+            hook_tool: str,
+            tx_step_type: str,
+            tx_tool: str,
+        ) -> list[dict[str, Any]]:
+            prov = (
+                (10.2, "f", 2),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": f"sp-{hook_tool}",
+                    "status": "OK",
+                    "attributes": json.dumps({
+                        "tool_name": hook_tool,
+                        "step_index": 2,
+                        "transcript_pending": True,
+                        "source": "hook",
+                    }),
+                    "content": json.dumps({"tool": hook_tool}),
+                },
+            )
+            tx = (
+                (10.1, "f", 3),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": f"tx-{tx_tool}",
+                    "status": "OK",
+                    "attributes": json.dumps({
+                        "tool_name": tx_tool,
+                        "step_type": tx_step_type,
+                        "step_index": 2,
+                        "source": "transcript",
+                    }),
+                    "content": json.dumps({"tool": tx_tool, "result": "ok"}),
+                },
+            )
+            out = ti._timeline([begin, prov, tx])
+            return [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+
+        for hook_tool, tx_step_type, tx_tool in (
+            ("grep_search", "CODE_SEARCH", "code_search"),
+            ("code_search", "GREP_SEARCH", "grep_search"),
+            ("mcp_query", "CALL_MCP_TOOL", "call_mcp_tool"),
+            ("write_file", "WRITE_TO_FILE", "write_to_file"),
+        ):
+            with self.subTest(alias=(hook_tool, tx_step_type, tx_tool)):
+                comps = _pair(hook_tool, tx_step_type, tx_tool)
+                self.assertEqual(len(comps), 1)
+                self.assertEqual(comps[0]["span_id"], f"tx-{tx_tool}")
+
+        def _hc(
+            span_id: str,
+            tool_name: str,
+            start_at: float,
+            end_at: float,
+            seq: int,
+            earlier_end_at: float = 0.0,
+        ) -> Any:
+            return ti._HookCall(
+                inv="inv-1",
+                step=2,
+                span_id=span_id,
+                tool_name=tool_name,
+                tool_call_id="",
+                turn_start_at=100.0,
+                first_step=1,
+                prev_turn_at=0.0,
+                earlier_end_at=earlier_end_at,
+                started=True,
+                start_key=(start_at, seq),
+                end_key=(end_at, seq + 1),
+            )
+
+        idx_ca = ti._StepCallIndex([
+            _hc("sp1", "write_to_file", 101.0, 102.0, 0),
+            _hc("sp2", "code_action", 105.0, 106.0, 2, earlier_end_at=102.0),
+        ])
+        self.assertEqual(idx_ca.next_ats, [106.0, None])
+
+        idx_mcp = ti._StepCallIndex([
+            _hc("sp1", "custom_mcp", 101.0, 102.0, 0),
+            _hc("sp2", "mcp_tool", 105.0, 106.0, 2, earlier_end_at=102.0),
+        ])
+        self.assertEqual(idx_mcp.next_ats, [106.0, None])
+
+        idx_distinct_mcp = ti._StepCallIndex([
+            _hc("sp1", "mcp_alpha", 101.0, 102.0, 0),
+            _hc("sp2", "mcp_beta", 105.0, 106.0, 2),
+        ])
+        self.assertEqual(idx_distinct_mcp.next_ats, [None, None])
+
+        idx_distinct_ca = ti._StepCallIndex([
+            _hc("sp1", "write_file", 101.0, 102.0, 0),
+            _hc("sp2", "edit_file", 105.0, 106.0, 2),
+        ])
+        self.assertEqual(idx_distinct_ca.next_ats, [None, None])
+
+        # Full _timeline: consecutive write_to_file -> code_action at step 2;
+        # an unattributed ID-less CODE_ACTION transcript row after Call 2 matches
+        # Call 2 (preserving Call 1's provisional row) rather than stealing Call 1.
+        out = ti._timeline([
+            (
+                (100.0, "f", 1),
+                {
+                    "event_type": "INVOCATION_STARTING",
+                    "invocation_id": "inv-1",
+                    "span_id": "i1",
+                    "attributes": "{}",
+                    "content": "{}",
+                },
+            ),
+            (
+                (101.0, "f", 2),
+                {
+                    "event_type": "TOOL_STARTING",
+                    "invocation_id": "inv-1",
+                    "span_id": "sp-1",
+                    "attributes": json.dumps(
+                        {"tool_name": "write_to_file", "step_index": 2, "source": "hook"}
+                    ),
+                    "content": json.dumps({"tool": "write_to_file"}),
+                },
+            ),
+            (
+                (102.0, "f", 3),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": "sp-1",
+                    "status": "OK",
+                    "attributes": json.dumps({
+                        "tool_name": "write_to_file",
+                        "step_index": 2,
+                        "transcript_pending": True,
+                        "source": "hook",
+                    }),
+                    "content": json.dumps({"tool": "write_to_file", "result": "prov-1"}),
+                },
+            ),
+            (
+                (105.0, "f", 4),
+                {
+                    "event_type": "TOOL_STARTING",
+                    "invocation_id": "inv-1",
+                    "span_id": "sp-2",
+                    "attributes": json.dumps(
+                        {"tool_name": "code_action", "step_index": 2, "source": "hook"}
+                    ),
+                    "content": json.dumps({"tool": "code_action"}),
+                },
+            ),
+            (
+                (106.0, "f", 5),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "inv-1",
+                    "span_id": "sp-2",
+                    "status": "OK",
+                    "attributes": json.dumps({
+                        "tool_name": "code_action",
+                        "step_index": 2,
+                        "transcript_pending": True,
+                        "source": "hook",
+                    }),
+                    "content": json.dumps({"tool": "code_action", "result": "prov-2"}),
+                },
+            ),
+            (
+                (106.0, "f", 6),
+                {
+                    "event_type": "TOOL_COMPLETED",
+                    "invocation_id": "",
+                    "span_id": "tx-2",
+                    "status": "OK",
+                    "attributes": json.dumps({
+                        "tool_name": "code_action",
+                        "step_type": "CODE_ACTION",
+                        "step_index": 2,
+                        "source": "transcript",
+                    }),
+                    "content": json.dumps({"tool": "code_action", "result": "tx-2"}),
+                },
+            ),
+        ])
+        comps = [r for r in out if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(
+            [
+                (
+                    r["span_id"],
+                    bool(json.loads(str(r["attributes"])).get("transcript_pending")),
+                    json.loads(str(r["content"])).get("result"),
+                )
+                for r in comps
+            ],
+            [("sp-1", True, "prov-1"), ("tx-2", False, "tx-2")],
+        )
+
+    def test_post_stop_step_picked_up_in_next_turn_dedups_by_exact_span_and_call_id(
+        self,
+    ) -> None:
+        shared_span = "aaaa1111bbbb2222"
+        rows = [
+            _live_row(
+                "begin1",
+                "INVOCATION_STARTING",
+                "22:13:20.100000",
+                inv="inv-1",
+                initial_num_steps=0,
+            ),
+            {
+                **_live_row(
+                    "start1",
+                    "TOOL_STARTING",
+                    "22:13:21.100000",
+                    inv="inv-1",
+                    step_index=2,
+                    tool_name="run_command",
+                    tool_call_id="cid-late-stop",
+                ),
+                "span_id": shared_span,
+            },
+            {
+                **_live_row(
+                    "prov1",
+                    "TOOL_COMPLETED",
+                    "22:13:21.500000",
+                    inv="inv-1",
+                    step_index=2,
+                    tool_name="run_command",
+                    tool_call_id="cid-late-stop",
+                    transcript_pending=True,
+                ),
+                "span_id": shared_span,
+            },
+            _live_row("done1", "INVOCATION_COMPLETED", "22:13:22.000000", inv="inv-1"),
+            _live_row(
+                "begin2",
+                "INVOCATION_STARTING",
+                "22:13:30.100000",
+                inv="inv-2",
+                initial_num_steps=2,
+            ),
+            {
+                **_live_row(
+                    "tx1-late",
+                    "TOOL_COMPLETED",
+                    "22:13:21",
+                    inv="inv-2",
+                    step_index=2,
+                    tool_name="run_command",
+                    tool_call_id="cid-late-stop",
+                ),
+                "span_id": shared_span,
+            },
+        ]
+        self._write_dry_envelope(rows, "outbox-1-post-stop-next-turn.json")
+        payload = self._main_json(["inspect"])
+        self.assertEqual(payload["provisional_hidden"], 1)
+        tool_comps = [
+            e["event_id"]
+            for e in payload["events"]
+            if e["event_type"] == "TOOL_COMPLETED"
+        ]
+        self.assertEqual(tool_comps, ["tx1-late"])
+
+    def test_cross_turn_exact_span_id_prefers_same_inv_and_merges_late_override(
+        self,
+    ) -> None:
+        """Cross-turn exact (span_id, tool_call_id) preserves Turn-1 errors and merges late overrides."""
+        import trace_inspector as ti
+
+        shared = "aaaa1111bbbb2222"
+
+        def _mk(
+            ts: float,
+            eid: str,
+            et: str,
+            inv: str,
+            *,
+            span: str | None = None,
+            step: int | None = None,
+            tool: str | None = None,
+            cid: str | None = None,
+            status: str = "OK",
+            error_msg: str | None = None,
+            prov: bool = False,
+            override: bool = False,
+            init_steps: int | None = None,
+            exit_code: int | None = None,
+        ) -> tuple[tuple[float, str, float], dict[str, object]]:
+            attrs: dict[str, object] = {}
+            if step is not None:
+                attrs["step_index"] = step
+            if tool is not None:
+                attrs["tool_name"] = tool
+            if cid is not None:
+                attrs["tool_call_id"] = cid
+            if prov:
+                attrs["transcript_pending"] = True
+            if override:
+                attrs["hook_failure_override"] = True
+            if init_steps is not None:
+                attrs["initial_num_steps"] = init_steps
+            if exit_code is not None:
+                attrs["exit_code"] = exit_code
+            row: dict[str, object] = {
+                "event_id": eid,
+                "event_type": et,
+                "invocation_id": inv,
+                "span_id": span or eid,
+                "status": status,
+                "attributes": json.dumps(attrs),
+                "content": json.dumps(
+                    {
+                        **({"tool": tool} if tool else {}),
+                        **({"tool_call_id": cid} if cid else {}),
+                        **({"exit_code": exit_code} if exit_code is not None else {}),
+                    }
+                ),
+            }
+            if error_msg is not None:
+                row["error_message"] = error_msg
+            return ((ts, "f", ts), row)
+
+        with self.subTest(case="colliding_span_id_keeps_turn1_error_and_turn2_order"):
+            items_collide = [
+                _mk(10.0, "b1", "INVOCATION_STARTING", "inv-1", init_steps=0),
+                _mk(11.0, "s1", "TOOL_STARTING", "inv-1", span=shared, step=2, tool="run_command", cid="c1"),
+                _mk(11.5, "p1", "TOOL_COMPLETED", "inv-1", span=shared, step=2, tool="run_command", cid="c1", status="ERROR", prov=True),
+                _mk(12.0, "d1", "INVOCATION_COMPLETED", "inv-1"),
+                _mk(20.0, "b2", "INVOCATION_STARTING", "inv-2", init_steps=2),
+                _mk(21.0, "s2", "TOOL_STARTING", "inv-2", span=shared, step=2, tool="run_command", cid="c1"),
+                _mk(21.5, "p2", "TOOL_COMPLETED", "inv-2", span=shared, step=2, tool="run_command", cid="c1", status="OK", prov=True),
+                _mk(21.0, "tx2", "TOOL_COMPLETED", "inv-2", span=shared, step=2, tool="run_command", cid="c1", status="OK", prov=False),
+            ]
+            out_collide = [
+                (r["event_id"], r["invocation_id"], r["status"])
+                for r in ti._timeline(items_collide)
+            ]
+            self.assertEqual(
+                out_collide,
+                [
+                    ("b1", "inv-1", "OK"),
+                    ("s1", "inv-1", "OK"),
+                    ("p1", "inv-1", "ERROR"),
+                    ("d1", "inv-1", "OK"),
+                    ("b2", "inv-2", "OK"),
+                    ("s2", "inv-2", "OK"),
+                    ("tx2", "inv-2", "OK"),
+                ],
+            )
+
+        with self.subTest(case="cross_turn_exact_span_id_does_not_hijack_other_invocation_override"):
+            items_no_hijack = [
+                _mk(10.0, "b1", "INVOCATION_STARTING", "inv-1", init_steps=0),
+                _mk(11.0, "s1", "TOOL_STARTING", "inv-1", span=shared, step=2, tool="run_command", cid="c1"),
+                _mk(11.5, "p1", "TOOL_COMPLETED", "inv-1", span=shared, step=2, tool="run_command", cid="c1", status="OK", prov=True),
+                _mk(12.0, "d1", "INVOCATION_COMPLETED", "inv-1"),
+                _mk(12.5, "ov1", "TOOL_COMPLETED", "inv-1", span=shared, step=2, tool="run_command", cid="c1", status="ERROR", error_msg="turn1 boom", override=True),
+                _mk(20.0, "b2", "INVOCATION_STARTING", "inv-2", init_steps=0),
+                _mk(21.0, "s2", "TOOL_STARTING", "inv-2", span=shared, step=2, tool="run_command", cid="c1"),
+                _mk(21.5, "p2", "TOOL_COMPLETED", "inv-2", span=shared, step=2, tool="run_command", cid="c1", status="OK", prov=True),
+                _mk(21.0, "tx2", "TOOL_COMPLETED", "inv-2", span=shared, step=2, tool="run_command", cid="c1", status="OK", prov=False),
+            ]
+            out_no_hijack = [
+                (r["event_id"], r["invocation_id"], r["status"], r.get("error_message"))
+                for r in ti._timeline(items_no_hijack)
+                if r["event_type"] == "TOOL_COMPLETED"
+            ]
+            self.assertEqual(
+                out_no_hijack,
+                [
+                    ("p1", "inv-1", "OK", None),
+                    ("ov1", "inv-1", "ERROR", "turn1 boom"),
+                    ("tx2", "inv-2", "OK", None),
+                ],
+            )
+
+        with self.subTest(case="cross_turn_exact_span_id_provisional_ok_reconciles_late_error"):
+            items_err = [
+                _mk(10.0, "b1", "INVOCATION_STARTING", "inv-1", init_steps=0),
+                _mk(11.0, "s1", "TOOL_STARTING", "inv-1", span=shared, step=2, tool="view_file", cid="cid-vf"),
+                _mk(11.5, "p1", "TOOL_COMPLETED", "inv-1", span=shared, step=2, tool="view_file", cid="cid-vf", status="OK", prov=True),
+                _mk(12.0, "d1", "INVOCATION_COMPLETED", "inv-1"),
+                _mk(20.0, "b2", "INVOCATION_STARTING", "inv-2", init_steps=2),
+                _mk(11.0, "tx1-err", "TOOL_COMPLETED", "inv-2", span=shared, step=2, tool="view_file", cid="cid-vf", status="ERROR", error_msg="not found", prov=False),
+            ]
+            out_err = [
+                (r["event_id"], r["status"])
+                for r in ti._timeline(items_err)
+                if r["event_type"] == "TOOL_COMPLETED"
+            ]
+            self.assertEqual(out_err, [("tx1-err", "ERROR")])
+
+    def test_seen_rows_cross_source_synthetic_turn_inv_deduplicates_without_conflating_turns(
+        self,
+    ) -> None:
+        """Cross-source spool<->state dedup matches hook UUID to synthetic turn ID only."""
+        ti = _trace_inspector()
+        sid = "conv-xsrc"
+        rk_user = schema.deterministic_event_id(sid, "USER_MESSAGE_RECEIVED", 0, "user")
+        rk_tool = schema.deterministic_event_id(sid, "TOOL_COMPLETED", 2, "tool")
+
+        def _make_rows(inv: str, *, spooled: bool) -> list[dict[str, Any]]:
+            return [
+                {
+                    "event_id": rk_user,
+                    "event_type": "USER_MESSAGE_RECEIVED",
+                    "timestamp": "2026-12-02T09:00:01Z",
+                    "session_id": sid,
+                    "invocation_id": inv,
+                    "span_id": "sp-u1" if spooled else "tx-u1",
+                    "status": "OK",
+                    "attributes": json.dumps({"step_index": 0}),
+                    "content": json.dumps({"text": "hello"}),
+                },
+                {
+                    "event_id": rk_tool,
+                    "event_type": "TOOL_COMPLETED",
+                    "timestamp": "2026-12-02T09:00:02Z",
+                    "session_id": sid,
+                    "invocation_id": inv,
+                    "span_id": "sp-t1" if spooled else "tx-t1",
+                    "status": "OK",
+                    "attributes": json.dumps({
+                        "step_index": 2,
+                        "tool_name": "run_command",
+                        "exit_code": 0,
+                    }),
+                    "content": json.dumps({"tool": "run_command", "exit_code": 0}),
+                },
+            ]
+
+        def _make_opts() -> Any:
+            return ti._ViewOptions(
+                source="auto",
+                transcript=None,
+                session=sid,
+                event_types=None,
+                limit=20,
+                mode="full",
+                config_mode="full",
+                mode_flag=None,
+            )
+
+        with self.subTest(case="spool_then_state_appears"):
+            tr = ti._TailRun(_make_opts(), as_json=True, once=False)
+            sel1 = ti._Selection(
+                session_id=sid,
+                kind="spool",
+                paths=["spool.json"],
+                rows=_make_rows("inv-hook-uuid-1", spooled=True),
+                warnings=[],
+                known=frozenset({sid}),
+                epoch=0,
+            )
+            sel2 = ti._Selection(
+                session_id=sid,
+                kind="state",
+                paths=["transcript.jsonl", "state.json"],
+                rows=_make_rows(f"{sid}:inv-1", spooled=False),
+                warnings=[],
+                known=frozenset({sid}),
+                epoch=0,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                tr.observe(sel1, 10)
+                after_poll1 = (tr.backlog_events, tr.new_events)
+                tr.observe(sel2, 10)
+            self.assertEqual(after_poll1, (2, 0))
+            self.assertEqual(tr.new_events, 0)
+
+        with self.subTest(case="state_then_dry_run_spool_arrives"):
+            tr = ti._TailRun(_make_opts(), as_json=True, once=False)
+            sel1 = ti._Selection(
+                session_id=sid,
+                kind="state",
+                paths=["transcript.jsonl", "state.json"],
+                rows=_make_rows(f"{sid}:inv-1", spooled=False),
+                warnings=[],
+                known=frozenset({sid}),
+                epoch=0,
+            )
+            sel2 = ti._Selection(
+                session_id=sid,
+                kind="dry_run_spool",
+                paths=["dry-run.json"],
+                rows=_make_rows("inv-hook-uuid-1", spooled=True),
+                warnings=[],
+                known=frozenset({sid}),
+                epoch=0,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                tr.observe(sel1, 10)
+                after_poll1 = (tr.backlog_events, tr.new_events)
+                tr.observe(sel2, 10)
+            self.assertEqual(after_poll1, (2, 0))
+            self.assertEqual(tr.new_events, 0)
+
+        with self.subTest(case="distinct_real_uuids_still_rejected"):
+            seen = ti._SeenRows()
+            seen.mark(sid, spooled=True, epoch=0, sig=("inv-uuid-1", "sp1", "", "OK", 0), rk=rk_tool)
+            self.assertFalse(
+                seen.check_or_mark(
+                    sid, spooled=False, epoch=0, sig=("inv-uuid-2", "", "", "OK", 0), rk=rk_tool
+                )
+            )
+
+        with self.subTest(case="distinct_synthetic_turns_still_rejected"):
+            seen = ti._SeenRows()
+            seen.mark(sid, spooled=True, epoch=0, sig=(f"{sid}:inv-1", "sp1", "", "OK", 0), rk=rk_tool)
+            self.assertFalse(
+                seen.check_or_mark(
+                    sid, spooled=False, epoch=0, sig=(f"{sid}:inv-2", "", "", "OK", 0), rk=rk_tool
+                )
+            )
+
+        with self.subTest(case="mismatched_outcome_or_cid_not_suppressed"):
+            seen = ti._SeenRows()
+            seen.mark(sid, spooled=True, epoch=0, sig=("inv-uuid-1", "sp1", "c1", "OK", 0), rk=rk_tool)
+            self.assertFalse(
+                seen.check_or_mark(
+                    sid, spooled=False, epoch=0, sig=(f"{sid}:inv-1", "", "c2", "OK", 0), rk=rk_tool
+                )
+            )
+            self.assertFalse(
+                seen.check_or_mark(
+                    sid, spooled=False, epoch=0, sig=(f"{sid}:inv-1", "", "c1", "ERROR", 1), rk=rk_tool
+                )
+            )
+
+        with self.subTest(case="unicode_digit_and_wrong_prefix_not_synthetic"):
+            seen = ti._SeenRows()
+            seen.mark(sid, spooled=True, epoch=0, sig=("inv-uuid-1", "sp1", "", "OK", 0), rk=rk_tool)
+            self.assertFalse(
+                seen.check_or_mark(
+                    sid, spooled=False, epoch=0, sig=(f"{sid}:inv-\u00b2", "", "", "OK", 0), rk=rk_tool
+                )
+            )
+            self.assertFalse(
+                seen.check_or_mark(
+                    sid, spooled=False, epoch=0, sig=(f"{sid}:inv-", "", "", "OK", 0), rk=rk_tool
+                )
+            )
+            self.assertFalse(
+                seen.check_or_mark(
+                    sid, spooled=False, epoch=0, sig=("other-sess:inv-1", "", "", "OK", 0), rk=rk_tool
+                )
+            )
+            self.assertTrue(
+                seen.check_or_mark(
+                    sid, spooled=False, epoch=0, sig=(f"{sid}:inv-12", "", "", "OK", 0), rk=rk_tool
+                )
+            )
+
+    def test_step_call_index_incompatible_calls_scale_sublinearly_and_match_families(
+        self,
+    ) -> None:
+        """_StepCallIndex buckets Rank 1 & Rank 2 by tool family and outcome without losing matches."""
+        ti = _trace_inspector()
+        n = 500
+
+        def _make_call(
+            i: int,
+            *,
+            inv: str,
+            tool: str,
+            end_at: float | None,
+            exit_code: int | None = 0,
+            failed: bool = False,
+            span_id: str | None = None,
+            cid: str | None = None,
+        ) -> Any:
+            return ti._HookCall(
+                inv=inv,
+                step=1,
+                span_id=f"sp-{i}" if span_id is None else span_id,
+                tool_name=tool,
+                tool_call_id=f"c-{i}" if cid is None else cid,
+                turn_start_at=1000.0,
+                first_step=1,
+                prev_turn_at=0.0,
+                earlier_end_at=0.0,
+                started=True,
+                start_key=(1001.0 + i * 0.001, i * 2),
+                end_key=(end_at, i * 2 + 1) if end_at is not None else None,
+                exit_code=exit_code if end_at is not None else None,
+                failed=failed if end_at is not None else False,
+            )
+
+        t0 = time.monotonic()
+        # (a) Rank 1 same-inv incompatible closed calls
+        idx_r1 = ti._StepCallIndex(
+            [_make_call(i, inv="inv-1", tool="write_file", end_at=2000.0 + i * 0.001) for i in range(n)]
+        )
+        for i in range(n):
+            self.assertIsNone(
+                idx_r1.match(
+                    step_at=1500.0 + i * 0.001,
+                    s_inv="inv-1",
+                    s_span=f"tx-{i}",
+                    s_tool="run_command",
+                    s_id="",
+                    s_code=0,
+                    s_failed=False,
+                )
+            )
+        # (b) Rank 2 cross-inv incompatible closed calls
+        idx_r2c = ti._StepCallIndex(
+            [_make_call(i, inv=f"inv-{i}", tool="write_file", end_at=2000.0 + i * 0.001) for i in range(n)]
+        )
+        for i in range(n):
+            self.assertIsNone(
+                idx_r2c.match(
+                    step_at=1500.0 + i * 0.001,
+                    s_inv="inv-tx",
+                    s_span=f"tx-{i}",
+                    s_tool="run_command",
+                    s_id="",
+                    s_code=0,
+                    s_failed=False,
+                )
+            )
+        # (c) Rank 2 cross-inv incompatible open calls
+        idx_r2o = ti._StepCallIndex(
+            [_make_call(i, inv=f"inv-{i}", tool="write_file", end_at=None) for i in range(n)]
+        )
+        for i in range(n):
+            self.assertIsNone(
+                idx_r2o.match(
+                    step_at=1500.0 + i * 0.001,
+                    s_inv="inv-tx",
+                    s_span=f"tx-{i}",
+                    s_tool="run_command",
+                    s_id="",
+                    s_code=0,
+                    s_failed=False,
+                )
+            )
+        # (d) Rank 2 same-tool outcome mismatch (ok vs fail)
+        idx_out = ti._StepCallIndex(
+            [_make_call(i, inv=f"inv-{i}", tool="run_command", end_at=2000.0 + i * 0.001, exit_code=0) for i in range(n)]
+        )
+        for i in range(n):
+            self.assertIsNone(
+                idx_out.match(
+                    step_at=1500.0 + i * 0.001,
+                    s_inv="inv-tx",
+                    s_span=f"tx-{i}",
+                    s_tool="run_command",
+                    s_id="",
+                    s_code=1,
+                    s_failed=True,
+                )
+            )
+        elapsed = time.monotonic() - t0
+        self.assertLess(
+            elapsed,
+            1.0,
+            f"Incompatible _StepCallIndex.match() across 4x{n} calls took {elapsed:.3f}s",
+        )
+
+        # (e) Mixed-family, wildcard, and minimum-index tie-breaking equivalence
+        mix_calls = [
+            _make_call(0, inv="inv-a", tool="write_to_file", end_at=1010.0, span_id="s0", cid=""),
+            _make_call(1, inv="inv-a", tool="code_action", end_at=1011.0, span_id="s1", cid=""),
+            _make_call(2, inv="inv-b", tool="custom_mcp_query", end_at=1012.0, span_id="s2", cid=""),
+            _make_call(3, inv="inv-c", tool="view_file", end_at=None, span_id="s3", cid=""),
+            _make_call(4, inv="inv-d", tool="", end_at=1014.0, span_id="s4", cid=""),
+            _make_call(5, inv="inv-e", tool="mcp_alpha", end_at=1015.0, span_id="s5", cid=""),
+        ]
+        idx_mix = ti._StepCallIndex(mix_calls)
+        # Umbrella `code_action` matches earliest index 0 (`write_to_file`) ahead of exact `code_action` at index 1.
+        m0 = idx_mix.match(step_at=1005.0, s_inv="inv-a", s_span="", s_tool="code_action", s_id="", s_code=0, s_failed=False)
+        self.assertIs(m0, mix_calls[0])
+        # Specific `edit_file` matches umbrella `code_action` at index 1.
+        m1 = idx_mix.match(step_at=1005.0, s_inv="inv-a", s_span="", s_tool="edit_file", s_id="", s_code=0, s_failed=False)
+        self.assertIs(m1, mix_calls[1])
+        # Umbrella `call_mcp_tool` matches `custom_mcp_query` at index 2.
+        m2 = idx_mix.match(step_at=1005.0, s_inv="", s_span="", s_tool="call_mcp_tool", s_id="", s_code=0, s_failed=False)
+        self.assertIs(m2, mix_calls[2])
+        # Alias `read_file` matches open `view_file` at index 3.
+        m3 = idx_mix.match(step_at=1005.0, s_inv="", s_span="", s_tool="read_file", s_id="", s_code=None, s_failed=True)
+        self.assertIs(m3, mix_calls[3])
+        # Distinct `mcp_beta` matches wildcard call at index 4 (NOT `mcp_alpha` at index 5).
+        m4 = idx_mix.match(step_at=1005.0, s_inv="", s_span="", s_tool="mcp_beta", s_id="", s_code=0, s_failed=False)
+        self.assertIs(m4, mix_calls[4])
+        # Remaining `mcp_alpha` is NOT matched by `mcp_beta`, but IS matched by wildcard `generic`.
+        self.assertIsNone(
+            idx_mix.match(step_at=1005.0, s_inv="", s_span="", s_tool="mcp_beta", s_id="", s_code=0, s_failed=False)
+        )
+        m5 = idx_mix.match(step_at=1005.0, s_inv="", s_span="", s_tool="generic", s_id="", s_code=0, s_failed=False)
+        self.assertIs(m5, mix_calls[5])
 
 
 if __name__ == "__main__":
