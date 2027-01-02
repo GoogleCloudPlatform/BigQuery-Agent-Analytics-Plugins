@@ -1435,7 +1435,7 @@ def _preview_top_level_privacy_mode(preview: str) -> str | None:
         for lit in ("true", "false", "null"):
             if preview.startswith(lit, pos):
                 return pos + len(lit), False
-            if lit.startswith(preview[pos:]):
+            if n - pos < len(lit) and lit.startswith(preview[pos:]):
                 return n, True
         if ch == "-" or ("0" <= ch <= "9"):
             if _JSON_NUMBER_PREFIX_RE.match(preview, pos) is not None:

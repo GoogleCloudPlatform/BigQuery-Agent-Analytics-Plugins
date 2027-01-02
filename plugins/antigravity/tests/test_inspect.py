@@ -1031,6 +1031,27 @@ class InspectAndTailTests(unittest.TestCase):
             any("cannot restore" in w for w in payload["warnings"]), payload["warnings"]
         )
 
+    def test_inspect_reads_only_the_outer_privacy_mode_from_a_preview(self) -> None:
+        previews = [
+            '{"tools":[{"privacy_mode":"metadata_only"}],"privacy_mode":"full","us',
+            '{"tool":{"privacy_mode":"metadata_only"},"us',
+            '{"tool":{"privacy_mode":"full"},"privacy_mode":"metadata\\u005fonly","us',
+        ]
+        rows = [
+            _raw_row(
+                f"preview-{i}",
+                i,
+                attributes=json.dumps({"truncated": True, "preview": preview}),
+            )
+            for i, preview in enumerate(previews, 1)
+        ]
+        self._write_dry_envelope(rows, "00000000000000000011-1-abcdef05.json")
+        payload = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["privacy_mode"] for e in payload["events"]],
+            ["full", "full", "metadata_only"],
+        )
+
     def test_live_spool_source_ignores_dry_run_rows(self) -> None:
         self._enqueue(_session_rows("sess-beta"))
         self._enqueue(_session_rows("sess-live", day="2026-11-29"), dry_run=False)
