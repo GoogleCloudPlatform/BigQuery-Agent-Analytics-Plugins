@@ -18587,8 +18587,15 @@ def _escaped_quote_end(
   while closed:
     pos, closed = _string_end(text, pos, unit, opened, True, stop)
     escapes = _leading_backslashes(text, pos - 1)
-    if closed and escapes <= run:
-      return (pos, True) if escapes == run else (pos - 1 - escapes, False)
+    if closed and escapes < run:
+      return pos - 1 - escapes, False
+    # Each escaped backslash before the quote leaves it a closing one.
+    if closed and (
+        escapes == run
+        or (escapes - run) % (4 * run) == 0
+        and _LIST_CHUNK_ITEM_END_RE.match(text, pos, stop) is not None
+    ):
+      return pos, True
   return pos, False
 
 
@@ -23262,7 +23269,7 @@ _KEPT_VALUE_RE = re.compile(
 )
 # What comes after that marker when nothing else of the string was kept.
 _KEPT_KEY_END_RE = re.compile(
-    r"(?:\s|\\+[rnt])*(?:,(?:\s|\\+[rnt])*(?![\w.-]{1,64}[=:])|[)\]}]|--|\\*['\"]|\Z)"
+    r"(?:\s|\\+[rnt])*(?:,(?:\s|\\+[rnt])*(?![\w.-]{1,64}[=:])|[)\]}]|--|(\\*['\"])|\Z)"
 )
 # An empty string that is all of the value of a key, as no more text touches it.
 _EMPTY_KEY_VALUE_RE = re.compile(
@@ -23368,6 +23375,19 @@ def _glue_delim_collides(
   return False
 
 
+def _is_list_string_next(
+    text: str, end: int, first: str, first_run: int, stop: int
+) -> bool:
+  """True when another string of the same item of the list comes at ``end``. This is
+  bigquery_rest._diag_is_list_string_next."""
+  gap_end = _LINE_GAP_RE.match(text, end, stop).end()
+  next_q_at = _backslash_run_end(text, gap_end, stop)
+  next_q = text[next_q_at : next_q_at + 1]
+  return next_q in ("'", '"') and _fits_list_quote(
+      next_q, next_q_at - gap_end, first, first_run
+  )
+
+
 def _ends_list_item(
     text: str,
     end: int,
@@ -23382,12 +23402,7 @@ def _ends_list_item(
   bigquery_rest._diag_ends_list_item."""
   if item_end_re.match(text, end, stop) is not None:
     return True
-  gap_end = _LINE_GAP_RE.match(text, end, stop).end()
-  next_q_at = _backslash_run_end(text, gap_end, stop)
-  next_q = text[next_q_at : next_q_at + 1]
-  return next_q in ("'", '"') and _fits_list_quote(
-      next_q, next_q_at - gap_end, first, first_run
-  )
+  return _is_list_string_next(text, end, first, first_run, stop)
 
 
 def _before_key_delim(text: str, lo: int, key_at: int) -> int:
@@ -23406,12 +23421,14 @@ def _is_kept_key(
     first_run: int,
     stop: int,
     state: list[int],
+    opening: str = "",
 ) -> bool:
   """Tells whether a secret key comes at ``pos``, or after quotes, spaces, and
   delimiters there, that an earlier pass kept when it cut a string before it (see
   _list_chunk_state), which it does not if the string that the key ends also ends the
   item as ``item_end_re`` tells. ``state`` keeps the last answer, so that a long run of
-  empty strings is read once. This is bigquery_rest._diag_is_kept_key."""
+  empty strings is read once. ``opening`` is the quote that opens the string, if more
+  strings after it are of the same value. This is bigquery_rest._diag_is_kept_key."""
   if state[0] <= pos <= state[1]:
     return bool(state[2])
   gap_end = key_at = _KEPT_GAP_RE.match(text, pos, stop).end()
@@ -23427,7 +23444,13 @@ def _is_kept_key(
   if key_end != -1 and (m := _KEPT_VALUE_RE.match(text, key_end, stop)) is not None:
     # Its value is a marker, or comes after the quote that ends the string.
     if m.group(2) is not None:
-      is_kept = _KEPT_KEY_END_RE.match(text, m.end(), stop) is not None
+      key_end_m = _KEPT_KEY_END_RE.match(text, m.end(), stop)
+      # Another string after the one that the quote ends is more of the value.
+      is_kept = key_end_m is not None and not (
+          key_end_m.group(1) == opening
+          and "," not in m.group()
+          and _is_list_string_next(text, key_end_m.end(), first, first_run, stop)
+      )
     else:
       is_kept = not _ends_list_item(
           text, m.end(), item_end_re, first, first_run, stop
@@ -23575,6 +23598,13 @@ def _list_chunk_state(
         collided = True
         if established and flag_at < content_end:
           cut_at = quote_at + 1
+        elif (
+            not (established or quote_only_prefix)
+            and emb_start < content_end
+            and not _starts_sensitive_flag_or_key(text, quote_at + 1, content_end)
+        ):
+          # What comes before the first key is the value of the flag.
+          cut_at = emb_start
         break
       quoted_delim_from = content_end
       rb = text.find("]", quoted_scan_from, content_end)
@@ -23611,6 +23641,7 @@ def _list_chunk_state(
           not established
           and emb_start < content_end
           and text[emb_end:content_end].strip()
+          and not _is_list_string_next(text, end, first, first_run, stop)
       ):
         # A key may come before it, at the start of the string.
         hit_at = min(
@@ -24081,6 +24112,7 @@ def _collect_list_flag_spans(
               first_run,
               stop,
               kept_key_cache,
+              text[next_start : next_quote_at + 1],
           ):
             earlier_cut_at = cut_at
         is_stray_quote = False
@@ -24357,16 +24389,16 @@ def _collect_list_flag_spans(
             )
             if chunk_cut_at != -1:
               is_stray_quote = True
-          if check_unclosed and (
-              _next_sensitive_list_flag(
-                  text, next_quote_at + 1, stop, next_flag_cache
-              )
-              < stop
-              or _glue_delim_collides(
-                  text, next_quote_at + 1, stop, stop, next_key_cache
-              )
-          ):
-            is_stray_quote = True
+          if check_unclosed:
+            # What comes after its line or the string of JSON around it is not in it.
+            next_end, _ = _list_string_end(
+                text, next_quote_at, around, stop, end_cache
+            )
+            is_stray_quote = _next_sensitive_list_flag(
+                text, next_quote_at + 1, stop, next_flag_cache
+            ) < next_end or _glue_delim_collides(
+                text, next_quote_at + 1, next_end, stop, next_key_cache
+            )
         elif not ends_json and next_q in ("'", '"'):
           q_opened = (around & next_run) if next_q == '"' else around
           q_unit = next_run + 1 if next_q == '"' else 1 << around.bit_length()

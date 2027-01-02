@@ -924,8 +924,15 @@ def _diag_escaped_quote_end(
     while closed:
         pos, closed = _diag_string_end(text, pos, unit, opened, True)
         escapes = _diag_leading_backslashes(text, pos - 1)
-        if closed and escapes <= run:
-            return (pos, True) if escapes == run else (pos - 1 - escapes, False)
+        if closed and escapes < run:
+            return pos - 1 - escapes, False
+        # Each escaped backslash before the quote leaves it a closing one.
+        if closed and (
+            escapes == run
+            or (escapes - run) % (4 * run) == 0
+            and _DIAG_LIST_CHUNK_ITEM_END_RE.match(text, pos) is not None
+        ):
+            return pos, True
     return pos, False
 
 
@@ -3808,7 +3815,7 @@ _DIAG_KEPT_VALUE_RE = re.compile(
 )
 # What comes after that marker when nothing else of the string was kept.
 _DIAG_KEPT_KEY_END_RE = re.compile(
-    r"(?:\s|\\+[rnt])*(?:,(?:\s|\\+[rnt])*(?![\w.-]{1,64}[=:])|[)\]}]|--|\\*['\"]|\Z)"
+    r"(?:\s|\\+[rnt])*(?:,(?:\s|\\+[rnt])*(?![\w.-]{1,64}[=:])|[)\]}]|--|(\\*['\"])|\Z)"
 )
 # An empty string that is all of the value of a key, as no more text touches it.
 _DIAG_EMPTY_KEY_VALUE_RE = re.compile(
@@ -3915,6 +3922,19 @@ def _diag_glue_delim_collides(
     return False
 
 
+def _diag_is_list_string_next(
+    text: str, end: int, first: str, first_run: int
+) -> bool:
+    """True when another string of the same item of the list comes at `end`. This is
+    sanitize._is_list_string_next."""
+    gap_end = _DIAG_LINE_GAP_RE.match(text, end).end()
+    next_q_at = _diag_backslashes_end(text, gap_end)
+    next_q = text[next_q_at : next_q_at + 1]
+    return next_q in ("'", '"') and _diag_fits_list_quote(
+        next_q, next_q_at - gap_end, first, first_run
+    )
+
+
 def _diag_ends_list_item(
     text: str,
     end: int,
@@ -3928,12 +3948,7 @@ def _diag_ends_list_item(
     sanitize._ends_list_item."""
     if item_end_re.match(text, end) is not None:
         return True
-    gap_end = _DIAG_LINE_GAP_RE.match(text, end).end()
-    next_q_at = _diag_backslashes_end(text, gap_end)
-    next_q = text[next_q_at : next_q_at + 1]
-    return next_q in ("'", '"') and _diag_fits_list_quote(
-        next_q, next_q_at - gap_end, first, first_run
-    )
+    return _diag_is_list_string_next(text, end, first, first_run)
 
 
 def _diag_before_key_delim(text: str, lo: int, key_at: int) -> int:
@@ -3951,12 +3966,14 @@ def _diag_is_kept_key(
     first: str,
     first_run: int,
     state: list[int],
+    opening: str = "",
 ) -> bool:
     """Tells whether a secret key comes at `pos`, or after quotes, spaces, and
     delimiters there, that an earlier pass kept when it cut a string before it (see
     _diag_list_chunk_state), which it does not if the string that the key ends also ends
     the item as `item_end_re` tells. `state` keeps the last answer, so that a long run
-    of empty strings is read once. This is sanitize._is_kept_key."""
+    of empty strings is read once. `opening` is the quote that opens the string, if more
+    strings after it are of the same value. This is sanitize._is_kept_key."""
     if state[0] <= pos <= state[1]:
         return bool(state[2])
     gap_end = key_at = _DIAG_KEPT_GAP_RE.match(text, pos).end()
@@ -3972,7 +3989,13 @@ def _diag_is_kept_key(
     if key_end != -1 and (m := _DIAG_KEPT_VALUE_RE.match(text, key_end)) is not None:
         # Its value is a marker, or comes after the quote that ends the string.
         if m.group(2) is not None:
-            is_kept = _DIAG_KEPT_KEY_END_RE.match(text, m.end()) is not None
+            key_end_m = _DIAG_KEPT_KEY_END_RE.match(text, m.end())
+            # Another string after the one that the quote ends is more of the value.
+            is_kept = key_end_m is not None and not (
+                key_end_m.group(1) == opening
+                and "," not in m.group()
+                and _diag_is_list_string_next(text, key_end_m.end(), first, first_run)
+            )
         else:
             is_kept = not _diag_ends_list_item(
                 text, m.end(), item_end_re, first, first_run
@@ -4122,6 +4145,15 @@ def _diag_list_chunk_state(
                 collided = True
                 if established and flag_at < content_end:
                     cut_at = quote_at + 1
+                elif (
+                    not (established or quote_only_prefix)
+                    and emb_start < content_end
+                    and not _diag_starts_sensitive_flag_or_key(
+                        text, quote_at + 1, content_end
+                    )
+                ):
+                    # What comes before the first key is the value of the flag.
+                    cut_at = emb_start
                 break
             quoted_delim_from = content_end
             rb = text.find("]", quoted_scan_from, content_end)
@@ -4158,6 +4190,7 @@ def _diag_list_chunk_state(
                 not established
                 and emb_start < content_end
                 and text[emb_end:content_end].strip()
+                and not _diag_is_list_string_next(text, end, first, first_run)
             ):
                 # A key may come before it, at the start of the string.
                 hit_at = min(
@@ -4631,6 +4664,7 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                         first,
                         first_run,
                         kept_key_cache,
+                        text[next_start : next_quote_at + 1],
                     ):
                         earlier_cut_at = cut_at
                 is_stray_quote = False
@@ -4949,16 +4983,17 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                         )
                         if chunk_cut_at != -1:
                             is_stray_quote = True
-                    if check_unclosed and (
-                        _diag_next_sensitive_list_flag(
+                    if check_unclosed:
+                        # What comes after its line or the string of JSON around it is not
+                        # in it.
+                        next_end, _ = _diag_list_string_end(
+                            text, next_quote_at, around, end_cache
+                        )
+                        is_stray_quote = _diag_next_sensitive_list_flag(
                             text, next_quote_at + 1, next_flag_cache
+                        ) < next_end or _diag_glue_delim_collides(
+                            text, next_quote_at + 1, next_end, next_key_cache
                         )
-                        < len(text)
-                        or _diag_glue_delim_collides(
-                            text, next_quote_at + 1, len(text), next_key_cache
-                        )
-                    ):
-                        is_stray_quote = True
                 elif not ends_json and next_q in ("'", '"'):
                     q_opened = (around & next_run) if next_q == '"' else around
                     q_unit = (

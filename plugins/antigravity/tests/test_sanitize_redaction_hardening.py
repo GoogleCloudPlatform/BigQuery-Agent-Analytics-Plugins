@@ -4698,6 +4698,87 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                     (safe, '"n1"', '"n2"'),
                 )
 
+        # The secret in the string that is not closed is masked too, whatever the next
+        # fields and lines hold.
+        own = "FirstFieldSecret111"
+        for first in (f'["--token", "-t" "{own}', f'["--token", "-t" "a" "{own}'):
+            for name, value in (
+                ("api_key", secret),
+                ("n2", f'["--password", "{secret}"]'),
+                ("note", "if (ok) && done"),
+                ("note", "a; token=b"),
+            ):
+                inner = json.dumps({"n1": first, name: value, "safe": safe})
+                for payload in (inner, json.dumps({"outer": inner})):
+                    self._assert_list_values_masked(payload, (own,), (safe, "n1", name))
+            self._assert_list_values_masked(
+                f'{first}\n["--password", "{secret}"]', (own, secret)
+            )
+
+    def test_value_before_empty_quotes_and_a_glued_flag_is_masked(self) -> None:
+        secrets = ("FirstSecret88", "RealSecret99")
+        for value in (
+            r'"FirstSecret88\\""; --token RealSecret99"',
+            r"'FirstSecret88\\''; --token RealSecret99'",
+            '"FirstSecret88""; --token RealSecret99"',
+            '"FirstSecret88""; token=RealSecret99"',
+            "\"FirstSecret88\"\"'--host', 'h', '--token', 'x'; token=RealSecret99\"",
+        ):
+            for flag in ("-p", "-t"):
+                quote = value[0]
+                payload = f"[{quote}--password{quote}, {quote}{flag}{quote} {value}]"
+                for text in self._json_depths(payload):
+                    self._assert_list_values_masked(text, secrets)
+
+        # The string before the quotes may be a key whose value comes after them.
+        for payload in (
+            '["--cookie", "-t""--token=""DemoPass42; csrftoken=RealSecret99", url]',
+            '["--cookie", "-t" "token=""DemoPass42; csrftoken=RealSecret99", url]',
+        ):
+            self._assert_list_values_masked(payload, ("DemoPass42", "RealSecret99"))
+
+    def test_escaped_literal_ending_in_a_backslash_ends_there(self) -> None:
+        for value in (r"'prefix\\'", r"'prefix\\\\'", r"'-p' 'prefix\\'"):
+            source = f"cmd=\"x\"; ['--password', {value}, '--token', 'RealSecret99']"
+            once = json.dumps({"log": repr(source)})
+            for text in (repr(source), once, json.dumps({"outer": once})):
+                self._assert_list_values_masked(text, ("RealSecret99", "prefix"))
+
+        # Text right after such a quote shows that the literal goes on.
+        for payload in (
+            repr({"cmd": "['--token', 'DemoPass42'\"=\" '||\\\\'DemoPass42]"}),
+            'cmd="x"; \'--password\', \'\\\\\'\n\'; password=\'DemoPass42\'',
+        ):
+            for label, fn in self._surfaces():
+                with self.subTest(surface=label, payload=payload):
+                    self.assertNotIn("DemoPass42", fn(payload))
+
+    def test_repr_of_a_list_with_an_escaped_quote_keeps_its_value_masked(self) -> None:
+        source = r'["--password", "prefix""; \"x" "DemoPass42", "--host", "KeepSafe88"]'
+        for text in self._json_depths(repr(source)):
+            self._assert_list_values_masked(text, ("DemoPass42",), ("KeepSafe88",))
+
+    def test_string_after_one_that_ends_with_a_masked_key_is_masked(self) -> None:
+        secret = "Qz8Pr319FuzzSec42"
+        for sep in ("", " ", "\n "):
+            for value in (
+                f'"[REDACTED]"{sep}"; token=[REDACTED]" "{secret}"',
+                f'"[REDACTED]"{sep}"[REDACTED]; token=[REDACTED]" "{secret}"',
+                f"\"[REDACTED]\"{sep}'; token=[REDACTED]' \"{secret}\"",
+                f'"-p"{sep}"First88; token=b" "{secret}"',
+            ):
+                payload = f'["--password", {value}, "--host", "KeepSafe88"]'
+                for text in self._json_depths(payload):
+                    self._assert_list_values_masked(
+                        text, (secret, "First88"), ("KeepSafe88",)
+                    )
+
+        # The quote after the key does not end the string, so none comes after it.
+        for value in ("\"First88; token=Second77'\"", "'First88; token=Second77\\\"'"):
+            self._assert_list_values_masked(
+                f'["--password", "-p" {value}]', ("First88", "Second77")
+            )
+
     def test_established_list_value_is_masked_across_adjacent_literals(self) -> None:
         secret = "Kz7Sec00499Pq"
         # What follows the value (a name, `*args`, an f-string, a keyword argument) must
@@ -5012,6 +5093,10 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             # Strings of nothing but spaces after a short flag.
             ('["--password", "-p" "', ' ""', '" password="v"]'),
             ('["--password", "-p"', '" "', ' "--token=z"'),
+            # Strings that are not closed, each on its own line.
+            ("", '["--token", "-t" "x\n', ""),
+            # More strings after each key whose value is masked.
+            ('["--token", "[REDACTED]"', ' "; token=[REDACTED]" "x"', "]"),
         ):
             for module, scan in scans:
                 with self.subTest(head=head, unit=unit, tail=tail, module=module):
