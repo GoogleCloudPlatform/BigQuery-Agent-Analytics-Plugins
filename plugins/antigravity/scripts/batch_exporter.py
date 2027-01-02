@@ -255,6 +255,7 @@ import random
 import re
 import secrets
 import stat
+import threading
 import time
 import types
 from pathlib import Path
@@ -360,6 +361,14 @@ _CLEANUP_CLAIM_RE = re.compile(
     r"^\.load_claim-c-([0-9a-f]{16})-[0-9a-f]{4,16}-(.*)\Z", re.DOTALL
 )
 _CLEANUP_FILE_RE = re.compile(r"^cleanup-([0-9a-f]{16})-[0-9a-f]{4,16}\.json\Z", re.ASCII)
+# A file of ``spool.enqueue_rows`` without a batch id, or one split or recovered
+# from it: the time it was written, the process, and a random part no other file has.
+_SPOOLED_NAME_RE = re.compile(
+    r"^([0-9]{20}-[0-9]+-[0-9a-f]{8}"
+    r"(?:\.s-z?[0-9]{4,}-[0-9a-f]{4,16}|\.r-[0-9a-f]{4,16})*)\.json\Z",
+    re.ASCII,
+)
+_SPOOLED_RECOVERED_SUFFIX_RE = re.compile(r"(?:\.r-[0-9a-f]{4,16})+\Z", re.ASCII)
 _OUTBOX_BATCH_SUFFIX_RE = re.compile(r"^(.*)-b[0-9]+-[0-9a-f]{16}\.json\Z", re.DOTALL)
 _OUTBOX_RECOVERED_SUFFIX_RE = re.compile(r"^(.*)-r[0-9a-f]{4,16}\.json\Z", re.DOTALL)
 _OUTBOX_SPLIT_SUFFIX_RE = re.compile(
@@ -403,7 +412,7 @@ _LINK_UNSUPPORTED_ERRNOS = frozenset(
 # same row of the other: where it goes, and whether it is sent on purpose.
 _SENT_ALIKE_KEYS = (
     "destination", "replayed_from", "replayed_origins", "replayed_job_ids",
-    "quarantined_at", "job_id", "transcript_import",
+    "quarantined_at", "job_id", "transcript_import", "superseded_event_ids",
 )
 _EMPTY_MAPPING: Mapping[str, str] = types.MappingProxyType({})
 
@@ -430,6 +439,15 @@ _UNREADABLE = object()  # a listed file could not be read, for a reason that may
 _DELEGATED = object()  # a batch was not sealed: its files were left to insertAll
 _DEFERRED = object()  # a file belongs to another destination or shares an id: wait for its batch
 _BATCH_FULL = object()  # a file exceeds max_bytes for the current batch: close batch and wait
+_REWRITE_RESTORED = threading.local()
+
+
+def _record_rewrite_restored(path: Path | None) -> None:
+    if path is None:
+        return
+    sink = getattr(_REWRITE_RESTORED, "paths", None)
+    if sink is not None:
+        sink.append(path)
 
 # ``spool.replay_dead_letters`` names the pending file of a replay like this.
 _REPLAY_PREFIX = "replay-"
@@ -548,6 +566,13 @@ class _BatchFullPath:
     """Batch-full file whose on-disk content or path changed during screening."""
 
     path: Path
+
+
+@dataclasses.dataclass(frozen=True)
+class _ChangedDeferred:
+    """File changed or relocated during screening: stop this batch before later files."""
+
+    paths: tuple[Path, ...]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -749,6 +774,9 @@ class _ListedRows:
         default_factory=dict
     )
     streamed_after_seq: dict[str, int] = dataclasses.field(default_factory=dict)
+    loaded_legacy_prefix_max_seq: dict[tuple[str, str], int] = dataclasses.field(
+        default_factory=dict
+    )
 
 
 def _is_int(value: Any) -> bool:
@@ -1687,6 +1715,8 @@ def _project_metadata_only_row(row: Any, *, max_row_bytes: int = 512 * 1024) -> 
 def _split_stem_and_seq(name: str) -> tuple[str, int, str | None, bool]:
     """Extract ``(base_stem, next_seq, outbox_chunk_anchor, is_compact_outbox)`` for a split."""
     stem = name[:-5] if name.endswith(".json") else name
+    if _SPOOLED_NAME_RE.match(name) is not None:
+        stem = _SPOOLED_RECOVERED_SUFFIX_RE.sub("", stem)
     replay_compact = _REPLAY_COMPACT_SPLIT_RE.match(stem)
     if replay_compact is not None:
         return (
@@ -1841,6 +1871,29 @@ def _needs_filename_origin(envelope: Mapping[str, Any], filename: str) -> bool:
     return not (isinstance(prior_origins, list) and filename in prior_origins)
 
 
+def _superseded_rows(
+    envelope: Mapping[str, Any],
+    destination: Sequence[Any],
+    ids: Sequence[str],
+) -> list[bool]:
+    """Whether each row in ``envelope`` is superseded by a later row or later import file."""
+    last_index_by_id: dict[str, int] = {}
+    for at, row_id in enumerate(ids):
+        if row_id:
+            last_index_by_id[row_id] = at
+    later_ids = envelope.get("superseded_event_ids")
+    later_events = (
+        [{"event_id": event_id} for event_id in later_ids]
+        if isinstance(later_ids, list)
+        else []
+    )
+    in_later_file = set(_row_ids(destination, later_events, [None] * len(later_events)))
+    return [
+        bool(row_id and (at < last_index_by_id.get(row_id, -1) or row_id in in_later_file))
+        for at, row_id in enumerate(ids)
+    ]
+
+
 def _with_filename_origin(
     envelope: Mapping[str, Any],
     filename: str,
@@ -1979,13 +2032,18 @@ def _fresh_recovered_name(
 ) -> str:
     """A unique safe pending filename preserving replay or outbox origin where possible.
 
+    A file of ``spool.enqueue_rows`` keeps its stem (including any ``.s-*`` split
+    suffix, replacing a trailing ``.r-<hex>`` recovery suffix) as
+    ``<stem>.r-<token>.json``, so it sorts after ``target_name`` and before its
+    split children and later files.
+
     With ``cleanup_tag``, the name of a cleanup claim that came back: it has that
     tag, and nothing of ``target_name`` (see ``_Run._cleanup_files``). Pass
     ``compact=1`` (or ``True``) when retrying under a tight ``MAX_PATH`` limit so
     recovered names stay shorter (``cleanup-<tag>-<4hex>.json`` = 34 chars;
-    ``<prefix>-r<4hex>.json``, ``replay-r-<4hex>.json``, or ``r-<4hex>.json`` = 11
-    chars), and ``compact=2`` (untagged only) to drop even a long prefix down to
-    ``r-<4hex>.json``.
+    ``<prefix>-r<4hex>.json``, ``<stem>.r-<4hex>.json``, ``replay-r-<4hex>.json``,
+    or ``r-<4hex>.json`` = 11 chars), and ``compact=2`` (untagged only) to drop
+    even a long prefix down to ``r-<4hex>.json``.
     """
     level = int(compact)
     if cleanup_tag is not None:
@@ -1998,6 +2056,11 @@ def _fresh_recovered_name(
             return f"{prefix}-r{token}.json"
         if target_name.startswith(_REPLAY_PREFIX):
             return f"{_REPLAY_PREFIX}r-{token}.json"
+        spooled = _SPOOLED_NAME_RE.match(target_name)
+        if spooled is not None:
+            base = _SPOOLED_RECOVERED_SUFFIX_RE.sub("", spooled.group(1))
+            if len(base.encode("utf-8")) <= 192:
+                return f"{base}.r-{token}.json"  # files load in name order
     return f"r-{token}.json" if level else f"recovered-{token}.json"
 
 
@@ -3096,12 +3159,12 @@ def _rewrite_pending(
         try:
             claimed_raw = _spool._open_regular_nofollow_read(claim)
         except OSError as exc:
-            _try_give_back(claim, filename)
+            _record_rewrite_restored(_try_give_back(claim, filename))
             if _read_failure(exc) == "unreadable":
                 raise
             return None
         if claimed_raw != seen or _taken_again(claim, final):
-            _give_back(claim, filename)
+            _record_rewrite_restored(_give_back(claim, filename))
             return None
         split_created: Path | None = None
         if before_replace is not None:
@@ -3114,7 +3177,7 @@ def _rewrite_pending(
                         filename, split_path.name, content, dest_dir
                     )
             except BaseException:
-                _try_give_back(claim, filename)
+                _record_rewrite_restored(_try_give_back(claim, filename))
                 raise
         assert staged is not None
         try:
@@ -3125,7 +3188,7 @@ def _rewrite_pending(
                     _unlink(split_created)
                 except OSError:
                     pass
-            _try_give_back(claim, filename)
+            _record_rewrite_restored(_try_give_back(claim, filename))
             raise
         staged = None
     finally:
@@ -3137,8 +3200,10 @@ def _rewrite_pending(
     published = _give_back(claim, publish_name)
     try:
         if _spool._open_regular_nofollow_read(published) != content:
+            _record_rewrite_restored(published)
             return None
     except OSError as exc:
+        _record_rewrite_restored(published)
         if _read_failure(exc) == "unreadable":
             raise
         return None
@@ -3172,7 +3237,9 @@ def screen_envelope_for_streaming(
       otherwise ``path`` is read once without following symlinks.
     * When ``expected_digest`` is provided and equals ``sha256(raw)``, the
       exact bytes match what :func:`process_pending` already screened and
-      :class:`StreamingSnapshot` ``("send", ...)`` is returned immediately.
+      :class:`StreamingSnapshot` ``("send", ...)`` is returned immediately,
+      unless ``.load_completed.json`` may say that a full row of the file was
+      already handled as ``metadata_only``: then it is rescreened as below.
     * When the file changed in between (for example, outbox recovery rewrote
       it with rows a load job already accepted) or ``expected_digest`` is
       omitted, those exact bytes are rescreened against ``.load_completed.json``,
@@ -3248,7 +3315,7 @@ def record_streamed_revisions(
         record = _parse_object(_spool._open_regular_nofollow_read(comp_path))
     except OSError:
         return False
-    if record is None or _completed_problem(record) or not record["batches"]:
+    if record is None or _completed_problem(record):
         return False
     batches = record["batches"]
     loaded_latest_digests: dict[str, set[str]] = {}
@@ -3270,17 +3337,22 @@ def record_streamed_revisions(
                         loaded_latest_digests[rid] = {e_digests[idx]}
                     elif batch_seq == prev:
                         loaded_latest_digests.setdefault(rid, set()).add(e_digests[idx])
-    if not loaded_latest_digests and not loaded_any:
+    privacy_prefixes = record.get("metadata_only_prefixes") or {}
+    if not loaded_latest_digests and not loaded_any and not privacy_prefixes:
         return False
     lines = _lines(rows)
     ids = _row_ids(checked_dest, rows, lines)
-    latest_jid = batches[-1]["job_id"]
+    latest_jid = batches[-1]["job_id"] if batches else ""
     now_f = float(now())
     updated = {k: dict(v) for k, v in (record.get("streamed_after") or {}).items()}
     keep_ids: list[str] = []
     changed = False
     for line, rid in zip(lines, ids):
-        if not rid or (rid not in loaded_latest_digests and rid not in loaded_any):
+        if not rid or (
+            rid not in loaded_latest_digests
+            and rid not in loaded_any
+            and rid not in privacy_prefixes
+        ):
             continue
         r_digest = _row_digest(line) if line is not None else None
         if (
@@ -3477,10 +3549,14 @@ class _Run:
         # The record of ended batches, oldest first, and what it is searched by.
         self.ended: list[dict[str, Any]] = []
         self.privacy_prefixes: dict[str, dict[str, dict[str, Any]]] = {}
+        # (row id, outbox batch prefix) of metadata_only rows that count as listed
+        # in privacy_prefixes but are not saved yet: see screen_for_streaming.
+        self._unsaved_prefixes: frozenset[tuple[str, str]] = frozenset()
         self.streamed_after: dict[str, dict[str, Any]] = {}
         self._unscreened_outbox_prefixes: set[str] = set()
         self._dry_run_pending: bool | None = None
         self._last_screened_env: dict[str, Any] | None = None
+        self._last_changed_paths: tuple[Path, ...] = ()
         # File name: the digest of its rows, and {row_ids: is_loaded} (see _drop_ended).
         # One digest can have the ids of more than one table.
         self.ended_files: dict[str, dict[str, dict[str, bool]]] = {}
@@ -3751,7 +3827,31 @@ class _Run:
     def screen_for_streaming(
         self, path: Path, *, raw: bytes | None, expected_digest: str | None
     ) -> StreamingSnapshot:
-        """Verify or rescreen one delegated file's exact snapshot for ``insertAll``."""
+        """Verify or rescreen one delegated file's exact snapshot for ``insertAll``.
+
+        The ``metadata_only`` rows of an outbox file go into the record before
+        they are sent, so that no full row of the same batch is sent after
+        them. The record is saved only while the file still holds the bytes
+        that were screened: a decision about bytes that are gone would take
+        the content out of the file that replaced them.
+        """
+
+        def _unkept_snapshot(target: Path) -> StreamingSnapshot:
+            if not self._last_changed_paths and target.name in self.gone:
+                return StreamingSnapshot(
+                    "skip",
+                    did_work=self.did_work,
+                    rows_already_loaded=self.rows_already_loaded,
+                )
+            held_path = self._last_changed_paths[0] if self._last_changed_paths else target
+            return StreamingSnapshot(
+                "hold",
+                wake_at=self.wake_at if self.wake_at is not None else self.monotonic(),
+                did_work=self.did_work,
+                rows_already_loaded=self.rows_already_loaded,
+                path=held_path,
+            )
+
         try:
             if os.path.lexists(self.dest):
                 _spool.ensure_secure_dir(self.dest, root_boundary=self.dest)
@@ -3786,10 +3886,8 @@ class _Run:
                 pending_prefix = _outbox_batch_prefix(path.name)
                 fast_ok = True
                 if (
-                    pending_prefix is not None
-                    and env is not None
+                    env is not None
                     and not env.get("dry_run")
-                    and not ("replayed_from" in env or "quarantined_at" in env)
                     and isinstance(env.get("rows"), list)
                     and any(_row_privacy_mode(r) != "metadata_only" for r in env["rows"])
                     and os.path.lexists(self.dest / COMPLETED_FILENAME)
@@ -3845,6 +3943,8 @@ class _Run:
                     in_flight.update(_split_ids(entry["row_ids"]))
             if not self.ended and not self.privacy_prefixes and not in_flight:
                 env = _parse_object(raw)
+                new_prefixes: list[tuple[str, str, str | None, bool]] = []
+                mixed = False
                 if (
                     env is not None
                     and isinstance(env.get("rows"), list)
@@ -3858,18 +3958,27 @@ class _Run:
                     destination = self._destination(env)
                     if destination is not None:
                         rows = env["rows"]
-                        self._record_streamed_metadata_only(
+                        new_prefixes = self._new_metadata_only_prefixes(
                             path, env, rows, _row_ids(destination, rows, _lines(rows))
                         )
-                if (
-                    env is not None
-                    and isinstance(env.get("rows"), list)
-                    and _needs_filename_origin(env, path.name)
-                ):
-                    env = _with_filename_origin(env, path.name, env["rows"])
-                return StreamingSnapshot(
-                    "send", raw=raw, envelope=env, did_work=self.did_work, path=path
-                )
+                        mixed = any(_row_privacy_mode(r) != "metadata_only" for r in rows)
+                if new_prefixes and mixed:
+                    self._set_unsaved_prefixes(new_prefixes)
+                else:
+                    if new_prefixes:
+                        if not self._still_holds(path, raw):
+                            self._changed()
+                            return _unkept_snapshot(path)
+                        self._record_metadata_only_prefixes(new_prefixes)
+                    if (
+                        env is not None
+                        and isinstance(env.get("rows"), list)
+                        and _needs_filename_origin(env, path.name)
+                    ):
+                        env = _with_filename_origin(env, path.name, env["rows"])
+                    return StreamingSnapshot(
+                        "send", raw=raw, envelope=env, did_work=self.did_work, path=path
+                    )
             envelope = _parse_object(raw)
             rows = envelope.get("rows") if envelope is not None else None
             if (
@@ -3890,25 +3999,14 @@ class _Run:
                     "send", raw=raw, envelope=envelope, did_work=self.did_work, path=path
                 )
             co_pending: set[str] = set(in_flight)
-            if (self.ended or self.privacy_prefixes) and os.path.lexists(self.dest):
+            if (
+                self.ended or self.privacy_prefixes or self._unsaved_prefixes
+            ) and os.path.lexists(self.dest):
                 co_pending.update(self._earlier_pending_row_ids(path, destination))
-            kept = self._screen(
-                path, raw, envelope, destination, taken=co_pending or None
-            )
+            before_privacy = self.privacy_prefixes
+            kept = self._screen(path, raw, envelope, destination, taken=co_pending or None)
             if kept is None:
-                if path.name in self.gone:
-                    return StreamingSnapshot(
-                        "skip",
-                        did_work=self.did_work,
-                        rows_already_loaded=self.rows_already_loaded,
-                    )
-                return StreamingSnapshot(
-                    "hold",
-                    wake_at=self.wake_at if self.wake_at is not None else self.monotonic(),
-                    did_work=self.did_work,
-                    rows_already_loaded=self.rows_already_loaded,
-                    path=path,
-                )
+                return _unkept_snapshot(path)
             actual_path, kept_rows, kept_lines, kept_ids = kept
             screened_env = self._last_screened_env
             if any(row_id in in_flight for row_id in kept_ids):
@@ -3919,7 +4017,36 @@ class _Run:
                     rows_already_loaded=self.rows_already_loaded,
                     path=actual_path,
                 )
-            self._record_streamed_metadata_only(path, envelope, kept_rows, kept_ids)
+            on_disk = _envelope_bytes(screened_env) if screened_env is not None else raw
+            new_prefixes = self._new_metadata_only_prefixes(path, envelope, kept_rows, kept_ids)
+            self._set_unsaved_prefixes(new_prefixes)
+            known_prefixes = self._known_privacy_prefixes()
+            actual_prefix = _outbox_batch_prefix(actual_path.name)
+            if (
+                (new_prefixes or self.privacy_prefixes is not before_privacy)
+                and actual_prefix is not None
+                and any(
+                    rid
+                    and actual_prefix in known_prefixes.get(rid, ())
+                    and _row_privacy_mode(r) != "metadata_only"
+                    for r, rid in zip(kept_rows, kept_ids)
+                )
+            ):
+                rescreen_env = screened_env if screened_env is not None else envelope
+                kept = self._screen(
+                    actual_path, on_disk, rescreen_env, destination, taken=co_pending or None
+                )
+                if kept is None:
+                    return _unkept_snapshot(actual_path)
+                actual_path, kept_rows, kept_lines, kept_ids = kept
+                screened_env = self._last_screened_env
+                if screened_env is not None:
+                    on_disk = _envelope_bytes(screened_env)
+            if new_prefixes:
+                if not self._still_holds(actual_path, on_disk):
+                    self._changed()
+                    return _unkept_snapshot(actual_path)
+                self._record_metadata_only_prefixes(new_prefixes)
             if screened_env is not None:
                 return StreamingSnapshot(
                     "send",
@@ -4216,8 +4343,16 @@ class _Run:
         self._note(reason)
         return None
 
-    def _fast_path_privacy_safe(self, env: Mapping[str, Any], pending_prefix: str) -> bool:
-        """Whether a full outbox envelope can safely take the streaming fast path."""
+    def _fast_path_privacy_safe(
+        self, env: Mapping[str, Any], pending_prefix: str | None
+    ) -> bool:
+        """Whether an envelope with full rows can safely take the streaming fast path.
+
+        An entry of an older version does not say which of its rows were
+        ``metadata_only``. Without ``row_digests`` it covers its rows in any
+        file; with them, in any outbox file, since the record may know its
+        outbox batch from another entry (see ``_listed_rows``).
+        """
         try:
             comp_raw = _spool._open_regular_nofollow_read(self.dest / COMPLETED_FILENAME)
         except FileNotFoundError:
@@ -4236,9 +4371,10 @@ class _Run:
             for r, rid in zip(rows, _row_ids(destination, rows, _lines(rows)))
             if rid and _row_privacy_mode(r) != "metadata_only"
         }
-        privacy_prefixes = record.get("metadata_only_prefixes") or {}
-        if any(pending_prefix in privacy_prefixes.get(rid, ()) for rid in non_meta_ids):
-            return False
+        if pending_prefix is not None:
+            privacy_prefixes = record.get("metadata_only_prefixes") or {}
+            if any(pending_prefix in privacy_prefixes.get(rid, ()) for rid in non_meta_ids):
+                return False
         for batch in record["batches"]:
             is_uncertain = batch["outcome"] == "uncertain"
             if batch["outcome"] != "loaded" and not is_uncertain:
@@ -4248,7 +4384,11 @@ class _Run:
                     ("metadata_only_ids" in entry and non_meta_ids & set(_split_ids(entry["metadata_only_ids"])))
                     or ("uncertain_privacy_ids" in entry and non_meta_ids & set(_split_ids(entry["uncertain_privacy_ids"])))
                     or (
-                        (is_uncertain or ("row_digests" not in entry and _outbox_batch_prefix(entry["name"]) == pending_prefix))
+                        (
+                            is_uncertain
+                            or "row_digests" not in entry
+                            or (pending_prefix is not None and "metadata_only_ids" not in entry)
+                        )
                         and non_meta_ids & set(_split_ids(entry["row_ids"]))
                     )
                 ):
@@ -4350,6 +4490,7 @@ class _Run:
             loaded_meta_latest_seq: dict[str, int] = {}
             loaded_non_meta_latest_seq: dict[str, int] = {}
             loaded_unc_latest_seq: dict[str, int] = {}
+            loaded_legacy_prefix_max_seq: dict[tuple[str, str], int] = {}
             loaded_meta_prefix_struct_digests: dict[tuple[str, str], set[str]] = {}
             loaded_meta_all_struct_digests: dict[str, set[str]] = {}
             loaded_meta_prefix_without_struct: set[tuple[str, str]] = set()
@@ -4700,6 +4841,11 @@ class _Run:
                                     )
                                     if entry_row_prefixes:
                                         legacy_row_prefixes.update(entry_row_prefixes)
+                                        for pfx in entry_row_prefixes:
+                                            loaded_legacy_prefix_max_seq[(row_id, pfx)] = max(
+                                                loaded_legacy_prefix_max_seq.get((row_id, pfx), -1),
+                                                batch_seq,
+                                            )
                         continue
                     row_origin_seqs: dict[str, int] = {}
                     if entry_digests is not None:
@@ -4889,44 +5035,84 @@ class _Run:
             }
             for row_id, founds in list(aside.items()):
                 aside[row_id] = [found for found in founds if not is_over(row_id, found)]
+            privacy_prefixes = self._known_privacy_prefixes()
             streamed_after_seq: dict[str, int] = {}
+            stale_latest_ids: set[str] = set()
+            stale_meta_ids: set[str] = set()
+            stale_non_meta_ids: set[str] = set()
+            stale_unc_ids: set[str] = set()
             for row_id, sa_entry in (getattr(self, "streamed_after", None) or {}).items():
+                # -1: the batch has left the record, or none was listed. A loaded
+                # batch that still lists the row is then newer than the streamed
+                # revision, and stands; a recorded prefix without one does not.
                 after_jid = sa_entry.get("after_job_id", "")
                 after_seq = ended_job_seq.get(after_jid, -1) if after_jid else -1
-                if after_seq < 0:
+                max_loaded_seq = max(
+                    loaded_latest_seq.get(row_id, -1), loaded_any_max_seq.get(row_id, -1)
+                )
+                if (
+                    max_loaded_seq < 0 and row_id not in privacy_prefixes
+                ) or after_seq < max_loaded_seq:
                     continue
-                invalidated = False
-                if row_id in loaded_latest_seq and after_seq >= loaded_latest_seq[row_id]:
+                if row_id in loaded_latest_seq:
                     loaded_latest_digests[row_id] = set()
-                    for key in list(loaded_prefix_digests):
-                        if key[0] == row_id:
-                            loaded_prefix_digests[key] = set()
-                    if (
-                        row_id in loaded_meta_struct_digests
-                        and loaded_meta_latest_seq.get(row_id, -1) <= after_seq
-                    ):
-                        loaded_meta_struct_digests[row_id] = set()
-                    for key in list(loaded_meta_prefix_struct_digests):
-                        if key[0] == row_id:
-                            loaded_meta_prefix_struct_digests[key] = set()
-                    if row_id in loaded_uncertain_privacy_struct_digests:
-                        loaded_uncertain_privacy_struct_digests[row_id] = set()
-                    for key in list(loaded_uncertain_privacy_prefix_struct_digests):
-                        if key[0] == row_id:
-                            loaded_uncertain_privacy_prefix_struct_digests[key] = set()
-                    invalidated = True
-                if row_id in loaded_any and loaded_any_max_seq.get(row_id, -1) <= after_seq:
+                    stale_latest_ids.add(row_id)
+                if row_id in loaded_any:
                     loaded_any.discard(row_id)
-                    invalidated = True
-                if invalidated:
-                    streamed_after_seq[row_id] = after_seq
+                if loaded_meta_latest_seq.get(row_id, -1) <= after_seq:
+                    if row_id in loaded_meta_struct_digests or row_id in loaded_meta_without_struct:
+                        loaded_meta_struct_digests[row_id] = set()
+                        loaded_meta_without_struct.discard(row_id)
+                    if row_id in loaded_meta_all_struct_digests:
+                        loaded_meta_all_struct_digests[row_id] = set()
+                    stale_meta_ids.add(row_id)
+                if loaded_non_meta_latest_seq.get(row_id, -1) <= after_seq:
+                    if (
+                        row_id in loaded_non_meta_struct_digests
+                        or row_id in loaded_non_meta_without_struct
+                    ):
+                        loaded_non_meta_struct_digests[row_id] = set()
+                        loaded_non_meta_without_struct.discard(row_id)
+                    if row_id in loaded_non_meta_all_struct_digests:
+                        loaded_non_meta_all_struct_digests[row_id] = set()
+                    stale_non_meta_ids.add(row_id)
+                if loaded_unc_latest_seq.get(row_id, -1) <= after_seq:
+                    if (
+                        row_id in loaded_uncertain_privacy_struct_digests
+                        or row_id in loaded_uncertain_privacy_without_struct
+                    ):
+                        loaded_uncertain_privacy_struct_digests[row_id] = set()
+                        loaded_uncertain_privacy_without_struct.discard(row_id)
+                    stale_unc_ids.add(row_id)
+                streamed_after_seq[row_id] = after_seq
+            if stale_latest_ids:
+                for key in loaded_prefix_digests:
+                    if key[0] in stale_latest_ids:
+                        loaded_prefix_digests[key] = set()
+            for stale_ids, prefix_map, prefix_without in (
+                (stale_meta_ids, loaded_meta_prefix_struct_digests, loaded_meta_prefix_without_struct),
+                (stale_non_meta_ids, loaded_non_meta_prefix_struct_digests, loaded_non_meta_prefix_without_struct),
+                (stale_unc_ids, loaded_uncertain_privacy_prefix_struct_digests, loaded_uncertain_privacy_prefix_without_struct),
+            ):
+                if not stale_ids:
+                    continue
+                for key in prefix_map:
+                    if key[0] in stale_ids:
+                        prefix_map[key] = set()
+                for key in list(prefix_without):
+                    if key[0] in stale_ids:
+                        prefix_without.discard(key)
+                        prefix_map[key] = set()
             recorded_meta_prefixes: dict[tuple[str, str], frozenset[str]] = {}
-            for row_id, by_prefix in getattr(self, "privacy_prefixes", {}).items():
+            for row_id, by_prefix in privacy_prefixes.items():
                 for prefix, entry in by_prefix.items():
-                    consumed = entry.get("consumed_structs")
-                    recorded_meta_prefixes[(row_id, prefix)] = (
-                        frozenset(consumed) if isinstance(consumed, list) else frozenset()
-                    )
+                    if row_id in streamed_after_seq:
+                        recorded_meta_prefixes[(row_id, prefix)] = frozenset()
+                    else:
+                        consumed = entry.get("consumed_structs")
+                        recorded_meta_prefixes[(row_id, prefix)] = (
+                            frozenset(consumed) if isinstance(consumed, list) else frozenset()
+                        )
             self.ended_rows = _ListedRows(
                 loaded_any,
                 loaded_digests,
@@ -4983,6 +5169,7 @@ class _Run:
                 ended_job_seq=ended_job_seq,
                 uncertain_copy_enqueued_at=uncertain_copy_enqueued_at,
                 streamed_after_seq=streamed_after_seq,
+                loaded_legacy_prefix_max_seq=loaded_legacy_prefix_max_seq,
             )
         return self.ended_rows
 
@@ -5622,8 +5809,8 @@ class _Run:
                     )
                     or (
                         is_transcript_import
+                        and superseded_in_envelope
                         and row_digest in listed.loaded_digests.get(row_id, ())
-                        and d_seq > listed.streamed_after_seq.get(row_id, -1)
                     )
                 ) and (
                     superseded_in_envelope
@@ -5703,8 +5890,11 @@ class _Run:
                 if not (
                     isinstance(row, Mapping)
                     and not without_same_struct
-                    and known_same_struct
-                    and not _meta_digest_matches(_row_meta_digest(row), known_same_struct)
+                    and known_same_struct is not None
+                    and (
+                        not known_same_struct
+                        or not _meta_digest_matches(_row_meta_digest(row), known_same_struct)
+                    )
                 ):
                     return "loaded"
         legacy_prefix_loaded = (
@@ -5713,7 +5903,12 @@ class _Run:
             and pending_prefix in listed.loaded_legacy_prefixes.get(row_id, ())
         )
         if legacy_prefix_loaded:
-            if outbox_allowed and not co_pending and not projected_co_pending:
+            legacy_after_stream = (
+                row_id not in listed.streamed_after_seq
+                or listed.loaded_legacy_prefix_max_seq.get((row_id, pending_prefix), -1)
+                > listed.streamed_after_seq[row_id]
+            )
+            if outbox_allowed and legacy_after_stream and not co_pending and not projected_co_pending:
                 return "loaded"
             if pm != "metadata_only":
                 if row_digest is not None and any(
@@ -5797,8 +5992,11 @@ class _Run:
                     listed.loaded_meta_prefix_struct_digests.get((row_id, pending_prefix))
                     if use_same_meta
                     else (
-                        listed.loaded_meta_all_struct_digests.get(row_id)
-                        or listed.loaded_meta_struct_digests.get(row_id)
+                        (
+                            listed.loaded_meta_all_struct_digests[row_id]
+                            if row_id in listed.loaded_meta_all_struct_digests
+                            else listed.loaded_meta_struct_digests.get(row_id)
+                        )
                         if on_purpose
                         else listed.loaded_meta_struct_digests.get(row_id)
                     )
@@ -5875,8 +6073,11 @@ class _Run:
                 listed.loaded_non_meta_prefix_struct_digests.get((row_id, pending_prefix))
                 if use_same_non_meta
                 else (
-                    listed.loaded_non_meta_all_struct_digests.get(row_id)
-                    or listed.loaded_non_meta_struct_digests.get(row_id)
+                    (
+                        listed.loaded_non_meta_all_struct_digests[row_id]
+                        if row_id in listed.loaded_non_meta_all_struct_digests
+                        else listed.loaded_non_meta_struct_digests.get(row_id)
+                    )
                     if on_purpose
                     else listed.loaded_non_meta_struct_digests.get(row_id)
                 )
@@ -5890,8 +6091,8 @@ class _Run:
             if (
                 row_struct is not None
                 and not without_non_meta_struct
-                and known_struct
-                and not _meta_digest_matches(row_struct, known_struct)
+                and known_struct is not None
+                and (not known_struct or not _meta_digest_matches(row_struct, known_struct))
             ):
                 return "keep"
             exempt, matched_pre_switch_dl = _Run._matches_cross_privacy_aside(
@@ -5964,8 +6165,11 @@ class _Run:
             struct_changed = (
                 row_struct is not None
                 and not without_unc_struct
-                and bool(known_unc_struct)
-                and not _meta_digest_matches(row_struct, known_unc_struct)
+                and known_unc_struct is not None
+                and (
+                    not known_unc_struct
+                    or not _meta_digest_matches(row_struct, known_unc_struct)
+                )
             )
             unc_exec_pos = _matching_struct_exec_pos(
                 row_struct,
@@ -6188,6 +6392,7 @@ class _Run:
         deferred_after_batch_ids: set[str] | None = None,
         remaining_bytes: int | None = None,
         delegated_texts: Mapping[tuple[tuple[str, str, str], str], bytes] | None = None,
+        passed_over: bool = False,
     ) -> Any:
         """Take the rows the record of ended batches lists out of one pending file.
 
@@ -6238,6 +6443,12 @@ class _Run:
         when deferred or batch-full so withheld payload text is never left
         behind).
 
+        ``passed_over``: the file waits for a job of its own. Only the rows that
+        are loaded are taken out. The ones that are left are not marked as
+        pending next to an earlier file (``projected_co_pending_ids``), since a
+        marked row is not compared with what is loaded by the time it is sent.
+        A row for a copy stays in the file until it has its job.
+
         Raises ``OSError`` when the file cannot be read again, written or
         removed, or a copy or the record cannot be read or written: the call
         then holds every file.
@@ -6245,11 +6456,13 @@ class _Run:
         rows = envelope["rows"]
         lines = _lines(rows)
         self._last_screened_env = None
+        self._last_changed_paths = ()
         ids = _row_ids(destination, rows, lines)
         needs_origin = not sealing and _needs_filename_origin(envelope, path.name)
         if (
             not self.ended
             and not self.privacy_prefixes
+            and not self._unsaved_prefixes
             and not sealing
             and not needs_origin
             and not delegated_texts
@@ -6265,6 +6478,7 @@ class _Run:
         dest_table = (str(destination[0]), str(destination[1]), str(destination[2]))
         keep: list[int] = []
         follow: list[_Turned] = []  # rows for a copy of their batch
+        follow_indices: set[int] = set()
         places: dict[tuple[int, bool, bool], dict[str, dict[bytes, float | None]]] = {}  # see _places
         skipped_loaded = 0
         skipped_indices: set[int] = set()
@@ -6298,10 +6512,7 @@ class _Run:
             ):
                 record_meta_consumed.append((rid, pending_prefix, None, False))
 
-        last_index_by_id: dict[str, int] = {}
-        for at, row_id in enumerate(ids):
-            if row_id:
-                last_index_by_id[row_id] = at
+        superseded = _superseded_rows(envelope, destination, ids)
         for at, row_id in enumerate(ids):
             orig_row = rows[at]
             orig_line = lines[at]
@@ -6320,7 +6531,7 @@ class _Run:
                 origin_seq=origin_seq,
                 filename=path.name,
                 co_pending=row_co_pending,
-                superseded_in_envelope=bool(row_id and at < last_index_by_id.get(row_id, -1)),
+                superseded_in_envelope=superseded[at],
             )
             if disp == "loaded":
                 if (
@@ -6491,6 +6702,7 @@ class _Run:
                                 active_delegated.pop((dest_table, row_id), None)
                             continue
                         follow.append(_Turned(row_id, row, line, blocking, joins=False))
+                        follow_indices.add(at)
                         if row_id:
                             seen_co_pending.add(row_id)
                             active_delegated.pop((dest_table, row_id), None)
@@ -6528,6 +6740,7 @@ class _Run:
                             active_delegated.pop((dest_table, row_id), None)
                         continue
                     follow.append(_Turned(row_id, row, line, blocking, joins=False))
+                    follow_indices.add(at)
                     if row_id:
                         seen_co_pending.add(row_id)
                         active_delegated.pop((dest_table, row_id), None)
@@ -6555,6 +6768,7 @@ class _Run:
                 source_line=orig_src_line,
             ):
                 follow.append(turned)
+                follow_indices.add(at)
                 if row_id:
                     seen_co_pending.add(row_id)
                     active_delegated.pop((dest_table, row_id), None)
@@ -6580,6 +6794,7 @@ class _Run:
                 # dealt with, but one that another version has the place of is kept.
                 if on_purpose or (held and not found.shares_batch(pending_prefix)):
                     follow.append(dataclasses.replace(turned, again=not held, joins=not held))
+                    follow_indices.add(at)
                     if row_id:
                         seen_co_pending.add(row_id)
                         active_delegated.pop((dest_table, row_id), None)
@@ -6639,6 +6854,7 @@ class _Run:
                             active_delegated.pop((dest_table, row_id), None)
                         continue
                     follow.append(dataclasses.replace(turned, found=blocking_cand, joins=False))
+                    follow_indices.add(at)
                     if row_id:
                         seen_co_pending.add(row_id)
                         active_delegated.pop((dest_table, row_id), None)
@@ -6656,6 +6872,11 @@ class _Run:
                     if row_id:
                         seen_co_pending.add(row_id)
                         active_delegated.pop((dest_table, row_id), None)
+        if passed_over:
+            co_pending_projected_ids = set(prior_proj_set)
+            if follow:
+                keep = sorted(set(keep) | follow_indices)
+                follow = []
         if deferred_in_loop:
             deferred_keep = [at for at in range(len(rows)) if at not in skipped_indices]
             new_co_pending_marked = bool(
@@ -6785,6 +7006,8 @@ class _Run:
         else:
             proj_after_job_id = prior_after_job
         if record_meta_consumed:
+            if not self._still_holds(path, raw):
+                return self._changed_paths(path)
             self._record_metadata_only_prefixes(record_meta_consumed)
         followed = 0
         if follow:
@@ -6795,7 +7018,7 @@ class _Run:
             try:
                 src_st = os.lstat(path)
             except FileNotFoundError:
-                return self._changed()
+                return self._changed_paths(path)
             except OSError:
                 src_st = None
             overflow_rows = [eff_rows[at] for at in overflow]
@@ -6821,6 +7044,20 @@ class _Run:
         published_path = path
         if keep or stays:
             rewritten_env = _with_filename_origin(envelope, path.name, left)
+            if overflow and envelope.get("transcript_import") is True:
+                existing_sup = envelope.get("superseded_event_ids")
+                superseded_ids = {
+                    ev
+                    for ev in (existing_sup if isinstance(existing_sup, list) else ())
+                    if isinstance(ev, str) and ev
+                }
+                for at in overflow:
+                    row = eff_rows[at]
+                    ev = row.get("event_id") if isinstance(row, Mapping) else None
+                    if isinstance(ev, str) and ev:
+                        superseded_ids.add(ev)
+                if superseded_ids:
+                    rewritten_env["superseded_event_ids"] = sorted(superseded_ids)
             kept_proj_ids = {
                 ids[at] for at in keep if ids[at] and ids[at] in co_pending_projected_ids
             }
@@ -6830,16 +7067,27 @@ class _Run:
             else:
                 rewritten_env.pop("projected_co_pending_ids", None)
                 rewritten_env.pop("projected_after_job_id", None)
-            if create_split is not None:
-                published = _rewrite_pending(
-                    self.dest,
-                    path.name,
-                    rewritten_env,
-                    raw,
-                    before_replace=create_split,
-                )
-            else:
-                published = _rewrite_pending(self.dest, path.name, rewritten_env, raw)
+            restored_paths: list[Path] = []
+            prev_sink = getattr(_REWRITE_RESTORED, "paths", None)
+            _REWRITE_RESTORED.paths = restored_paths
+            try:
+                if create_split is not None:
+                    published = _rewrite_pending(
+                        self.dest,
+                        path.name,
+                        rewritten_env,
+                        raw,
+                        before_replace=create_split,
+                    )
+                else:
+                    published = _rewrite_pending(self.dest, path.name, rewritten_env, raw)
+            except OSError:
+                for restored in restored_paths:
+                    if os.path.lexists(restored):
+                        self._note_restored(restored)
+                raise
+            finally:
+                _REWRITE_RESTORED.paths = prev_sink
             if split_written:
                 self._note_restored(split_written[0])
                 if deferred_ids is not None:
@@ -6847,7 +7095,7 @@ class _Run:
                 if deferred_after_batch_ids is not None:
                     deferred_after_batch_ids.update(ids[at] for at in overflow if ids[at])
             if published is None:
-                return self._changed()
+                return self._changed_paths(path, (*restored_paths, *split_written))
             self._last_screened_env = rewritten_env
             published_path = published
             if published_path != path:
@@ -6867,27 +7115,30 @@ class _Run:
                 claim = _move_aside(self.dest, path.name)
             except OSError as exc:
                 if _read_failure(exc) == "changed":
-                    return self._changed()
+                    return self._changed_paths(path)
                 raise
             if claim is None:
-                return self._changed()
+                return self._changed_paths(path)
             try:
                 claimed_raw = _spool._open_regular_nofollow_read(claim)
             except OSError as exc:
-                _try_give_back(claim, path.name)
+                restored = _try_give_back(claim, path.name)
                 if _read_failure(exc) == "unreadable":
+                    if restored is not None and os.path.lexists(restored):
+                        self._note_restored(restored)
                     raise
-                return self._changed()
+                return self._changed_paths(path, (restored,) if restored is not None else ())
             if claimed_raw != raw:
                 restored = _give_back(claim, path.name)
-                self._note_restored(restored)
-                return self._changed()
+                return self._changed_paths(path, (restored,))
             try:
                 _unlink(claim)
             except FileNotFoundError:
                 pass
             except OSError:
-                _try_give_back(claim, path.name)
+                restored = _try_give_back(claim, path.name)
+                if restored is not None and os.path.lexists(restored):
+                    self._note_restored(restored)
                 raise
             _spool._fsync_dir(self.dest)
             self.gone.add(path.name)
@@ -7467,6 +7718,44 @@ class _Run:
         self.resent = None
         self._wait(self.monotonic(), waiting=True)
 
+    def _changed_paths(self, path: Path, restored: Sequence[Path] = ()) -> None:
+        """Record concurrent change or relocation of ``path`` so callers keep replacements ahead."""
+        self._changed()
+        origin = self.relocated_from.get(path.name, path.name)
+        kept: list[Path] = []
+        seen_names: set[str] = set()
+        path_exists = os.path.lexists(path)
+        if path_exists:
+            self._note_restored(path)
+            self.visited.discard(path.name)
+            kept.append(path)
+            seen_names.add(path.name)
+        for cand in restored:
+            if cand.name in seen_names:
+                continue
+            if os.path.lexists(cand):
+                self._note_restored(cand)
+                self.visited.discard(cand.name)
+                if cand != path:
+                    self.relocated_from[cand.name] = origin
+                kept.append(cand)
+                seen_names.add(cand.name)
+        if not path_exists and kept:
+            self.gone.add(path.name)
+        kept.sort(key=lambda p: p.name)
+        self._last_changed_paths = tuple(kept)
+        return None
+
+    def _still_holds(self, path: Path, raw: bytes) -> bool:
+        """Whether the pending file is there with the bytes ``raw``; raises ``OSError``
+        when that cannot be read now."""
+        try:
+            return _spool._open_regular_nofollow_read(path) == raw
+        except OSError as exc:
+            if _read_failure(exc) == "unreadable":
+                raise
+            return False
+
     def _for_insert_all(
         self, manifest: Mapping[str, Any] | None, held: frozenset[str], paths: Sequence[Path]
     ) -> tuple[tuple[Path, ...], frozenset[str]]:
@@ -7590,7 +7879,7 @@ class _Run:
             taken=co_pending if co_pending else None,
         )
         if kept is None:
-            if path.name in self.gone:
+            if not self._last_changed_paths and path.name in self.gone:
                 return None, None
             unloaded = self._unloaded_row_ids(
                 path, envelope, destination, taken=co_pending if co_pending else None
@@ -7598,7 +7887,10 @@ class _Run:
             in_flight.update(unloaded)
             if co_pending is not None:
                 co_pending.update(unloaded)
-            return None, path.name
+            wait_name = (
+                self._last_changed_paths[0].name if self._last_changed_paths else path.name
+            )
+            return None, wait_name
         actual_path, kept_rows, kept_lines, kept_ids = kept
         screened_env = self._last_screened_env
         non_empty_kept = [row_id for row_id in kept_ids if row_id]
@@ -7845,23 +8137,43 @@ class _Run:
             self._dry_run_pending = found
         return self._dry_run_pending
 
-    def _record_streamed_metadata_only(
+    def _set_unsaved_prefixes(
+        self, entries: Sequence[tuple[str, str, str | None, bool]]
+    ) -> None:
+        """Screen with ``entries`` as if the record listed them, without saving them."""
+        unsaved = frozenset((row_id, prefix) for row_id, prefix, _, _ in entries)
+        if unsaved != self._unsaved_prefixes:
+            self._unsaved_prefixes = unsaved
+            self.ended_rows = None
+
+    def _known_privacy_prefixes(self) -> Mapping[str, Mapping[str, Mapping[str, Any]]]:
+        """``privacy_prefixes`` with the entries that are not saved yet."""
+        saved: Mapping[str, Mapping[str, Mapping[str, Any]]] = getattr(
+            self, "privacy_prefixes", {}
+        )
+        unsaved = getattr(self, "_unsaved_prefixes", None)
+        if not unsaved:
+            return saved
+        known: dict[str, dict[str, Mapping[str, Any]]] = {
+            row_id: dict(by_prefix) for row_id, by_prefix in saved.items()
+        }
+        for row_id, prefix in unsaved:
+            known.setdefault(row_id, {}).setdefault(prefix, {})
+        return known
+
+    def _new_metadata_only_prefixes(
         self,
         path: Path,
         envelope: Mapping[str, Any],
         rows: Sequence[Any],
         ids: Sequence[str],
-    ) -> bool:
-        """Record ``metadata_only`` outbox prefixes before delegating them to streaming.
-
-        Returns ``False`` when persistence is deferred because a ``dry_run``
-        envelope is pending in this pass, else ``True``.
-        """
+    ) -> list[tuple[str, str, str | None, bool]]:
+        """The ``metadata_only`` outbox prefixes of ``rows`` to record before streaming them."""
         if "replayed_from" in envelope or "quarantined_at" in envelope:
-            return True
+            return []
         pending_prefix = _outbox_batch_prefix(path.name)
         if pending_prefix is None:
-            return True
+            return []
         listed = self._listed_rows() if (self.ended or self.privacy_prefixes) else None
         to_record: list[tuple[str, str, str | None, bool]] = []
         for row, row_id in zip(rows, ids):
@@ -7878,6 +8190,21 @@ class _Run:
                 )
             ):
                 to_record.append((row_id, pending_prefix, None, False))
+        return to_record
+
+    def _record_streamed_metadata_only(
+        self,
+        path: Path,
+        envelope: Mapping[str, Any],
+        rows: Sequence[Any],
+        ids: Sequence[str],
+    ) -> bool:
+        """Record ``metadata_only`` outbox prefixes before delegating them to streaming.
+
+        Returns ``False`` when persistence is deferred because a ``dry_run``
+        envelope is pending in this pass, else ``True``.
+        """
+        to_record = self._new_metadata_only_prefixes(path, envelope, rows, ids)
         if not to_record:
             return True
         if self.saw_dry_run or self._has_dry_run_pending():
@@ -8116,18 +8443,17 @@ class _Run:
         # sequenced pairs always order sequence-first even under backward clock steps,
         # while forward-clock mixed sequenced/unsequenced pairs stay chronological.
         mono_at_by_seq: dict[int, float] = {}
-        if not downgrade_only:
-            max_at_by_seq: dict[int, float] = {}
-            for _slot, _path, o_at, o_seq, _pk, _ri, _om in entries:
-                if o_at is not None and o_seq >= 0:
-                    prev_at = max_at_by_seq.get(o_seq)
-                    if prev_at is None or o_at > prev_at:
-                        max_at_by_seq[o_seq] = o_at
-            running_max = -math.inf
-            for seq_val in sorted(max_at_by_seq):
-                if max_at_by_seq[seq_val] > running_max:
-                    running_max = max_at_by_seq[seq_val]
-                mono_at_by_seq[seq_val] = running_max
+        max_at_by_seq: dict[int, float] = {}
+        for _slot, _path, o_at, o_seq, _pk, _ri, _om in entries:
+            if o_at is not None and o_seq >= 0:
+                prev_at = max_at_by_seq.get(o_seq)
+                if prev_at is None or o_at > prev_at:
+                    max_at_by_seq[o_seq] = o_at
+        running_max = -math.inf
+        for seq_val in sorted(max_at_by_seq):
+            if max_at_by_seq[seq_val] > running_max:
+                running_max = max_at_by_seq[seq_val]
+            mono_at_by_seq[seq_val] = running_max
 
         def _priority(idx: int) -> tuple[int, float, int, int, float, int, int]:
             (
@@ -8267,44 +8593,65 @@ class _Run:
         if downgrade_only:
             same_job_groups: dict[
                 tuple[tuple[str, str, str], str, str],
-                list[tuple[tuple[float, int, int, int], int, int]],
+                list[tuple[tuple[float, int, int, float, int], int, int]],
             ] = {}
             for idx, (slot_idx, _p, o_at, o_seq, pk_ord, r_infos, _om) in enumerate(entries):
                 jids = entry_job_ids[idx]
                 if o_at is None or not jids:
                     continue
-                order_key = (o_at, 1 if o_seq < 0 else 0, o_seq, pk_ord)
+                eff_mono_at = mono_at_by_seq[o_seq] if o_seq >= 0 else o_at
+                order_key = (eff_mono_at, 1 if o_seq < 0 else 0, o_seq, o_at, pk_ord)
                 for dest_table, row_id in {(dt, rid) for dt, rid, _, _ in r_infos}:
                     for jid in jids:
                         same_job_groups.setdefault((dest_table, row_id, jid), []).append(
                             (order_key, slot_idx, idx)
                         )
 
-            def _reachable(src_node: int, dst_node: int) -> bool:
-                seen_nodes: set[int] = {src_node}
-                stack_nodes = [src_node]
-                while stack_nodes:
-                    cur = stack_nodes.pop()
-                    for nxt in adj[cur]:
-                        if nxt == dst_node:
-                            return True
-                        if nxt not in seen_nodes:
-                            seen_nodes.add(nxt)
-                            stack_nodes.append(nxt)
-                return False
+            multi_groups = [g for g in same_job_groups.values() if len(g) >= 2]
+            if multi_groups:
+                rev_adj: list[list[int]] = [[] for _ in range(len(adj))]
+                for src, nbrs in enumerate(adj):
+                    for dst in nbrs:
+                        rev_adj[dst].append(src)
 
-            for group in same_job_groups.values():
-                if len(group) < 2:
-                    continue
-                group.sort()
-                for i in range(len(group) - 1):
-                    k_u, _su, u_idx = group[i]
-                    k_v, _sv, v_idx = group[i + 1]
-                    if k_u != k_v and u_idx != v_idx and not _reachable(v_idx, u_idx):
-                        if v_idx not in adj[u_idx]:
+                def _reach_set(
+                    graph: Sequence[Sequence[int]],
+                    start: int,
+                    seen: set[int] | None = None,
+                ) -> set[int]:
+                    visited = set() if seen is None else seen
+                    if start in visited:
+                        return visited
+                    visited.add(start)
+                    stack = [start]
+                    while stack:
+                        cur = stack.pop()
+                        for nxt in graph[cur]:
+                            if nxt not in visited:
+                                visited.add(nxt)
+                                stack.append(nxt)
+                    return visited
+
+                for group in multi_groups:
+                    group.sort()
+                    for i in range(len(group) - 2, -1, -1):
+                        k_u, _su, u_idx = group[i]
+                        desc_u = _reach_set(adj, u_idx)
+                        anc_u = _reach_set(rev_adj, u_idx)
+                        for j in range(i + 1, len(group)):
+                            k_v, _sv, v_idx = group[j]
+                            if (
+                                k_u == k_v
+                                or u_idx == v_idx
+                                or v_idx in desc_u
+                                or v_idx in anc_u
+                            ):
+                                continue
                             adj[u_idx].append(v_idx)
+                            rev_adj[v_idx].append(u_idx)
                             in_deg[v_idx] += 1
                             added_same_job_edge = True
+                            _reach_set(adj, v_idx, desc_u)
 
         if downgrade_only and len(adj) == n and not added_same_job_edge:
             return todo
@@ -8459,6 +8806,13 @@ class _Run:
             if item is _DEFERRED:
                 rest.append(path)
                 continue
+            if isinstance(item, _ChangedDeferred):
+                return (
+                    batch,
+                    False,
+                    rest + list(item.paths) + todo[index + 1 :],
+                    pending_delegates,
+                )
             if isinstance(item, _DeferredPath):
                 rest.append(item.path)
                 continue
@@ -8528,8 +8882,9 @@ class _Run:
         )
         dest_table = (str(destination[0]), str(destination[1]), str(destination[2]))
         live: list[tuple[tuple[str, str, str], str, bytes]] = []
+        superseded = _superseded_rows(envelope, destination, row_ids)
         seen_co_pending: set[str] = set()
-        for row, line, row_id in zip(env_rows, row_lines, row_ids):
+        for row, line, row_id, older in zip(env_rows, row_lines, row_ids, superseded):
             if not row_id:
                 continue
             row_co_pending = row_id in seen_co_pending
@@ -8545,6 +8900,7 @@ class _Run:
                 origin_seq=origin_seq,
                 filename=path.name,
                 co_pending=row_co_pending,
+                superseded_in_envelope=older,
             )
             if disp == "loaded":
                 continue
@@ -8626,8 +8982,9 @@ class _Run:
         origin_at: float | None = None
         origin_seq = -1
         pending_prefix: str | None = None
+        superseded: list[bool] | None = None
         seen_co_pending: set[str] = set()
-        for row, line, row_id in zip(rows, lines, ids):
+        for at, (row, line, row_id) in enumerate(zip(rows, lines, ids)):
             if not row_id:
                 continue
             key = (dest_table, row_id)
@@ -8650,6 +9007,7 @@ class _Run:
                     else (None, -1)
                 )
                 pending_prefix = _outbox_batch_prefix(path.name)
+                superseded = _superseded_rows(envelope, destination, ids)
             row_co_pending = row_id in seen_co_pending
             disp = self._loaded_disposition(
                 row_id,
@@ -8663,6 +9021,7 @@ class _Run:
                 origin_seq=origin_seq,
                 filename=path.name,
                 co_pending=row_co_pending,
+                superseded_in_envelope=superseded[at] if superseded is not None else False,
             )
             if disp == "loaded":
                 continue
@@ -8785,7 +9144,10 @@ class _Run:
                 )
                 if kept is None:
                     self.delegated_digests.pop(name, None)
-                    if name not in self.gone:
+                    if self._last_changed_paths:
+                        updated_waits.update(p.name for p in self._last_changed_paths)
+                        _discard_released(dest_table, ids)
+                    elif name not in self.gone:
                         updated_waits.add(name)
                         _discard_released(dest_table, ids)
                     continue
@@ -8903,10 +9265,14 @@ class _Run:
             )
             if kept is not None:
                 _discard_released(dest_table, kept[3])
-            elif name not in self.gone:
+            elif self._last_changed_paths or name not in self.gone:
                 _discard_released(dest_table, ids)
             if name in updated_waits:
-                if kept is None and name in self.gone:
+                if kept is None and self._last_changed_paths:
+                    if name in self.gone:
+                        updated_waits.discard(name)
+                    updated_waits.update(p.name for p in self._last_changed_paths)
+                elif kept is None and name in self.gone:
                     updated_waits.discard(name)
                 elif kept is not None and kept[0].name != name:
                     updated_waits.discard(name)
@@ -8956,9 +9322,10 @@ class _Run:
             if on_purpose
             else (None, -1)
         )
+        superseded = _superseded_rows(envelope, destination, row_ids)
         unloaded: list[str] = []
         seen_co_pending: set[str] = set()
-        for row, line, row_id in zip(rows, lines, row_ids):
+        for row, line, row_id, older in zip(rows, lines, row_ids, superseded):
             if not row_id:
                 continue
             row_co_pending = bool((taken and row_id in taken) or row_id in seen_co_pending)
@@ -8974,6 +9341,7 @@ class _Run:
                 origin_seq=origin_seq,
                 filename=path.name,
                 co_pending=row_co_pending,
+                superseded_in_envelope=older,
             )
             if disp == "loaded":
                 continue
@@ -9114,14 +9482,10 @@ class _Run:
                         delegated_texts=active_delegated,
                     )
                     if kept is None:
+                        if self._last_changed_paths:
+                            return _ChangedDeferred(self._last_changed_paths)
                         if path.name not in self.gone:
-                            unloaded = self._unloaded_row_ids(
-                                path, envelope, destination, taken=taken
-                            )
-                            if taken is not None:
-                                taken.update(unloaded)
-                            if deferred_ids is not None:
-                                deferred_ids.update(unloaded)
+                            return _ChangedDeferred((path,))
                         return None
                     orig_name = path.name
                     path, rows, _kept_lines, _kept_ids = kept
@@ -9143,11 +9507,10 @@ class _Run:
                         path, raw, envelope, destination, sealing=False, taken=taken
                     )
                     if kept is None:
+                        if self._last_changed_paths:
+                            return _ChangedDeferred(self._last_changed_paths)
                         if path.name not in self.gone:
-                            if taken is not None:
-                                taken.update(all_non_empty_ids)
-                            if deferred_ids is not None:
-                                deferred_ids.update(all_non_empty_ids)
+                            return _ChangedDeferred((path,))
                         return None
                     orig_name = path.name
                     path, rows, _kept_lines, kept_ids = kept
@@ -9210,6 +9573,22 @@ class _Run:
             self._delegate(path, non_empty_ids, live_texts)
             return None
         if expected_destination is not None and destination != expected_destination:
+            if envelope.get("transcript_import") is True:
+                # What it has loaded already leaves the file now. A later file may
+                # load a newer version before this one has its job, and the older
+                # one would then look like a return to it.
+                kept = self._screen(
+                    path, raw, envelope, destination, taken=taken, passed_over=True
+                )
+                if kept is not None:
+                    if taken is not None:
+                        taken.update(row_id for row_id in kept[3] if row_id)
+                    return _DeferredPath(kept[0])
+                if self._last_changed_paths:
+                    return _ChangedDeferred(self._last_changed_paths)
+                if path.name in self.gone:
+                    return None  # no row is left
+                return _ChangedDeferred((path,))
             if taken is not None:
                 taken.update(self._unloaded_row_ids(path, envelope, destination, taken=taken))
             return _DEFERRED
@@ -9251,12 +9630,10 @@ class _Run:
                         )
             return kept
         if kept is None:
+            if self._last_changed_paths:
+                return _ChangedDeferred(self._last_changed_paths)
             if path.name not in self.gone:
-                unloaded = self._unloaded_row_ids(path, envelope, destination, taken=taken)
-                if taken is not None:
-                    taken.update(unloaded)
-                if deferred_ids is not None:
-                    deferred_ids.update(unloaded)
+                return _ChangedDeferred((path,))
             return None  # no row is left to send, or the next call reads the file again
         actual_path, rows, lines, ids = kept
         if not _loadable(lines):
@@ -10392,9 +10769,11 @@ class _Run:
             if destination is None:
                 continue
             lines = _lines(rows)
+            row_ids = _row_ids(destination, rows, lines)
+            superseded = _superseded_rows(envelope, destination, row_ids)
             pending_prefix = _outbox_batch_prefix(name)
             source: dict[str, Any] | None = None
-            for row, line, row_id in zip(rows, lines, _row_ids(destination, rows, lines)):
+            for row, line, row_id, older in zip(rows, lines, row_ids, superseded):
                 if row_id not in wanted:
                     continue
                 disp = self._loaded_disposition(
@@ -10405,6 +10784,7 @@ class _Run:
                     row=row,
                     envelope=envelope,
                     filename=name,
+                    superseded_in_envelope=older,
                 )
                 if disp == "loaded":
                     continue

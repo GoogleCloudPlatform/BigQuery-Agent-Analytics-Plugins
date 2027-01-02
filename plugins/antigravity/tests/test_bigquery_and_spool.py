@@ -7065,6 +7065,25 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
         total_rows = sum(len(spool.read_envelope(p)["rows"]) for p in spool.list_pending_files(dest))
         self.assertEqual(total_rows, 201)
 
+    def test_enqueue_marks_events_a_later_file_of_the_same_import_supersedes(self) -> None:
+        self.cfg.batch_size = 2
+        rows = [make_sample_row(f"evt-{name}") for name in ("b", "a", "a", "a", "b", "c")]
+
+        def _marks(paths: list[Path]) -> list[Any]:
+            return [spool.read_envelope(p).get("superseded_event_ids") for p in paths]
+
+        # Files: [b, a], [a, a], [b, c]. The last file an event is in has no
+        # mark for it, also when it holds the event more than once.
+        self.assertEqual(
+            _marks(spool.enqueue_rows(self.cfg, rows, transcript_import=True)),
+            [["evt-a", "evt-b"], None, None],
+        )
+        # Each import is looked at on its own, and only an import is.
+        self.assertEqual(
+            _marks(spool.enqueue_rows(self.cfg, rows[:2], transcript_import=True)), [None]
+        )
+        self.assertEqual(_marks(spool.enqueue_rows(self.cfg, rows)), [None, None, None])
+
     def test_list_pending_entries_metadata_safe_after_dir_fd_closes(self) -> None:
         for use_fd in (True, False):
             dest = Path(self.tmp.name) / f"dest_entries_post_close_{use_fd}"

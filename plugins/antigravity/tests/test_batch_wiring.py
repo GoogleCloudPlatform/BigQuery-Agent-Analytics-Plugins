@@ -324,6 +324,20 @@ class WiringConstantsTest(unittest.TestCase):
         self.assertEqual(drainer._LOAD_MANIFEST_VERSION, batch_exporter.MANIFEST_VERSION)
         self.assertEqual(drainer._LOAD_COMPLETED_FILENAME, batch_exporter.COMPLETED_FILENAME)
         self.assertEqual(drainer._LOAD_CLAIM_PREFIX, batch_exporter.CLAIM_PREFIX)
+        self.assertEqual(
+            (drainer._SPOOLED_NAME_RE.pattern, drainer._SPOOLED_NAME_RE.flags),
+            (batch_exporter._SPOOLED_NAME_RE.pattern, batch_exporter._SPOOLED_NAME_RE.flags),
+        )
+        self.assertEqual(
+            (
+                drainer._SPOOLED_RECOVERED_SUFFIX_RE.pattern,
+                drainer._SPOOLED_RECOVERED_SUFFIX_RE.flags,
+            ),
+            (
+                batch_exporter._SPOOLED_RECOVERED_SUFFIX_RE.pattern,
+                batch_exporter._SPOOLED_RECOVERED_SUFFIX_RE.flags,
+            ),
+        )
         self.assertEqual(config.TRANSPORTS, ("insert_all", "load_job"))
         self.assertEqual(config.DEFAULT_TRANSPORT, "insert_all")
         self.assertEqual(config.ResolvedConfig().transport, "insert_all")
@@ -7529,8 +7543,16 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
         }
         unauth_raw = json.dumps(base_env).encode("utf-8")
 
-        # 1. Every replay/quarantine authorization key (including quarantined_at=None vs absent)
-        #    must prevent _shed_already_published_rows from dropping the authorized envelope.
+        # 0. _RETRY_SHED_AUTH_KEYS must stay in parity with batch_exporter._SENT_ALIKE_KEYS
+        #    (minus "destination", which is compared via _envelope_dest_key).
+        with self.subTest(auth_key="parity_with_sent_alike_keys"):
+            self.assertEqual(
+                set(drainer._RETRY_SHED_AUTH_KEYS),
+                set(batch_exporter._SENT_ALIKE_KEYS) - {"destination"},
+            )
+
+        # 1. Every replay/quarantine/import authorization key (including quarantined_at=None vs
+        #    absent) must prevent _shed_already_published_rows from dropping the authorized envelope.
         auth_cases = (
             ("replayed_from", {"replayed_from": "dl-deadbeef.json"}),
             ("replayed_origins", {"replayed_origins": ["dl-deadbeef.json"]}),
@@ -7538,6 +7560,8 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
             ("quarantined_at_ts", {"quarantined_at": 1000.0}),
             ("quarantined_at_none", {"quarantined_at": None}),
             ("job_id", {"job_id": "bqaa_agy_job1"}),
+            ("transcript_import", {"transcript_import": True}),
+            ("superseded_event_ids", {"superseded_event_ids": [rows[0]["event_id"]]}),
         )
         for label, extra in auth_cases:
             with self.subTest(auth_key=label):
@@ -7553,13 +7577,29 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
                     )
                 )
 
-        # Same provenance key present in both envelopes with different values must NOT shed.
+        # Same provenance key present in both envelopes with different values must NOT shed,
+        # and an un-superseded transcript_import revert must NOT shed into a superseded copy.
         for label, ours_extra, theirs_extra in (
             ("job_id_diff", {"job_id": "bqaa_agy_job1"}, {"job_id": "bqaa_agy_job2"}),
             (
                 "replayed_from_diff",
                 {"replayed_from": "dl-deadbeef.json"},
                 {"replayed_from": "dl-cafebabe.json"},
+            ),
+            (
+                "revert_vs_superseded_import",
+                {"transcript_import": True},
+                {"transcript_import": True, "superseded_event_ids": [rows[0]["event_id"]]},
+            ),
+            (
+                "non_import_vs_superseded_import",
+                {},
+                {"transcript_import": True, "superseded_event_ids": [rows[0]["event_id"]]},
+            ),
+            (
+                "superseded_event_ids_diff",
+                {"transcript_import": True, "superseded_event_ids": [rows[0]["event_id"]]},
+                {"transcript_import": True, "superseded_event_ids": ["other-ev"]},
             ),
         ):
             with self.subTest(diff_value=label):
@@ -8916,6 +8956,386 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
             )
         self.assertFalse(rewrote)
         self.assertEqual(enoent_seen[0], 1)
+
+    def test_fresh_restored_name_preserves_spooled_ordering_and_non_spooled_fallback(self) -> None:
+        """Restored spooled filenames keep numeric order, replace .r-* tags, and bound length."""
+        stamp = "01800000000000000000-123-"
+        parent = f"{stamp}ffffffff.json"
+        child = f"{stamp}ffffffff.s-0001-0123456789abcdef.json"
+        next_child = f"{stamp}ffffffff.s-0002-0000000000000000.json"
+        later = "01800000000000000001-123-00000000.json"
+
+        with mock.patch.object(drainer.secrets, "token_hex", return_value="0000000000000001"):
+            p_r1 = drainer._fresh_restored_name(parent)
+            c_r1 = drainer._fresh_restored_name(child)
+        with mock.patch.object(drainer.secrets, "token_hex", return_value="ffffffffffffffff"):
+            p_r2 = drainer._fresh_restored_name(p_r1)
+            c_r2 = drainer._fresh_restored_name(c_r1)
+
+        self.assertEqual(p_r1, f"{parent[:-5]}.r-0000000000000001.json")
+        self.assertEqual(p_r2, f"{parent[:-5]}.r-ffffffffffffffff.json")
+        self.assertEqual(c_r1, f"{child[:-5]}.r-0000000000000001.json")
+        self.assertEqual(c_r2, f"{child[:-5]}.r-ffffffffffffffff.json")
+        self.assertEqual(len(p_r2), len(p_r1))
+        self.assertEqual(len(c_r2), len(c_r1))
+        self.assertIsNotNone(batch_exporter._SPOOLED_NAME_RE.match(p_r1))
+        self.assertIsNotNone(batch_exporter._SPOOLED_NAME_RE.match(c_r1))
+        self.assertLess(parent, p_r1)
+        self.assertLess(p_r1, p_r2)
+        self.assertLess(p_r2, child)
+        self.assertLess(child, c_r1)
+        self.assertLess(c_r1, c_r2)
+        self.assertLess(c_r2, next_child)
+        self.assertLess(next_child, later)
+
+        with mock.patch.object(drainer.secrets, "token_hex", return_value="abcd"):
+            self.assertEqual(
+                drainer._fresh_restored_name(parent, compact=1),
+                f"{parent[:-5]}.r-abcd.json",
+            )
+            self.assertEqual(drainer._fresh_restored_name(parent, compact=2), "r-abcd.json")
+            self.assertEqual(drainer._fresh_restored_name("keep-orig.json", compact=1), "r-abcd.json")
+
+        non_spooled = drainer._fresh_restored_name("keep-orig.json")
+        self.assertTrue(non_spooled.startswith("restored-"), non_spooled)
+        self.assertTrue(non_spooled.endswith("-keep-orig.json"), non_spooled)
+        overlong = drainer._fresh_restored_name("x" * 190 + ".json")
+        self.assertTrue(overlong.startswith("restored-"), overlong)
+        self.assertEqual(len(overlong), len("restored-") + 16 + len(".json"))
+
+    def test_restore_spooled_retry_no_overwrite_preserves_order_across_conflict_paths(self) -> None:
+        """All no-overwrite restore paths preserve numeric spooled stem without clobbering."""
+        base_name = "17000000000000000001-123-00000001.json"
+        later_name = "17000000000000000002-123-00000002.json"
+
+        # 1. Direct _restore_claimed_envelope(claim, None) recovers spooled stem from claim name
+        #    and leaves any existing file at orig_path untouched.
+        with self.subTest(case="direct_none_orig_no_overwrite"):
+            self._fresh()
+            existing = self._envelope(base_name, exporter_tests._rows("existing", 1))
+            claim = self.dest / drainer._bounded_claim_name(
+                drainer._RETRY_CLAIM_PREFIX, base_name
+            )
+            spool.write_envelope_atomic(
+                self.dest,
+                {
+                    "version": spool.SPOOL_VERSION,
+                    "created_at": time.time(),
+                    "attempts": 1,
+                    "next_attempt_at": 0.0,
+                    "destination": dict(exporter_tests._DESTINATION),
+                    "rows": exporter_tests._rows("retry", 1),
+                },
+                filename=claim.name,
+            )
+            restored = drainer._restore_claimed_envelope(claim, None)
+            self.assertTrue(restored.name.startswith(f"{base_name[:-5]}.r-"), restored.name)
+            self.assertLess(base_name, restored.name)
+            self.assertLess(restored.name, later_name)
+            self.assertEqual(
+                [r["event_id"] for r in spool.read_envelope(existing)["rows"]],
+                ["existing-0"],
+            )
+            self.assertEqual(
+                [r["event_id"] for r in spool.read_envelope(restored)["rows"]],
+                ["retry-0"],
+            )
+
+        # 2. Post-claim concurrent_exists via FileExistsError and via POSIX EPERM + existing file
+        #    both leave the concurrent file untouched and restore retry rows as <stem>.r-<hex>.json.
+        for mode in ("eexist", "eperm_existing"):
+            with self.subTest(case=f"post_claim_{mode}"):
+                self._fresh()
+                orig_rows = exporter_tests._rows(f"orig-{mode}", 2)
+                env_path = self._envelope(base_name, orig_rows)
+                expected_id = drainer._envelope_identity(env_path)
+                expected_raw = env_path.read_bytes()
+                conc_env = {
+                    "version": spool.SPOOL_VERSION,
+                    "created_at": time.time(),
+                    "attempts": 0,
+                    "next_attempt_at": 0.0,
+                    "destination": dict(exporter_tests._DESTINATION),
+                    "rows": exporter_tests._rows(f"conc-{mode}", 1),
+                }
+                updated = {
+                    "version": spool.SPOOL_VERSION,
+                    "created_at": time.time(),
+                    "attempts": 1,
+                    "next_attempt_at": 0.0,
+                    "destination": dict(exporter_tests._DESTINATION),
+                    "rows": [orig_rows[0]],
+                }
+                real_link = drainer._link_nofollow
+                injected = [False]
+
+                def race_link(src: Path, dst: Path) -> None:
+                    if not injected[0] and dst == env_path:
+                        injected[0] = True
+                        spool.write_envelope_atomic(self.dest, conc_env, filename=base_name)
+                    if mode == "eperm_existing":
+                        raise PermissionError(errno.EPERM, "hard links unsupported")
+                    return real_link(src, dst)
+
+                with (
+                    mock.patch.object(drainer.os, "name", "posix"),
+                    mock.patch.object(drainer, "_link_nofollow", side_effect=race_link),
+                ):
+                    rewrote = drainer._rewrite_screened_envelope(
+                        self.dest,
+                        env_path,
+                        updated,
+                        expected_identity=expected_id,
+                        expected_raw=expected_raw,
+                    )
+                self.assertFalse(rewrote)
+                self.assertTrue(injected[0])
+                pending = spool.list_pending_files(self.dest)
+                self.assertEqual(len(pending), 2, [p.name for p in pending])
+                self.assertEqual(pending[0].name, base_name)
+                self.assertTrue(
+                    pending[1].name.startswith(f"{base_name[:-5]}.r-"), pending[1].name
+                )
+                self.assertLess(pending[1].name, later_name)
+                self.assertEqual(
+                    [r["event_id"] for r in spool.read_envelope(pending[0])["rows"]],
+                    [f"conc-{mode}-0"],
+                )
+                self.assertEqual(
+                    [r["event_id"] for r in spool.read_envelope(pending[1])["rows"]],
+                    [orig_rows[0]["event_id"]],
+                )
+
+        # 3. Pre-claim concurrent replacement and SpoolSecurityError on a spooled file both keep
+        #    <stem>.r-<hex>.json ordering (including after crash recovery via _recover_drainer_claims).
+        for mode in ("pre_claim", "security_error"):
+            with self.subTest(case=mode):
+                self._fresh()
+                orig_rows = exporter_tests._rows(f"orig-{mode}", 2)
+                env_path = self._envelope(base_name, orig_rows)
+                expected_id = drainer._envelope_identity(env_path)
+                expected_raw = env_path.read_bytes()
+                conc_env = {
+                    "version": spool.SPOOL_VERSION,
+                    "created_at": time.time(),
+                    "attempts": 0,
+                    "next_attempt_at": 0.0,
+                    "destination": dict(exporter_tests._DESTINATION),
+                    "rows": exporter_tests._rows(f"conc-{mode}", 1),
+                }
+                updated = {
+                    "version": spool.SPOOL_VERSION,
+                    "created_at": time.time(),
+                    "attempts": 1,
+                    "next_attempt_at": 0.0,
+                    "destination": dict(exporter_tests._DESTINATION),
+                    "rows": [orig_rows[0]],
+                }
+                if mode == "pre_claim":
+                    spool.write_envelope_atomic(self.dest, conc_env, filename=base_name)
+                    rewrote = drainer._rewrite_screened_envelope(
+                        self.dest,
+                        env_path,
+                        updated,
+                        expected_identity=expected_id,
+                        expected_raw=expected_raw,
+                    )
+                else:
+                    with mock.patch.object(
+                        drainer,
+                        "_claim_pending_file",
+                        side_effect=spool.SpoolSecurityError("simulated symlink"),
+                    ):
+                        rewrote = drainer._rewrite_screened_envelope(
+                            self.dest,
+                            env_path,
+                            updated,
+                            expected_identity=expected_id,
+                            expected_raw=expected_raw,
+                        )
+                self.assertFalse(rewrote)
+                pending = spool.list_pending_files(self.dest)
+                self.assertEqual(len(pending), 2, [p.name for p in pending])
+                self.assertEqual(pending[0].name, base_name)
+                self.assertTrue(
+                    pending[1].name.startswith(f"{base_name[:-5]}.r-"), pending[1].name
+                )
+                self.assertLess(pending[1].name, later_name)
+                self.assertEqual(
+                    [r["event_id"] for r in spool.read_envelope(pending[1])["rows"]],
+                    [orig_rows[0]["event_id"]],
+                )
+
+        # 4. ENAMETOOLONG on os.rename escalates compact 0 -> 1 -> 2 without losing the claim.
+        with self.subTest(case="enametoolong_compact_fallback"):
+            self._fresh()
+            claim = self.dest / drainer._bounded_claim_name(
+                drainer._RETRY_CLAIM_PREFIX, base_name
+            )
+            spool.write_envelope_atomic(
+                self.dest,
+                {
+                    "version": spool.SPOOL_VERSION,
+                    "created_at": time.time(),
+                    "attempts": 1,
+                    "next_attempt_at": 0.0,
+                    "destination": dict(exporter_tests._DESTINATION),
+                    "rows": exporter_tests._rows("long", 1),
+                },
+                filename=claim.name,
+            )
+            real_rename = os.rename
+            seen_names: list[str] = []
+
+            def tight_path_rename(src: str, dst: str) -> None:
+                name = os.path.basename(dst)
+                seen_names.append(name)
+                if len(name) > 20:
+                    raise OSError(errno.ENAMETOOLONG, "simulated tight MAX_PATH")
+                return real_rename(src, dst)
+
+            with mock.patch.object(drainer.os, "rename", side_effect=tight_path_rename):
+                restored = drainer._restore_claimed_envelope(claim, None)
+            self.assertEqual(len(seen_names), 3, seen_names)
+            self.assertTrue(seen_names[0].startswith(f"{base_name[:-5]}.r-"))
+            self.assertTrue(seen_names[1].startswith(f"{base_name[:-5]}.r-"))
+            self.assertLess(len(seen_names[1]), len(seen_names[0]))
+            self.assertTrue(restored.name.startswith("r-"), restored.name)
+            self.assertLessEqual(len(restored.name), 20)
+
+    def test_posix_eperm_spooled_import_partial_retry_never_overtakes_later_import_and_allows_revert(
+        self,
+    ) -> None:
+        """On POSIX without hard links, partial import retry keeps numeric order ahead of later imports.
+
+        Import 1 ([A, other]) partially fails A and restores under <stem>.r-<hex>.json.
+        Import 2 ([A, B]) arrives with a later numeric name: old A must never be sent after B,
+        while a genuinely later Import 3 reverting to [A] still uploads.
+        """
+        self._fresh()
+        self.sent.clear()
+        self.server.reply_done = True
+
+        row_a = exporter_tests._row("evt-a", content='{"rev":"A"}')
+        row_other = exporter_tests._row("evt-other", content='{"rev":"other"}')
+        row_b = exporter_tests._row("evt-a", content='{"rev":"B"}')
+
+        import1_name = "17000000000000000001-123-00000001.json"
+        import2_name = "17000000000000000002-123-00000002.json"
+        import3_name = "17000000000000000003-123-00000003.json"
+
+        self._envelope(import1_name, [row_a, row_other], transcript_import=True)
+
+        delivered: list[tuple[str, str, str]] = []
+        fail_first_a = [True]
+
+        def _rev(row: Mapping[str, Any]) -> str:
+            raw = row.get("content")
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+            return str(parsed["rev"])
+
+        def insert_rows_partial_once(
+            project: str,
+            dataset: str,
+            table: str,
+            rows: list[dict[str, Any]],
+            *,
+            auto_create_table: bool = True,
+            partition_expiration_days: Any = None,
+        ) -> Any:
+            if fail_first_a[0] and len(rows) == 2 and rows[0]["event_id"] == "evt-a":
+                fail_first_a[0] = False
+                delivered.append(("stream", rows[1]["event_id"], _rev(rows[1])))
+                return bigquery_rest.InsertOutcome(
+                    kind="partial",
+                    message="transient backend error on A",
+                    retry_rows={0},
+                )
+            for r in rows:
+                delivered.append(("stream", r["event_id"], _rev(r)))
+            return bigquery_rest.InsertOutcome(kind="ok")
+
+        real_upload = self.server._upload
+
+        def record_upload(parsed: dict[str, Any]) -> tuple[int, Any]:
+            status, body = real_upload(parsed)
+            if status == 200 and not self.server.next_job_errors:
+                for r in parsed.get("rows", ()):
+                    delivered.append(("load", r["event_id"], _rev(r)))
+            return status, body
+
+        def eperm_link(*args: Any, **kwargs: Any) -> None:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+
+        with (
+            mock.patch.object(drainer.os, "name", "posix"),
+            mock.patch.object(batch_exporter.os, "name", "posix"),
+            mock.patch.object(drainer, "_link_nofollow", side_effect=eperm_link),
+            mock.patch.object(batch_exporter.os, "link", side_effect=eperm_link),
+            mock.patch.object(self.client, "insert_rows", side_effect=insert_rows_partial_once),
+            mock.patch.object(self.server, "_upload", side_effect=record_upload),
+        ):
+            # Step 1: Streaming drain partially fails A (other succeeds) on POSIX EPERM.
+            res1 = self._drain(self._drain_cfg("insert_all"), once=True)
+            self.assertEqual(res1["files_retried"], 1, res1)
+            pending1 = spool.list_pending_files(self.dest)
+            self.assertEqual(len(pending1), 1, [p.name for p in pending1])
+            retry_file = pending1[0]
+            self.assertTrue(
+                retry_file.name.startswith(f"{import1_name[:-5]}.r-"),
+                f"Expected numeric recovery suffix, got {retry_file.name}",
+            )
+            self.assertFalse(retry_file.name.startswith("restored-"), retry_file.name)
+            self.assertIsNotNone(batch_exporter._SPOOLED_NAME_RE.match(retry_file.name))
+            self.assertLess(retry_file.name, import2_name)
+            retry_env = spool.read_envelope(retry_file)
+            self.assertEqual([r["event_id"] for r in retry_env["rows"]], ["evt-a"])
+            self.assertEqual(retry_env["rows"][0]["content"], '{"rev":"A"}')
+            self.assertTrue(retry_env.get("transcript_import"))
+            self.assertEqual(retry_env.get("attempts"), 1)
+
+            # Step 2: Later numeric import [A, B] arrives. While Import 1's retry is still in
+            # backoff, load_job drain must NOT let Import 2 overtake the older retry.
+            self._envelope(import2_name, [row_a, row_b], transcript_import=True)
+            pending2 = spool.list_pending_files(self.dest)
+            self.assertEqual([p.name for p in pending2], [retry_file.name, import2_name])
+
+            res2_backoff = self._drain(self._drain_cfg("load_job"), once=True)
+            self.assertEqual(self.server.table, [], res2_backoff)
+
+            # Step 3: Drain once backoff expires so old retry A and Import 2 [A, B] both complete.
+            for _ in range(4):
+                if not spool.list_pending_files(self.dest):
+                    break
+                self._drain(self._drain_cfg("load_job"), once=True, ignore_backoff=True)
+            self.assertEqual(spool.list_pending_files(self.dest), [])
+
+            evt_a_after_import2 = [entry for entry in delivered if entry[1] == "evt-a"]
+            self.assertEqual(
+                evt_a_after_import2,
+                [
+                    ("stream", "evt-a", "A"),
+                    ("load", "evt-a", "B"),
+                ],
+                f"Old A must not be sent after B; full timeline={delivered}",
+            )
+
+            # Step 4: A genuinely later numeric import reverting back to A must still upload.
+            self._envelope(import3_name, [row_a], transcript_import=True)
+            res3 = self._drain(self._drain_cfg("load_job"), once=True, ignore_backoff=True)
+            self.assertEqual(res3["outcome"], "ok", res3)
+            self.assertEqual(spool.list_pending_files(self.dest), [])
+
+            evt_a_final = [entry for entry in delivered if entry[1] == "evt-a"]
+            self.assertEqual(
+                evt_a_final,
+                [
+                    ("stream", "evt-a", "A"),
+                    ("load", "evt-a", "B"),
+                    ("load", "evt-a", "A"),
+                ],
+                f"Later revert to A must still upload; full timeline={delivered}",
+            )
 
 
 if __name__ == "__main__":

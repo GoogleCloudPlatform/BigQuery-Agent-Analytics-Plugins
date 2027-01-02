@@ -775,6 +775,24 @@ def split_rows_into_batches(
     return batches
 
 
+def _superseded_event_ids(batches: Sequence[Sequence[Mapping[str, Any]]]) -> list[list[str]]:
+    """For each batch, the ids of its events that a later batch holds again."""
+    last_batch: dict[str, int] = {}
+    ids_by_batch: list[set[str]] = []
+    for idx, batch in enumerate(batches):
+        ids = {
+            event_id
+            for event_id in (row.get("event_id") for row in batch)
+            if isinstance(event_id, str) and event_id
+        }
+        ids_by_batch.append(ids)
+        last_batch.update(dict.fromkeys(ids, idx))
+    return [
+        sorted(event_id for event_id in ids if last_batch[event_id] > idx)
+        for idx, ids in enumerate(ids_by_batch)
+    ]
+
+
 def write_envelope_atomic(
     target_dir: Path,
     envelope: Mapping[str, Any],
@@ -802,6 +820,10 @@ def enqueue_rows(
     When ``batch_id`` is provided, deterministic batch filenames are derived so
     retrying an interrupted outbox publish overwrites in place without
     duplicating pending spool envelopes.
+    With ``transcript_import``, ``superseded_event_ids`` of an envelope names
+    its events that a later file of this import holds again. Each file is
+    screened on its own, and could not tell such an older version from a
+    transcript that went back to it (see ``batch_exporter._Run._screen``).
     """
     if not rows:
         return []
@@ -833,6 +855,7 @@ def enqueue_rows(
         )
         destination_meta["partition_expiration_days"] = exp_days
     dry_run = bool(getattr(cfg, "dry_run", False))
+    superseded = _superseded_event_ids(batches) if transcript_import else []
     clean_bid = ""
     if batch_id:
         clean_bid = "".join(
@@ -858,6 +881,8 @@ def enqueue_rows(
                 envelope["dry_run"] = True
             if transcript_import:
                 envelope["transcript_import"] = True
+                if superseded[batch_idx]:
+                    envelope["superseded_event_ids"] = superseded[batch_idx]
             if batch_id:
                 batch_digest = hashlib.sha256(
                     f"{batch_id}:{batch_idx}".encode("utf-8")
