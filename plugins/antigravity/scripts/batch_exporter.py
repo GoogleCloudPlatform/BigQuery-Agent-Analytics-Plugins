@@ -360,6 +360,11 @@ _CLEANUP_CLAIM_RE = re.compile(
     r"^\.load_claim-c-([0-9a-f]{16})-[0-9a-f]{4,16}-(.*)\Z", re.DOTALL
 )
 _CLEANUP_FILE_RE = re.compile(r"^cleanup-([0-9a-f]{16})-[0-9a-f]{4,16}\.json\Z", re.ASCII)
+# A file of ``spool.enqueue_rows`` without a batch id, or one split from it: the
+# time it was written, the process, and a random part no other file has.
+_SPOOLED_NAME_RE = re.compile(
+    r"^([0-9]{20}-[0-9]+-)[0-9a-f]{8}(?:\.s-z?[0-9]{4,}-[0-9a-f]{4,16})*\.json\Z", re.ASCII
+)
 _OUTBOX_BATCH_SUFFIX_RE = re.compile(r"^(.*)-b[0-9]+-[0-9a-f]{16}\.json\Z", re.DOTALL)
 _OUTBOX_RECOVERED_SUFFIX_RE = re.compile(r"^(.*)-r[0-9a-f]{4,16}\.json\Z", re.DOTALL)
 _OUTBOX_SPLIT_SUFFIX_RE = re.compile(
@@ -1982,6 +1987,9 @@ def _fresh_recovered_name(
 ) -> str:
     """A unique safe pending filename preserving replay or outbox origin where possible.
 
+    A file of ``spool.enqueue_rows`` keeps the time it was written at the front,
+    so that it still sorts before the files written after it.
+
     With ``cleanup_tag``, the name of a cleanup claim that came back: it has that
     tag, and nothing of ``target_name`` (see ``_Run._cleanup_files``). Pass
     ``compact=1`` (or ``True``) when retrying under a tight ``MAX_PATH`` limit so
@@ -2001,6 +2009,9 @@ def _fresh_recovered_name(
             return f"{prefix}-r{token}.json"
         if target_name.startswith(_REPLAY_PREFIX):
             return f"{_REPLAY_PREFIX}r-{token}.json"
+        spooled = _SPOOLED_NAME_RE.match(target_name)
+        if spooled is not None:
+            return f"{spooled.group(1)}{secrets.token_hex(4)}.json"  # files load in name order
     return f"r-{token}.json" if level else f"recovered-{token}.json"
 
 
@@ -2881,7 +2892,9 @@ def _give_back(claim: Path, target_name: str, *, cleanup_tag: str | None = None)
     unique pending filename instead of clobbering ``target_name``, without
     the rows the file of that name (or same-batch split siblings) holds
     already (see ``_shed_published``): when they hold them all, that file is
-    the one returned.
+    the one returned. Without hard links a file of ``spool.enqueue_rows`` gets
+    its own name again when that is free: nothing else writes that name, and
+    under another one it could load after a later file.
     """
     dest = claim.parent
     if cleanup_tag is None and _OUTBOX_RECOVERED_SUFFIX_RE.match(target_name) is not None:
@@ -2939,11 +2952,14 @@ def _give_back(claim: Path, target_name: str, *, cleanup_tag: str | None = None)
             if shed_sibling is not None:
                 return shed_sibling
     compact = 0
-    for _ in range(12):
+    own_name = cleanup_tag is None and _SPOOLED_NAME_RE.match(target_name) is not None
+    for attempt in range(12):
         # In one step: a call stopped between a link and an unlink would leave the
         # claim and a file that nothing shows to be the same one.
-        fresh = dest / _fresh_recovered_name(
-            target_name, cleanup_tag=cleanup_tag, compact=compact
+        fresh = dest / (
+            target_name
+            if own_name and attempt == 0
+            else _fresh_recovered_name(target_name, cleanup_tag=cleanup_tag, compact=compact)
         )
         if os.path.lexists(fresh):
             continue
@@ -6329,6 +6345,7 @@ class _Run:
         deferred_after_batch_ids: set[str] | None = None,
         remaining_bytes: int | None = None,
         delegated_texts: Mapping[tuple[tuple[str, str, str], str], bytes] | None = None,
+        passed_over: bool = False,
     ) -> Any:
         """Take the rows the record of ended batches lists out of one pending file.
 
@@ -6378,6 +6395,12 @@ class _Run:
         loading, parking, or deferring (rewriting the pending file on disk even
         when deferred or batch-full so withheld payload text is never left
         behind).
+
+        ``passed_over``: the file waits for a job of its own. Only the rows that
+        are loaded are taken out. The ones that are left are not marked as
+        pending next to an earlier file (``projected_co_pending_ids``), since a
+        marked row is not compared with what is loaded by the time it is sent.
+        A file with a row for a copy is left as it is until it has its job.
 
         Raises ``OSError`` when the file cannot be read again, written or
         removed, or a copy or the record cannot be read or written: the call
@@ -6809,6 +6832,10 @@ class _Run:
                     if row_id:
                         seen_co_pending.add(row_id)
                         active_delegated.pop((dest_table, row_id), None)
+        if passed_over:
+            if follow:
+                return path, rows, lines, ids
+            co_pending_projected_ids = set(prior_proj_set)
         if deferred_in_loop:
             deferred_keep = [at for at in range(len(rows)) if at not in skipped_indices]
             new_co_pending_marked = bool(
@@ -9430,8 +9457,27 @@ class _Run:
             self._delegate(path, non_empty_ids, live_texts)
             return None
         if expected_destination is not None and destination != expected_destination:
+            if envelope.get("transcript_import") is True:
+                # What it has loaded already leaves the file now. A later file may
+                # load a newer version before this one has its job, and the older
+                # one would then look like a return to it.
+                kept = self._screen(
+                    path, raw, envelope, destination, taken=taken, passed_over=True
+                )
+                if kept is not None:
+                    if taken is not None:
+                        taken.update(row_id for row_id in kept[3] if row_id)
+                    return _DeferredPath(kept[0])
+                if path.name in self.gone:
+                    return None  # no row is left
+            unloaded = self._unloaded_row_ids(path, envelope, destination, taken=taken)
             if taken is not None:
-                taken.update(self._unloaded_row_ids(path, envelope, destination, taken=taken))
+                taken.update(unloaded)
+            if envelope.get("transcript_import") is True:
+                # It changed meanwhile: the next call reads it again.
+                if deferred_ids is not None:
+                    deferred_ids.update(unloaded)
+                return None
             return _DEFERRED
         kept = self._screen(
             path,

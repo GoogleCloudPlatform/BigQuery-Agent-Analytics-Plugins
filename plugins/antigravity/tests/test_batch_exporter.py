@@ -30692,8 +30692,8 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertEqual(retried["attempts"], 1)
             self.assertEqual(retried["superseded_event_ids"], marks)
 
-    def test_import_that_waits_for_its_job_leaves_the_last_version_last(self) -> None:
-        """An import that waits for its own job hides no revert and no newer version."""
+    def test_deferred_unchanged_import_changes_nothing_for_later_ones(self) -> None:
+        """What an import that waits for its own job has loaded already is not pending."""
         padding = "x" * 1200
 
         def _version(event_id: str, text: str) -> dict[str, Any]:
@@ -30735,12 +30735,10 @@ class ChangedContentTest(_ExporterTestBase):
                     self.assertEqual(_queue(v1, v2), files)
                     self.assertEqual(_flush(), ["v1", "v2"])
 
-                    # The same import behind one that waits may load its versions
-                    # once more. They end on the last one, and then it is settled.
                     _queue(_version("ev-new-0", "new-0"))
                     _queue(v1, v2, **other)
                     _queue(v1, v2)
-                    self.assertIn(_flush(), (["new-0"], ["new-0", "v1", "v2"]))
+                    self.assertEqual(_flush(), ["new-0"])
                     _queue(v1, v2)
                     self.assertEqual(_flush(), [])
 
@@ -30749,7 +30747,7 @@ class ChangedContentTest(_ExporterTestBase):
                     _queue(_version("ev-new-1", "new-1"))
                     _queue(v1, v2, _version("ev-new-2", "new-2"), **other)
                     _queue(v1)
-                    self.assertEqual(_flush(), ["new-1", "new-2", "v1"])
+                    self.assertEqual(_flush(), ["new-1", "v1", "new-2"])
                     # So is a revert that waits itself.
                     _queue(_version("ev-new-3", "new-3"))
                     _queue(v1, v2, **other)
@@ -30789,6 +30787,13 @@ class ChangedContentTest(_ExporterTestBase):
             return [row["content"]["text"] for row in self.server.table[before:]]
 
         return _queue, _flush
+
+    @staticmethod
+    def _hard_links_failing(code: int | None) -> Any:
+        """A file system without hard links, by the error it gives; None: one with them."""
+        if code is None:
+            return contextlib.nullcontext()
+        return mock.patch.object(os, "link", side_effect=OSError(code, "no hard links"))
 
     def test_import_repeated_with_other_table_options_loads_each_version_once(self) -> None:
         """An import behind the same one, waiting for its own job, adds no version again."""
@@ -30830,6 +30835,210 @@ class ChangedContentTest(_ExporterTestBase):
                     queue(*snapshots, **other)
                     self.assertEqual(flush(), ["v2"])
 
+    def test_waiting_import_does_not_bring_back_what_it_has_loaded(self) -> None:
+        """An unchanged import that waits for its job is no revert once it has one."""
+        same, unrelated, new, v1, v2, v3 = (
+            _row(event_id, content=json.dumps({"text": text}))
+            for event_id, text in (
+                ("ev-same", "same"),
+                ("ev-unrelated", "unrelated"),
+                ("ev-new", "new"),
+                ("ev-step", "v1"),
+                ("ev-step", "v2"),
+                ("ev-step", "v3"),
+            )
+        )
+        # What is loaded, the imports queued behind an unrelated one (True: with
+        # other table options, so it waits), and what the flush then adds.
+        cases = (
+            ("newer_behind_unchanged", [v1], [(True, [v1]), (False, [v3])], ["v3"]),
+            (
+                "newer_behind_partly_new",
+                [same, v1],
+                [(True, [same, v1, new]), (False, [same, v3])],
+                ["v3", "new"],
+            ),
+            ("same_import_twice", [v1, v2], [(True, [v1, v2]), (False, [v1, v2])], []),
+            (
+                "same_import_twice_then_newer",
+                [v1, v2],
+                [(True, [v1, v2]), (False, [v1, v2]), (False, [v3])],
+                ["v3"],
+            ),
+            (
+                "same_import_twice_partly_new",
+                [v1, v2],
+                [(True, [v1, v2, new]), (False, [v1, v2])],
+                ["new"],
+            ),
+        )
+        for (case, loaded, queued, added), (option, value), batch_size, code in itertools.product(
+            cases,
+            (("auto_create_table", False), ("partition_expiration_days", 30)),
+            (1, 2, 200),
+            (None, errno.EPERM, errno.ENOTSUP),
+        ):
+            with self.subTest(
+                case=case,
+                option=option,
+                batch_size=batch_size,
+                link_error=code and errno.errorcode[code],
+            ):
+                queue, flush = self._import_queue(batch_size=batch_size)
+                queue(*loaded)
+                flush()
+                queue(unrelated)
+                for waits, rows in queued:
+                    queue(*rows, **({option: value} if waits else {}))
+                with self._hard_links_failing(code):
+                    self.assertEqual(flush(), ["unrelated", *added])
+                queue(*queued[-1][1])
+                self.assertEqual(flush(), [])
+
+    def test_passed_over_import_keeps_its_name_and_gets_no_marks(self) -> None:
+        """The rewrite of an import that waits takes loaded rows out, and nothing else."""
+        same, unrelated, v1, v2 = (
+            _row(event_id, content=json.dumps({"text": text}))
+            for event_id, text in (
+                ("ev-same", "same"),
+                ("ev-unrelated", "unrelated"),
+                ("ev-step", "v1"),
+                ("ev-step", "v2"),
+            )
+        )
+        for code in (None, errno.EPERM, errno.ENOTSUP):
+            with self.subTest(link_error=code and errno.errorcode[code]):
+                queue, flush = self._import_queue()
+                queue(same, v1)
+                flush()
+                # v2 is in the job ahead, so the v1 that waits is a revert to it.
+                queue(unrelated, v2)
+                queue(same, v1, auto_create_table=False)
+                waiting = self._pending_names()[-1]
+                before = spool.read_envelope(self.dest / waiting)
+                self.server.reply_done = False
+                with self._hard_links_failing(code):
+                    self._run(force=True, deadline_in=10)
+                    self.assertEqual(self._pending_names()[-1], waiting)
+                    after = spool.read_envelope(self.dest / waiting)
+                    self.assertEqual(after["rows"], [v1])
+                    self.assertEqual({**after, "rows": before["rows"]}, before)
+                    self.assertEqual(flush(), ["unrelated", "v2", "v1"])
+
+    def test_passed_over_import_that_changes_still_holds_back_later_ones(self) -> None:
+        """A newer version waits behind an import that was replaced while it was rewritten."""
+        same, unrelated, v1, v2, v3 = (
+            _row(event_id, content=json.dumps({"text": text}))
+            for event_id, text in (
+                ("ev-same", "same"),
+                ("ev-unrelated", "unrelated"),
+                ("ev-step", "v1"),
+                ("ev-step", "v2"),
+                ("ev-step", "v3"),
+            )
+        )
+        queue, flush = self._import_queue()
+        queue(same, v1)
+        flush()
+        queue(unrelated)
+        queue(same, v2, auto_create_table=False)
+        waiting = self._pending_names()[-1]
+        queue(v3)
+        real_rewrite = batch_exporter._rewrite_pending
+        replaced: list[str] = []
+
+        def _replaced_once(dest: Path, name: str, *args: Any, **kwargs: Any) -> Path | None:
+            if not replaced:
+                replaced.append(name)
+                changed = spool.read_envelope(dest / name)
+                changed["enqueued_at"] += 1
+                spool.write_envelope_atomic(dest, changed, filename=name)
+            return real_rewrite(dest, name, *args, **kwargs)
+
+        with mock.patch.object(batch_exporter, "_rewrite_pending", _replaced_once):
+            self.assertEqual(flush(), ["unrelated", "v2", "v3"])
+        self.assertEqual(replaced, [waiting])
+
+    def test_passed_over_import_leaves_an_uncertain_row_for_its_own_job(self) -> None:
+        """A row for a copy in ``load-uncertain/`` does not go there while the file waits."""
+        same, unrelated, late = (
+            _row(event_id, content=json.dumps({"text": text}))
+            for event_id, text in (
+                ("ev-same", "same"),
+                ("ev-unrelated", "unrelated"),
+                ("ev-late", "late"),
+            )
+        )
+        queue, flush = self._import_queue()
+        queue(same)
+        flush()
+        record = spool.read_envelope(self.dest / batch_exporter.COMPLETED_FILENAME)
+        record["batches"].append(
+            {
+                "job_id": _JOB0,
+                "outcome": "uncertain",
+                "completed_at": self.clock.wall,
+                "job_project": _PROJECT,
+                "location": "EU",
+                "files": [
+                    {
+                        "name": "late.json",
+                        "rows_sha256": _rows_sha256([late]),
+                        "rows": 1,
+                        "row_ids": _row_ids([late]),
+                        "row_digests": _row_digests([late]),
+                        "copied": "",
+                    }
+                ],
+            }
+        )
+        batch_exporter._save_completed(self.dest, record)
+        queue(unrelated)
+        queue(same, late, auto_create_table=False)
+        waiting = self.dest / self._pending_names()[-1]
+        before = waiting.read_bytes()
+        self.server.reply_done = False
+        self._run(force=True, deadline_in=10)
+        self.assertEqual(waiting.read_bytes(), before)
+        self.assertEqual(self._uncertain_files(), [])
+        self.assertEqual(flush(), ["unrelated"])
+        (copy,) = self._uncertain()
+        self.assertEqual((copy["rows"], copy["job_id"]), ([late], _JOB0))
+
+    def test_spooled_file_keeps_its_place_without_hard_links(self) -> None:
+        """A claimed file of ``enqueue_rows`` never sorts behind a file written later."""
+        stamp = "01800000000000000000-123-"
+        later = "01800000000000000001-123-00000000.json"
+        for name, code in itertools.product(
+            (
+                f"{stamp}89abcdef.json",
+                f"{stamp}89abcdef.s-0001-0123456789abcdef.json",
+            ),
+            (errno.EPERM, errno.ENOTSUP),
+        ):
+            claim_name = f"{batch_exporter.CLAIM_PREFIX}0123456789abcdef-{name}"
+            with self.subTest(name=name, code=errno.errorcode[code], own_name="free"):
+                self._fresh()
+                claim = self._envelope(claim_name, [_row("claim-0")])
+                with self._hard_links_failing(code):
+                    restored = batch_exporter._give_back(claim, name)
+                self.assertEqual(restored.name, name)
+                self.assertEqual(self._pending_names(), [name])
+                self.assertEqual(self._rows_of(name), ["claim-0"])
+                self.assertFalse(claim.exists())
+            with self.subTest(name=name, code=errno.errorcode[code], own_name="taken"):
+                self._fresh()
+                self._envelope(name, [_row("keep-0")])
+                claim = self._envelope(claim_name, [_row("claim-0")])
+                with self._hard_links_failing(code):
+                    restored = batch_exporter._give_back(claim, name)
+                self.assertNotEqual(restored.name, name)
+                self.assertTrue(restored.name.startswith(stamp))
+                self.assertLess(restored.name, later)
+                self.assertIsNone(batch_exporter._outbox_batch_prefix(restored.name))
+                self.assertEqual(self._rows_of(name), ["keep-0"])
+                self.assertEqual(self._rows_of(restored.name), ["claim-0"])
+
     def test_import_order_is_kept_without_hard_links(self) -> None:
         """A version that waits for its job is not moved behind a later import."""
         same, unrelated, v1, v2, v3 = (
@@ -30863,12 +31072,7 @@ class ChangedContentTest(_ExporterTestBase):
                 queue(unrelated)
                 queue(same, v2, **other)
                 queue(last, **(other if last_waits else {}))
-                no_links = (
-                    contextlib.nullcontext()
-                    if code is None
-                    else mock.patch.object(os, "link", side_effect=OSError(code, "no hard links"))
-                )
-                with no_links:
+                with self._hard_links_failing(code):
                     self.assertEqual(flush(), ["unrelated", "v2", text])
 
     def test_delegated_digests_prevents_non_dry_run_privacy_bypass(self) -> None:
