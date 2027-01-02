@@ -107,6 +107,14 @@ _LOAD_CLAIM_PREFIX = ".load_claim-"
 _CORRUPT_CLAIM_PREFIX = ".corrupt_claim-"
 _RETRY_CLAIM_PREFIX = ".retry_claim-"
 _DRAINER_CLAIM_PREFIXES = (_CORRUPT_CLAIM_PREFIX, _RETRY_CLAIM_PREFIX)
+# Spooled numeric envelope name patterns, copied from batch_exporter.py (a test
+# holds them equal) so non-clobber retry restoration keeps numeric spool order.
+_SPOOLED_NAME_RE = re.compile(
+    r"^([0-9]{20}-[0-9]+-[0-9a-f]{8}"
+    r"(?:\.s-z?[0-9]{4,}-[0-9a-f]{4,16}|\.r-[0-9a-f]{4,16})*)\.json\Z",
+    re.ASCII,
+)
+_SPOOLED_RECOVERED_SUFFIX_RE = re.compile(r"(?:\.r-[0-9a-f]{4,16})+\Z", re.ASCII)
 _LINK_UNSUPPORTED_ERRNOS = frozenset(
     code
     for code in (
@@ -1842,13 +1850,37 @@ def _bounded_claim_name(prefix: str, filename: str) -> str:
     return f"{prefix}{token}-{short}"
 
 
-def _fresh_restored_name(target_name: str) -> str:
-    """Build a unique pending filename under 255 bytes for non-clobber restoration."""
-    token = secrets.token_hex(8)
+def _fresh_restored_name(target_name: str, *, compact: int | bool = False) -> str:
+    """Build a unique pending filename under 255 bytes for non-clobber restoration.
+
+    Files of ``spool.enqueue_rows`` (including ``.s-*`` split children and prior
+    ``.r-*`` recoveries) keep their numeric stem as ``<stem>.r-<token>.json`` so
+    they stay ordered ahead of later imports and before their split children.
+    """
+    level = int(compact)
+    token = secrets.token_hex(2 if level else 8)
+    if level < 2:
+        spooled = _SPOOLED_NAME_RE.match(target_name)
+        if spooled is not None:
+            base = _SPOOLED_RECOVERED_SUFFIX_RE.sub("", spooled.group(1))
+            if len(base.encode("utf-8")) <= 192:
+                return f"{base}.r-{token}.json"
+    if level:
+        return f"r-{token}.json"
     raw = target_name.encode("utf-8", "surrogatepass")
     if len(raw) <= 180 and _is_safe_pending_name(target_name):
         return f"restored-{token}-{target_name}"
     return f"restored-{token}.json"
+
+
+def _retry_claim_target_name(target_name: str) -> str:
+    """Build a non-colliding retry-claim target preserving numeric spool order."""
+    if _SPOOLED_NAME_RE.match(target_name) is not None:
+        for compact in (0, 1):
+            candidate = _fresh_restored_name(target_name, compact=compact)
+            if len(candidate.encode("utf-8")) <= 180:
+                return candidate
+    return f"retry-{secrets.token_hex(8)}.json"
 
 
 def _parse_drainer_claim_name(claim_name: str) -> str:
@@ -1920,7 +1952,11 @@ def _restore_claimed_envelope(src_claim: Path, orig_path: Path | None) -> Path:
     if euid is not None and st.st_uid != euid:
         raise _spool.SpoolSecurityError(f"Claim file {src_claim} owned by another uid")
     dest = src_claim.parent
-    target_name = orig_path.name if orig_path is not None else ""
+    target_name = (
+        orig_path.name
+        if orig_path is not None
+        else _parse_drainer_claim_name(src_claim.name)
+    )
     preferred = (
         dest / target_name
         if orig_path is not None and _is_safe_pending_name(target_name)
@@ -1938,13 +1974,23 @@ def _restore_claimed_envelope(src_claim: Path, orig_path: Path | None) -> Path:
                 _spool._fsync_dir(dest)
                 return preferred
         except OSError as exc:
-            if exc.errno not in _LINK_UNSUPPORTED_ERRNOS and os.name != "nt":
+            if (
+                exc.errno not in _LINK_UNSUPPORTED_ERRNOS
+                and exc.errno != errno.ENAMETOOLONG
+                and os.name != "nt"
+            ):
                 raise
             if os.name == "nt":
                 try:
                     os.rename(str(src_claim), str(preferred))
                 except FileExistsError:
                     pass
+                except OSError as exc2:
+                    if isinstance(exc2, FileNotFoundError):
+                        if not os.path.lexists(src_claim):
+                            raise
+                    elif exc2.errno != errno.ENAMETOOLONG:
+                        raise
                 else:
                     _spool._fsync_dir(dest)
                     return preferred
@@ -1955,14 +2001,22 @@ def _restore_claimed_envelope(src_claim: Path, orig_path: Path | None) -> Path:
                 pass
             _spool._fsync_dir(dest)
             return preferred
-    for _ in range(8):
-        fresh = dest / _fresh_restored_name(target_name)
+    compact = 0
+    for _ in range(12):
+        fresh = dest / _fresh_restored_name(target_name, compact=compact)
         if os.path.lexists(fresh):
             continue
         try:
             os.rename(str(src_claim), str(fresh))
         except FileExistsError:
             continue
+        except OSError as exc:
+            if (
+                isinstance(exc, FileNotFoundError) or exc.errno == errno.ENAMETOOLONG
+            ) and os.path.lexists(src_claim) and compact < 2:
+                compact += 1
+                continue
+            raise
         _spool._fsync_dir(dest)
         return fresh
     raise OSError(errno.EEXIST, f"Could not restore claimed file: {src_claim}")
@@ -2187,7 +2241,7 @@ def _rewrite_screened_envelope(
             # before restoring so a crash or OSError cannot lose them.
             assert staged is not None
             own_claim = dest_dir / _bounded_claim_name(
-                _RETRY_CLAIM_PREFIX, f"retry-{secrets.token_hex(8)}.json"
+                _RETRY_CLAIM_PREFIX, _retry_claim_target_name(env_path.name)
             )
             os.replace(str(staged), str(own_claim))
             staged = None
@@ -2286,7 +2340,7 @@ def _rewrite_screened_envelope(
             return False
         assert staged is not None
         own_claim = dest_dir / _bounded_claim_name(
-            _RETRY_CLAIM_PREFIX, f"retry-{secrets.token_hex(8)}.json"
+            _RETRY_CLAIM_PREFIX, _retry_claim_target_name(env_path.name)
         )
         try:
             os.replace(str(staged), str(own_claim))
