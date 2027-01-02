@@ -248,14 +248,101 @@ _DIAG_SECRET_FLAG = (
     r"(?:client[_-]secret|api[_-]?key|password|passwd|token"
     r"|credentials?(?=(?:[ \t]|\\+[rnt])+\\*['\"]))"
 )
-# A secret flag in quotes that is an item of a list or a call, and the quote that opens
-# the next item. This is sanitize._LIST_FLAG_RE for the names that are known here.
+# A flag in quotes that is an item of a list or a call, and the quote that opens
+# the next item. Filtered by _diag_is_sensitive_list_flag to match
+# sanitize._LIST_FLAG_RE + sanitize.is_sensitive_key.
 _DIAG_LIST_FLAG_RE = re.compile(
-    r"(?i)[\[,(](?:\s|\\+[nrt])*(\\*)(['\"])--((?:[a-z0-9][a-z0-9_-]{0,61}[_-])?"
-    r"(?:client[_-]secret|secret[_-]key|private[_-]key|api[_-]?key|password|passwd"
-    r"|passphrase|token|bearer|secret|credentials?))\1\2(?:\s|\\+[nrt])*,"
-    r"(?:\s|\\+[nrt])*(\\*)(['\"])"
+    r"[\[,(;](?:\s|\\+[rnt])*(\\*)(['\"])--([A-Za-z0-9][A-Za-z0-9_-]{1,63})\1\2"
+    r"(?:\s|\\+[rnt])*,(?:\s|\\+[rnt])*(\\*)(['\"])"
 )
+_DIAG_CAMEL_1_RE = re.compile(r"([a-z0-9])([A-Z])")
+_DIAG_CAMEL_2_RE = re.compile(r"([A-Z])([A-Z][a-z])")
+_DIAG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_DIAG_SAFE_TELEMETRY_KEYS: frozenset[str] = frozenset({
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "thinking_tokens",
+    "thoughts_token_count",
+    "reasoning_tokens",
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "max_tokens",
+    "prompt_token_count",
+    "uncached_input_token_count",
+    "candidates_token_count",
+    "cached_content_token_count",
+    "total_token_count",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "cache_creation_input_token_count",
+    "usage_metadata",
+    "authorizer",
+    "token_count",
+    "tokens",
+})
+_DIAG_SENSITIVE_WORDS: frozenset[str] = frozenset({
+    "apikey",
+    "secret",
+    "secrets",
+    "password",
+    "passwords",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "token",
+    "tokens",
+    "authorization",
+    "cookie",
+    "cookies",
+    "credential",
+    "credentials",
+    "auth",
+    "bearer",
+    "jwt",
+})
+_DIAG_SENSITIVE_ENDINGS: tuple[str, ...] = (
+    "apikey",
+    "api_key",
+    "access_key",
+    "accesskey",
+    "private_key",
+    "privatekey",
+    "secret_key",
+    "secretkey",
+    "signing_key",
+    "signingkey",
+    "client_secret",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "secret",
+    "password",
+    "passwd",
+    "passphrase",
+    "credential",
+    "credentials",
+    "authorization",
+    "cookie",
+    "token",
+)
+_DIAG_SENSITIVE_SUBSTRINGS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "apikey",
+    "api_key",
+    "private_key",
+    "privatekey",
+    "client_secret",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "credential",
+)
+_DIAG_SENSITIVE_LIST_FLAG_CACHE: dict[str, bool] = {}
 _DIAG_KEY_NAMES = (
     r"access_token|refresh_token|id_token|client_secret|api_key|apikey"
     r"|password|passwd|token"
@@ -290,6 +377,7 @@ _DIAG_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 _DIAG_NAME_END_RE = re.compile(
     r"(?i)(?:\b|(?<=\\[nrt])|(?<=_))"
     rf"{_DIAG_SECRET_KEYS}|({_DIAG_SECRET_FLAG})(?:[ \t]|\\+t)+(?=[^\s=:-])"
+    r"|(?<!-)(--[A-Za-z0-9][A-Za-z0-9_-]{1,63})\s*=\s*"
 )
 _DIAG_MARKER_RE = re.compile(r"\[REDACTED(?::[a-z0-9-]+)?\]", re.IGNORECASE)
 _DIAG_BRACKET_PAIRS = {")": "(", "]": "["}
@@ -740,15 +828,22 @@ def _diag_string_end(
 # Empty strings that touch, up to the last one of them. This is
 # sanitize._EMPTY_STRINGS_RE.
 _DIAG_EMPTY_STRINGS_RE = {
+    unit: re.compile(rf"(?:{quote}{quote})+(?={quote}{quote})")
+    for unit, quote in ((1, '"'), (2, r'\\"'), (4, r'\\{3}"'), (8, r'\\{7}"'))
+}
+_DIAG_EMPTY_ANY_STRINGS_RE = {
     unit: re.compile(rf"(?:''|{quote}{quote})+(?=''|{quote}{quote})")
     for unit, quote in ((1, '"'), (2, r'\\"'), (4, r'\\{3}"'), (8, r'\\{7}"'))
 }
+_DIAG_EMPTY_SQ_STRINGS_RE = re.compile(r"(?:'')+(?='')")
 
 
 def _diag_last_empty_string(text: str, pos: int, opened: int) -> int:
     """Returns where the last one of the empty strings that touch at `pos` starts, or
     `pos`. A long run of them is so read once. This is sanitize._last_empty_string."""
-    run = _DIAG_EMPTY_STRINGS_RE.get(1 << opened.bit_length())
+    run = _DIAG_EMPTY_ANY_STRINGS_RE.get(1 << opened.bit_length())
+    if run is None and pos < len(text) and text[pos] == "'":
+        run = _DIAG_EMPTY_SQ_STRINGS_RE
     found = None if run is None else run.match(text, pos)
     return pos if found is None else found.end()
 
@@ -782,6 +877,11 @@ def _diag_quotes_pair_up(
         ):
             last = _diag_last_empty_string(text, pos, opened)
             if last > pos:
+                step_pos = pos
+                while step_pos < last:
+                    step_pos += 2 if text[step_pos] == "'" else 2 * unit
+                    if step_pos < last:
+                        path.append((step_pos, unit, opened, raw))
                 pos = last
                 continue
         start = _diag_next_string(text, pos, unit, opened)
@@ -824,8 +924,15 @@ def _diag_escaped_quote_end(
     while closed:
         pos, closed = _diag_string_end(text, pos, unit, opened, True)
         escapes = _diag_leading_backslashes(text, pos - 1)
-        if closed and escapes <= run:
-            return (pos, True) if escapes == run else (pos - 1 - escapes, False)
+        if closed and escapes < run:
+            return pos - 1 - escapes, False
+        # Each escaped backslash before the quote leaves it a closing one.
+        if closed and (
+            escapes == run
+            or (escapes - run) % (4 * run) == 0
+            and _DIAG_LIST_CHUNK_ITEM_END_RE.match(text, pos) is not None
+        ):
+            return pos, True
     return pos, False
 
 
@@ -1316,6 +1423,7 @@ def _diag_next_entry(
     string_end = -1
     empty_joined = False
     one = closed = False
+    tells: bool | None = None
     if secret and not outer:
         tells, string_end, closed = _diag_quote_opens(text, stop, opened, memo)
         opens = opens or tells
@@ -1361,6 +1469,27 @@ def _diag_next_entry(
     end = _diag_gap_start(text, lo, end, False)
     if end == i or end <= lo and string_end == -1:
         return None
+    if (
+        text[key_end:key_pos] == "="
+        and end > lo
+        and text[i - 1] not in " \t,;(&|=:'\"\\"
+        and all(
+            not text[j].isspace()
+            and text[j] not in ";|&,()[]{}<>`"
+            and not (text[j] == "\\" and j + 1 < i and text[j + 1] in "rnt")
+            for j in range(lo, i)
+        )
+    ):
+        if not secret:
+            return None
+        if (
+            not closed
+            and _DIAG_PLAIN_KEY_RE.fullmatch(text, i, key_end) is None
+            and any(ch.isdigit() for ch in text[i:key_end])
+        ):
+            if string_end == -1:
+                return None
+            one = True
     if secret and not outer:
         # No string ends right before a word.
         fits = (
@@ -1564,15 +1693,35 @@ def _diag_open_levels(text: str, levels: list[int], target: int) -> int:
 
 # The space between two parts of JSON, also when the JSON is a string itself.
 _DIAG_JSON_SPACE = r"(?:\s|\\+[nrt])*"
+_DIAG_JSON_NUM = r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
 # The quote that ends a string of JSON, and what comes after it.
 _DIAG_JSON_STRING_END_RE = re.compile(
     rf'"{_DIAG_JSON_SPACE}(?:[}}\]](?={_DIAG_JSON_SPACE}(?:[,}}\]]|\\*"|\Z)'
     r"|[ \t]*[\r\n])"
-    rf'|,{_DIAG_JSON_SPACE}(?:\\*"|[{{\[]|-?[0-9]|true\b|false\b|null\b)|\Z)'
+    rf'|,{_DIAG_JSON_SPACE}(?:\\*"|[{{\[]'
+    rf"|(?:{_DIAG_JSON_NUM}|true|false|null)"
+    rf'(?={_DIAG_JSON_SPACE}(?:[}}\]](?:{_DIAG_JSON_SPACE}(?:[,}}\]]|\Z)|[ \t]*[\r\n]|{_DIAG_JSON_SPACE}(\\*)(?="))'
+    rf'|,(?={_DIAG_JSON_SPACE}(?:\\*"|[{{\[]|(?:{_DIAG_JSON_NUM}|true|false|null)'
+    rf"(?={_DIAG_JSON_SPACE}(?:[,}}\]]|\Z)|[ \t]*[\r\n])))|\Z)))|\Z)"
+)
+_DIAG_CUT_JSON_NUM_END_RE = re.compile(
+    rf'"{_DIAG_JSON_SPACE},{_DIAG_JSON_SPACE}'
+    r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?=\s|\\+[nrt])"
 )
 # What comes after the next string, and what comes before a string.
 _DIAG_AFTER_JSON_STRING_RE = re.compile(rf"{_DIAG_JSON_SPACE}[,:}}\]]")
 _DIAG_BEFORE_JSON_STRING_RE = re.compile(rf'(?:\A|[\[{{,:"]){_DIAG_JSON_SPACE}\Z')
+
+
+def _diag_match_json_string_end(text: str, quote_at: int) -> re.Match[str] | None:
+    """Matches _DIAG_JSON_STRING_END_RE at `quote_at`, requiring any quote after a
+    numeric closing bracket to have fewer leading backslashes than `quote_at`.
+    This is sanitize._match_json_string_end."""
+    m = _DIAG_JSON_STRING_END_RE.match(text, quote_at)
+    if m is not None and m.group(1) is not None:
+        if len(m.group(1)) >= _diag_leading_backslashes(text, quote_at):
+            return None
+    return m
 
 
 def _diag_ends_json_string(text: str, quote_at: int, unit: int) -> bool:
@@ -1580,7 +1729,7 @@ def _diag_ends_json_string(text: str, quote_at: int, unit: int) -> bool:
     `unit - 1` backslashes. A string after it must end too, before more of that JSON.
     Otherwise the text is in a value, as in `5" token='abc", "def'`. Instead, the
     string around it may end right after it. This is sanitize._ends_json_string."""
-    after = _DIAG_JSON_STRING_END_RE.match(text, quote_at)
+    after = _diag_match_json_string_end(text, quote_at)
     if after is None:
         outer_at = _diag_backslashes_end(text, quote_at + 1)
         return outer_at - quote_at < unit and text.startswith('"', outer_at)
@@ -2171,6 +2320,8 @@ def _diag_apostrophe_tail_end(
     end: int,
     opened: int,
     memo: dict[tuple[int, int, int, bool], bool],
+    *,
+    is_flag: bool = False,
 ) -> int:
     """Returns where the text ends that may belong to a value in plain single
     quotes after an escaped apostrophe, or `end` when none may.
@@ -2238,6 +2389,10 @@ def _diag_apostrophe_tail_end(
     )
     if found is not None and found.start() < tail:
         tail = found.start()
+    if is_flag and run > 1 << opened.bit_length():
+        op_m = _DIAG_JOINED_FLAG_OP_RE.search(text, end, tail)
+        if op_m is not None:
+            tail = op_m.start()
     found = _DIAG_TAIL_KEY_RE.search(text, end, word.end())
     if found is None:
         return tail
@@ -2274,7 +2429,7 @@ def _diag_end_around_strings(text: str, quote_at: int, opened: int) -> int:
         level = pos - 1 - start
         if char == '"':
             level = (level + 1 & -(level + 1)) - 1
-            if opened & (level + 1) and _DIAG_JSON_STRING_END_RE.match(text, pos - 1):
+            if opened & (level + 1) and _diag_match_json_string_end(text, pos - 1):
                 return -1
             if first != '"' and inner == -1:
                 unit = level + 1
@@ -2443,7 +2598,14 @@ def _diag_marker_before(text: str, end: int, is_flag: bool = False) -> str:
     ):
         return "[REDACTED]"
     rest = text[end : _scan_diag_plain_value(text, end)]
-    return "'[REDACTED]'" if rest.strip(")]\\") else "[REDACTED]"
+    if not rest.strip(")]\\"):
+        return "[REDACTED]"
+    if end > 0 and text[end - 1] == '"':
+        run = _diag_leading_backslashes(text, end - 1)
+        eff_run = ((run + 1) & -(run + 1)) - 1
+        quote = text[end - 1 - eff_run : end]
+        return f"{quote}[REDACTED]{quote}"
+    return "'[REDACTED]'"
 
 
 def _diag_end_after_overlap(
@@ -2475,6 +2637,8 @@ def _diag_end_after_key_text(
     end: int,
     opened: int,
     memo: dict[tuple[int, int, int, bool], bool],
+    *,
+    is_flag: bool = False,
 ) -> int:
     """Returns where a value ends that the quote at `quote_at` seems to open and that
     the one before `end` seems to close.
@@ -2502,7 +2666,9 @@ def _diag_end_after_key_text(
     _, after, closed = _diag_quote_opens(text, end - 1, opened, memo)
     if after <= end:
         return end
-    return _diag_end_after_openers(text, quote_at + 1, after, opened, memo, closed)
+    return _diag_end_after_openers(
+        text, quote_at + 1, after, opened, memo, closed, is_flag=is_flag
+    )
 
 
 def _diag_holds_secret_key(text: str, quote_at: int) -> bool:
@@ -2728,7 +2894,7 @@ def _diag_value_end(
                         return end
                     end = escaped + 2
                 tail = _diag_apostrophe_tail_end(
-                    text, body + 1, end, opened, memo
+                    text, body + 1, end, opened, memo, is_flag=is_flag
                 )
                 if tail > end or not closed:
                     if closed and text[tail - 1] == "'":
@@ -2765,6 +2931,16 @@ def _diag_value_end(
             return gap
 
 
+def _diag_match_raw_key(match: re.Match[str]) -> str | None:
+    """Returns the `key=` / `--flag=` name from a `_DIAG_NAME_END_RE` or
+    `_DIAG_SECRET_PATTERNS[7]` match, or None for a space-separated flag."""
+    if match.group(1) is not None:
+        return match.group(1)
+    if match.re.groups >= 3:
+        return match.group(3)
+    return None
+
+
 def _diag_is_flag(text: str, match: re.Match[str]) -> bool:
     """True when the key that `match` found is a CLI flag, or the last part of one
     (`--db-password=`)."""
@@ -2778,7 +2954,7 @@ def _diag_is_flag(text: str, match: re.Match[str]) -> bool:
 def _diag_secret_value(
     text: str,
     match: re.Match[str],
-    quote_ends: dict[tuple[str, int, int], tuple[int, int, int, bool | None]],
+    quote_ends: dict[tuple[str, int, int, bool], tuple[int, int, int, bool | None]],
     levels: list[int],
     memo: dict[tuple[int, int, int, bool], bool],
 ) -> tuple[int, str] | None:
@@ -2820,7 +2996,14 @@ def _diag_secret_value(
     stopped at `event` holds for any later value of the same kind whose text
     starts between the two. `memo` keeps what _diag_quotes_pair_up found.
     """
-    raw_key = match.group(1)
+    raw_key = _diag_match_raw_key(match)
+    if (
+        match.group(1) is None
+        and match.re.groups >= 3
+        and match.group(3) is not None
+        and not _diag_is_sensitive_list_flag(match.group(3)[2:])
+    ):
+        return None
     is_flag = _diag_is_flag(text, match)
     is_cred = (raw_key or match.group(2) or "").lower().endswith(
         ("credential", "credentials")
@@ -2892,7 +3075,9 @@ def _diag_secret_value(
                 ):
                     return around, key + _diag_marker_before(text, around, is_flag)
             if quote == "'" and not depth:
-                tail = _diag_apostrophe_tail_end(text, body, end, opened, memo)
+                tail = _diag_apostrophe_tail_end(
+                    text, body, end, opened, memo, is_flag=is_flag
+                )
                 if tail > end and tail - body >= 4:
                     if text[tail - 1] == "'":
                         part_after = _diag_next_part(text, tail, opened, memo)
@@ -2968,7 +3153,9 @@ def _diag_secret_value(
                 return None
             tail = _diag_end_after_overlap(text, body, end, opened, memo)
             if tail == end:
-                tail = _diag_end_after_key_text(text, run_end, end, opened, memo)
+                tail = _diag_end_after_key_text(
+                    text, run_end, end, opened, memo, is_flag=is_flag
+                )
             if tail > end:
                 return tail, key + _diag_marker_before(text, tail, is_flag)
             if _DIAG_MARKER_RE.fullmatch(content) is not None:
@@ -3035,12 +3222,12 @@ def _diag_secret_value(
             return marker.end(), text[match.start() : marker.end()]
     # One scan may read many values that end before a marker, so it is used again
     # for the values after the first one.
-    last = quote_ends.get(("", 0, 0))
+    last = quote_ends.get(("", 0, 0, False))
     if last is not None and last[0] <= plain_start < last[1]:
         end = last[1]
     else:
         end = _scan_diag_plain_value(text, plain_start)
-        quote_ends[("", 0, 0)] = (plain_start, end, end, None)
+        quote_ends[("", 0, 0, False)] = (plain_start, end, end, None)
     if end - floor < 4:
         return None
     part = plain_start
@@ -3062,7 +3249,7 @@ def _diag_secret_value(
         )
         if end > plain_start and text[end - 1] in "'\"":
             return end, key + _diag_marker_before(text, end, is_flag)
-    elif match.group(1) is None:
+    elif raw_key is None:
         # The value of that key may be masked already.
         stop = end if marker is None else marker.start()
         gap = _diag_gap_before_key(text, part, stop)
@@ -3200,7 +3387,8 @@ def _diag_end_after_last_key(
                     _DIAG_AFTER_STRING_RE.match(text, after) is None
                     if closed
                     else _DIAG_CUT_VALUE_RE.match(text, at + 1) is None
-                    or _DIAG_JSON_STRING_END_RE.match(text, at) is not None
+                    or _diag_match_json_string_end(text, at) is not None
+                    or _DIAG_CUT_JSON_NUM_END_RE.match(text, at) is not None
                     or text[at] == "'"
                     and text.find("\\'", lo, at) == -1
                     and not _diag_no_open_sq_before(text, at, opened, memo)
@@ -3248,15 +3436,16 @@ def _redact_diag_key_values(text: str, pat: re.Pattern[str]) -> str:
             text, start, end, opened_start, memo, is_flag=is_flag
         )
         quote_at = _diag_backslashes_end(text, start)
+        raw_key = _diag_match_raw_key(match)
         if text[quote_at : quote_at + 1] in ("'", '"') and (
-            match.group(1) or match.group(2)
+            raw_key or match.group(2)
         ).lower().endswith(("credential", "credentials")):
             after = _diag_end_around_pairs(
                 text, quote_at, after, opened_start, line, memo
             )
         if after > end:
             end = after
-            key = match.group(2) + " " if match.group(1) is None else match.group(1) + "="
+            key = match.group(2) + " " if raw_key is None else raw_key + "="
             replacement = key + _diag_marker_before(text, end, is_flag)
         parts.append(text[last : match.start()])
         parts.append(replacement)
@@ -3315,6 +3504,1209 @@ def _diag_list_string_end(
     return end, closed
 
 
+def _diag_is_sensitive_parts(parts: list[str]) -> bool:
+    norm = "_".join(parts)
+    if norm in _DIAG_SENSITIVE_WORDS:
+        return True
+    if any(norm.endswith(ending) for ending in _DIAG_SENSITIVE_ENDINGS):
+        return True
+    if any(sub in norm for sub in _DIAG_SENSITIVE_SUBSTRINGS):
+        return True
+    for part in parts:
+        bare = part.rstrip("0123456789")
+        if bare in _DIAG_SENSITIVE_WORDS or (
+            bare.endswith("s") and bare[:-1] in _DIAG_SENSITIVE_WORDS
+        ):
+            return True
+    return False
+
+
+def _diag_is_sensitive_list_flag(name: str) -> bool:
+    """True when a list flag name matches sanitize.is_sensitive_key."""
+    cached = _DIAG_SENSITIVE_LIST_FLAG_CACHE.get(name)
+    if cached is not None:
+        return cached
+    s = _DIAG_CAMEL_1_RE.sub(r"\1 \2", name)
+    s = _DIAG_CAMEL_2_RE.sub(r"\1 \2", s).lower()
+    parts = [p for p in _DIAG_NON_ALNUM_RE.split(s) if p]
+    if not parts:
+        res = False
+    else:
+        norm = "_".join(parts)
+        plain_parts = [p for p in _DIAG_NON_ALNUM_RE.split(name.lower()) if p]
+        plain_norm = "_".join(plain_parts)
+        if norm in _DIAG_SAFE_TELEMETRY_KEYS or plain_norm in _DIAG_SAFE_TELEMETRY_KEYS:
+            res = False
+        else:
+            res = _diag_is_sensitive_parts(parts) or (
+                plain_parts != parts and _diag_is_sensitive_parts(plain_parts)
+            )
+    if len(name) <= 128:
+        if len(_DIAG_SENSITIVE_LIST_FLAG_CACHE) >= 4096:
+            _DIAG_SENSITIVE_LIST_FLAG_CACHE.clear()
+        _DIAG_SENSITIVE_LIST_FLAG_CACHE[name] = res
+    return res
+
+
+_DIAG_AFTER_PUNCT_STRAY_RE = re.compile(
+    r"[,)\]}](?:[\s)\]}]|\\+[rnt]|\Z)|[ \t]*(?:&&|\|\||[;|])(?:[\s]|\\+[rnt]|\Z)"
+    r"|[ \t]+(?:[\w.-]{1,64}[=:]|--)"
+)
+# What ends an item of a list right after its last string.
+_DIAG_LIST_CHUNK_ITEM_END_RE = re.compile(r"(?:\s|\\+[rnt])*(?:[,)\]}]|\Z)")
+# The same after a flag, for a string that ends with a secret key. More text after the
+# separators is the value of that key instead (`"--token=", v"`, `"--token=") )v"`).
+_DIAG_KEY_ITEM_END_RE = re.compile(
+    r"(?:\s|\\+[rnt])*(?:,(?:\s|\\+[rnt])*(?:\\*['\"]|\Z)"
+    r"|[)\]}][ \t]*(?:&&|\|\||[;|])(?:\s|\\+[rnt]|\Z)"
+    r"|(?:,(?:\s|\\+[rnt])*)?[)\]}](?:[ \t]*(?:,(?:\s|\\+[rnt])*)?[)\]}])*"
+    r"(?:[ \t]*\\*['\"](?:[ \t]*(?:\\*['\"]|[)\]}]))*)?[ \t]*"
+    r"(?:[\r\n]|\\+[rn]|,(?:\s|\\+[rnt])*(?:\\*['\"]|\Z)|\Z)|\Z)"
+)
+_DIAG_LIST_CHUNK_CLOSE_SEP_RE = re.compile(
+    r"(?:,[ \t]*(?:['\"\\\]})\r\n]|\Z)|[\]})](?:[\s\]}),;|&\\'\"]|\Z))"
+)
+
+
+def _diag_is_adj_empty_continuation(
+    text: str,
+    quote_at: int,
+    quote: str,
+    run: int,
+    cache: dict[tuple[str, int], tuple[int, int, bool]],
+) -> bool:
+    """True when `quote_at` (immediately following a closed list chunk) opens one
+    or more adjacent empty same-quote literals followed by a glued continuation
+    payload (word, punctuation, or opposite-quoted fragment) rather than a
+    delimiter or stray quote. This is sanitize._is_adj_empty_continuation."""
+    key = (quote, run)
+    cached = cache.get(key)
+    if cached is not None and cached[0] <= quote_at < cached[1]:
+        return cached[2]
+    n = len(text)
+    probe = quote_at
+    count = 0
+    pos_after = quote_at
+    has_trailing = False
+    enter_loop = True
+    if quote == '"':
+        em_re = _DIAG_EMPTY_STRINGS_RE.get(run + 1)
+        if em_re is not None:
+            em_m = em_re.match(text, quote_at - run)
+            if em_m is not None:
+                count = 1
+                pos_after = em_m.end()
+                next_open = _diag_backslashes_end(text, pos_after)
+                if (
+                    next_open < n
+                    and text[next_open] == quote
+                    and next_open - pos_after == run
+                ):
+                    probe = next_open
+                    has_trailing = True
+                else:
+                    enter_loop = False
+    while enter_loop:
+        after_nq = _diag_backslashes_end(text, probe + 1)
+        if (
+            after_nq >= n
+            or text[after_nq] != quote
+            or after_nq - (probe + 1) != run
+        ):
+            break
+        count += 1
+        pos_after = after_nq + 1
+        has_trailing = False
+        next_open = _diag_backslashes_end(text, pos_after)
+        if (
+            next_open < n
+            and text[next_open] == quote
+            and next_open - pos_after == run
+        ):
+            probe = next_open
+            has_trailing = True
+            continue
+        break
+    if count == 0:
+        return False
+    check_at = probe + 1 if has_trailing else pos_after
+    if check_at >= n:
+        res = False
+    elif _DIAG_AFTER_STRING_RE.match(text, check_at) is None:
+        res = True
+    else:
+        opp = "'" if quote == '"' else '"'
+        opp_at = _diag_backslashes_end(text, check_at)
+        res = (
+            opp_at < n
+            and text[opp_at] == opp
+            and opp_at + 1 < n
+            and _DIAG_AFTER_STRING_RE.match(text, opp_at + 1) is None
+        )
+    cache[key] = (quote_at, pos_after, res)
+    return res
+
+
+def _diag_continues_list_chunk(
+    text: str,
+    end: int,
+    first: str,
+    first_run: int,
+    list_opened: int,
+    around: int,
+    pair_memo: dict[tuple[int, int, int, bool], bool],
+    end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]],
+) -> bool:
+    """True when `end` (right after a closed continuation chunk) is followed by
+    end-of-input, a list separator, or another quoted fragment that the list-flag
+    loop will continue into rather than reject as a stray quote. This is
+    sanitize._continues_list_chunk."""
+    n = len(text)
+    cur = end
+    while cur < n:
+        q_open = _diag_backslashes_end(text, cur)
+        q_run = q_open - cur
+        q_ch = text[q_open : q_open + 1]
+        if q_ch not in ("'", '"') or not _diag_fits_list_quote(
+            q_ch, q_run, first, first_run
+        ):
+            break
+        q_close = _diag_backslashes_end(text, q_open + 1)
+        if (
+            q_close >= n
+            or text[q_close] != q_ch
+            or q_close - (q_open + 1) != q_run
+        ):
+            break
+        cur = q_close + 1
+    if (
+        cur > end
+        and _DIAG_AFTER_STRING_RE.match(text, cur) is None
+        and not (
+            text[cur : cur + 1] == "\\"
+            and text[(esc_q := _diag_backslashes_end(text, cur)) : esc_q + 1]
+            in ("'", '"')
+        )
+    ):
+        return True
+    next_start = _DIAG_LINE_GAP_RE.match(text, cur).end()
+    if cur == end and (
+        next_start >= n
+        or _DIAG_LIST_CHUNK_CLOSE_SEP_RE.match(text, next_start) is not None
+    ):
+        return True
+    next_q_at = _diag_backslashes_end(text, next_start)
+    next_q = text[next_q_at : next_q_at + 1]
+    next_run = next_q_at - next_start
+    if next_q not in ("'", '"') or not _diag_fits_list_quote(
+        next_q, next_run, first, first_run
+    ):
+        return False
+    same_dq = first == '"' and next_q == '"' and next_run == first_run
+    raw_ends_json = (
+        next_q == '"'
+        and _diag_match_json_string_end(text, next_q_at) is not None
+    )
+    if raw_ends_json and not (same_dq and next_start > cur):
+        return False
+    if next_q == '"' and (list_opened & (next_run + 1)):
+        if not _diag_is_word_char(text, next_q_at + 1):
+            if not same_dq:
+                return False
+            if _diag_quotes_pair_up(
+                text,
+                next_q_at + 1,
+                next_run + 1,
+                around & next_run,
+                False,
+                pair_memo,
+            ):
+                return False
+            if _DIAG_AFTER_STRING_RE.match(text, next_q_at + 1) is not None:
+                _, next_closed = _diag_list_string_end(
+                    text, next_q_at, around, end_cache
+                )
+                if (
+                    not next_closed
+                    and _DIAG_AFTER_PUNCT_STRAY_RE.match(text, next_q_at + 1)
+                    is not None
+                ):
+                    return False
+        return True
+    if (
+        next_start == cur
+        and _DIAG_AFTER_STRING_RE.match(text, next_q_at + 1) is not None
+    ):
+        _, next_closed = _diag_list_string_end(
+            text, next_q_at, around, end_cache
+        )
+        if next_closed:
+            if (next_q == '"' or next_run == 0) and _diag_quotes_pair_up(
+                text,
+                next_q_at + 1,
+                next_run + 1 if next_q == '"' else 1 << around.bit_length(),
+                (around & next_run) if next_q == '"' else around,
+                False,
+                pair_memo,
+            ):
+                return False
+            return True
+        return _DIAG_AFTER_PUNCT_STRAY_RE.match(text, next_q_at + 1) is None
+    return True
+
+
+def _diag_adj_empty_glued_end(
+    text: str, pos: int, quote: str, run: int
+) -> tuple[int, bool, int]:
+    """When `pos` (immediately after a closed list chunk) starts adjacent empty
+    same-quote literals (or a matching quote), returns
+    `(glued_pos, is_unquoted_glue, empty_end)` where `glued_pos` is `-1` if no
+    glued continuation follows and `empty_end` is the index after any skipped
+    empty pairs. This is sanitize._adj_empty_glued_end."""
+    n = len(text)
+    cur = pos
+    while True:
+        q_open = _diag_backslashes_end(text, cur)
+        if q_open >= n or text[q_open] != quote or q_open - cur != run:
+            break
+        q_close = _diag_backslashes_end(text, q_open + 1)
+        if q_close < n and text[q_close] == quote and q_close - (q_open + 1) == run:
+            cur = q_close + 1
+            continue
+        if q_open + 1 < n:
+            return q_open + 1, False, cur
+        return -1, False, cur
+    if cur > pos and _DIAG_AFTER_STRING_RE.match(text, cur) is None:
+        return cur, True, cur
+    return -1, False, cur
+
+
+_DIAG_GLUE_DELIM_RE = re.compile(r"[,;\])]")
+# Quotes and spaces between two strings that touch, as far as they go. Each character
+# matches in one way only.
+_DIAG_GLUE_RUN_RE = re.compile(r"(?:[\s'\"\\]|(?<=\\)[rnt])*")
+_DIAG_GLUE_CHAIN_AFTER_RE = re.compile(r"(?:&&|\|\||[|;])")
+_DIAG_GLUE_FLAG_AFTER_RE = re.compile(
+    r"\{?[ \t]*\\*['\"]?--([A-Za-z0-9][A-Za-z0-9_-]{1,63})"
+    r"(?=\\*['\"\s,;\]}):=]|$)"
+)
+_DIAG_GLUE_KEY_PREFIX_RE = re.compile(
+    r"\{?[ \t]*(?:-[ \t]+)?\\*['\"]?([A-Za-z0-9_.-]{1,64})"
+    r"(?:\\*['\"])?[ \t]*[:=]"
+)
+_DIAG_EMBEDDED_SENSITIVE_KEY_RE = re.compile(
+    r"(?:(?:&&|\|\||[,;(&|])[ \t]*|"
+    r"(?:(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![\w.-]))-[ \t]+|[ \t])"
+    r"(?:--([A-Za-z0-9][A-Za-z0-9_-]{1,63})(?:[ \t]*[:=]|(?=\s|$))"
+    r"|\\*(['\"]?)([A-Za-z0-9_.-]{1,64})(?:\\*\2)?[ \t]*[:=])"
+)
+_DIAG_BLANK_RE = re.compile(r"\s*")
+# A stray quote after a string, and the next item of the list, which is a flag.
+_DIAG_STRAY_QUOTE_FLAG_RE = re.compile(
+    r"(['\"])[ \t]*,[ \t]*\\*\1--[A-Za-z0-9]"
+)
+# What comes before a key that _diag_is_kept_key looks for, and that key. Each
+# character of the former matches in one way only.
+_DIAG_KEPT_GAP_RE = re.compile(r"(?:[\s'\"\\,;(&|\])}{]|(?<=\\)[rnt])*")
+_DIAG_KEPT_QUOTE_RE = re.compile(r"\\*['\"]")
+_DIAG_KEPT_KEY_RE = re.compile(
+    r"--([A-Za-z0-9][A-Za-z0-9_-]{1,63})(?:[ \t]*[:=]|(?=[ \t]|\\*['\"]))"
+    r"|(?:-[ \t]+)?([A-Za-z0-9_.-]{1,64})(?:\\*['\"])?[ \t]*[:=]"
+)
+# The marker for the value of that key, or the quote that ends the string with it.
+_DIAG_KEPT_VALUE_RE = re.compile(
+    r"(?:\s|\\+[rnt])*(?:(?:\\*['\"](?:\s|\\+[rnt])*,(?:\s|\\+[rnt])*)?"
+    r"(\\*['\"])?(\[REDACTED\])(?(1)\1)|\\*['\"])"
+)
+# What comes after that marker when nothing else of the string was kept.
+_DIAG_KEPT_KEY_END_RE = re.compile(
+    r"(?:\s|\\+[rnt])*(?:(?:,(?:\s|\\+[rnt])*)*(\\*['\"])"
+    r"|,(?:\s|\\+[rnt])*(?![\w.-]{1,64}[=:])|[)\]}]|--|\Z)"
+)
+# An empty string that is all of the value of a key, as no more text touches it.
+_DIAG_EMPTY_KEY_VALUE_RE = re.compile(
+    r"(\\*)(['\"])\1\2(?=\\*['\"]?(?:[\s;,&|)\]}]|\\+[rnt]|\Z))"
+)
+
+
+def _diag_starts_sensitive_flag_or_key(
+    text: str, pos: int, stop: int | None = None
+) -> bool:
+    """True when ``text[pos:stop]`` begins with a sensitive flag or key."""
+    end = len(text) if stop is None else stop
+    fm = _DIAG_GLUE_FLAG_AFTER_RE.match(text, pos, end)
+    if fm is not None and _diag_is_sensitive_list_flag(fm.group(1)):
+        return True
+    km = _DIAG_GLUE_KEY_PREFIX_RE.match(text, pos, end)
+    return km is not None and _diag_is_sensitive_list_flag(km.group(1))
+
+
+def _diag_embedded_key_has_value(text: str, key_end: int) -> bool:
+    """True when a value may start at `key_end`, right after a sensitive key that
+    _DIAG_EMBEDDED_SENSITIVE_KEY_RE found. A key without one gives way to the key after
+    it, but only to one that _diag_next_embedded_sensitive_key finds too. This is
+    sanitize._embedded_key_has_value."""
+    val = key_end
+    while val < len(text) and text[val] in " \t":
+        val += 1
+    if val >= len(text):
+        return True
+    if text[val] in ";,&|)]}":
+        return False
+    empty = _DIAG_EMPTY_KEY_VALUE_RE.match(text, val)
+    gap = key_end
+    if empty is not None:
+        val = gap = empty.end()
+        while val < len(text) and text[val] in " \t":
+            val += 1
+    is_found = (
+        val > gap
+        and (m := _DIAG_EMBEDDED_SENSITIVE_KEY_RE.match(text, val - 1)) is not None
+        and _diag_is_sensitive_list_flag(m.group(1) or m.group(3))
+    )
+    if empty is None:
+        return not is_found
+    return not is_found and _diag_starts_sensitive_flag_or_key(text, val)
+
+
+def _diag_next_embedded_sensitive_key(
+    text: str, start: int, state: list[int]
+) -> tuple[int, int]:
+    """Returns `(match_start, match_end)` of the first delimited sensitive flag
+    or key assignment at or after `start`, or `(len(text), len(text))`,
+    memoized monotonically in `state`. This is
+    sanitize._next_embedded_sensitive_key."""
+    if state[0] != -1 and state[0] <= start <= state[1]:
+        return state[1], state[2]
+    pos = start
+    stop = len(text)
+    found_start = stop
+    found_end = stop
+    while (m := _DIAG_EMBEDDED_SENSITIVE_KEY_RE.search(text, pos)) is not None:
+        key_name = m.group(1) or m.group(3)
+        if key_name and _diag_is_sensitive_list_flag(key_name):
+            if _diag_embedded_key_has_value(text, m.end()):
+                found_start = m.start()
+                found_end = m.end()
+                break
+        pos = m.start() + 1
+    state[0] = start
+    state[1] = found_start
+    state[2] = found_end
+    return found_start, found_end
+
+
+def _diag_glue_delim_collides(
+    text: str, scan_from: int, scan_end: int, next_key_cache: list[int]
+) -> bool:
+    """True when a delimiter in ``text[scan_from:scan_end]`` introduces a shell
+    chain or sensitive flag/key rather than continuing a glued value. This is
+    sanitize._glue_delim_collides."""
+    emb_start, emb_end = _diag_next_embedded_sensitive_key(
+        text, scan_from, next_key_cache
+    )
+    if emb_start < scan_end and text[emb_end:scan_end].strip():
+        return True
+    stop = len(text)
+    pos = scan_from
+    while (m := _DIAG_GLUE_DELIM_RE.search(text, pos, scan_end)) is not None:
+        d_pos = m.start()
+        if (
+            text[d_pos] == "]"
+            and d_pos >= 9
+            and text[d_pos - 9 : d_pos + 1] == "[REDACTED]"
+        ):
+            pos = d_pos + 1
+            continue
+        p = _DIAG_LINE_GAP_RE.match(text, d_pos + 1).end()
+        if p < stop and _DIAG_GLUE_CHAIN_AFTER_RE.match(text, p) is not None:
+            return True
+        p = _DIAG_GLUE_RUN_RE.match(text, p).end()
+        if p < stop and _diag_starts_sensitive_flag_or_key(text, p):
+            return True
+        pos = max(d_pos + 1, min(p, scan_end))
+    return False
+
+
+def _diag_is_list_string_next(
+    text: str, end: int, first: str, first_run: int
+) -> bool:
+    """True when another string of the same item of the list comes at `end`. This is
+    sanitize._is_list_string_next."""
+    gap_end = _DIAG_LINE_GAP_RE.match(text, end).end()
+    next_q_at = _diag_backslashes_end(text, gap_end)
+    next_q = text[next_q_at : next_q_at + 1]
+    return next_q in ("'", '"') and _diag_fits_list_quote(
+        next_q, next_q_at - gap_end, first, first_run
+    )
+
+
+def _diag_ends_list_item(
+    text: str,
+    end: int,
+    item_end_re: re.Pattern[str],
+    first: str,
+    first_run: int,
+) -> bool:
+    """True when the string that ends at `end`, with a secret key as the last thing
+    in it, ends an item of the list as `item_end_re` tells, or another string of that
+    item comes next. Else the value of the key does. This is
+    sanitize._ends_list_item."""
+    if item_end_re.match(text, end) is not None:
+        return True
+    return _diag_is_list_string_next(text, end, first, first_run)
+
+
+def _diag_before_key_delim(text: str, lo: int, key_at: int) -> int:
+    """Returns where the delimiter and the spaces before the key at `key_at` start,
+    but not before `lo`. This is sanitize._before_key_delim."""
+    while key_at > lo and text[key_at - 1] in " \t,;(&|":
+        key_at -= 1
+    return key_at
+
+
+def _diag_closes_kept_quote(
+    tok: str, opening: str, sq_unit: int = 1
+) -> bool:
+    """True when quote token `tok` closes a string opened by `opening` at
+    single-quote backslash unit `sq_unit`. This is
+    sanitize._closes_kept_quote."""
+    if not opening or not tok or tok[-1] != opening[-1]:
+        return False
+    o_run, bs = len(opening) - 1, len(tok) - 1
+    if opening[-1] == '"':
+        return bs % (2 * (o_run + 1)) == o_run
+    if o_run == 0:
+        return bs % (2 * sq_unit) == 0
+    return bs >= o_run and (bs - o_run) % (4 * o_run) == 0
+
+
+def _diag_is_kept_key(
+    text: str,
+    pos: int,
+    item_end_re: re.Pattern[str],
+    first: str,
+    first_run: int,
+    state: dict[str, Any],
+    opening: str = "",
+    sq_unit: int = 1,
+) -> bool:
+    """Tells whether a secret key comes at `pos`, or after quotes, spaces, and
+    delimiters there, that an earlier pass kept when it cut a string before it (see
+    _diag_list_chunk_state), which it does not if the string that the key ends also ends
+    the item as `item_end_re` tells. `state` keeps the last answer per opening quote, so
+    that a long run of empty strings is read once. `opening` is the quote that opens
+    the string, if more strings after it are of the same value. This is
+    sanitize._is_kept_key."""
+    cached = state.get(opening)
+    if cached is not None and cached[0] <= pos <= cached[1]:
+        return cached[2]
+    gap_key = (sq_unit, first, first_run, item_end_re)
+    gap_memo = state.get("\x00")
+    if (
+        gap_memo is not None
+        and gap_memo[0] <= pos <= gap_memo[1]
+        and gap_memo[2] == gap_key
+        and (pos == gap_memo[0] or text[pos - 1] != "\\")
+    ):
+        gap_end = key_at = gap_memo[1]
+        quote_map: dict[tuple[str, str, int], bool] = gap_memo[3]
+    else:
+        gap_end = key_at = _DIAG_KEPT_GAP_RE.match(text, pos).end()
+        quote_map = {}
+        state["\x00"] = (pos, gap_end, gap_key, quote_map)
+    cur_open = opening
+    alt_open = ""
+    safe_end = gap_end
+    visited_states: list[tuple[str, str, int]] = []
+    for qm in _DIAG_KEPT_QUOTE_RE.finditer(text, pos, gap_end):
+        q_start = qm.start()
+        if safe_end == gap_end:
+            safe_end = q_start
+        st_key = (cur_open, alt_open, q_start)
+        if st_key in quote_map:
+            is_kept = quote_map[st_key]
+            for prev_st in visited_states:
+                quote_map[prev_st] = is_kept
+            state[opening] = (pos, safe_end, is_kept)
+            return is_kept
+        visited_states.append(st_key)
+        tok = qm.group()
+        if not cur_open:
+            cur_open = tok
+            alt_open = ""
+        elif _diag_closes_kept_quote(tok, cur_open, sq_unit):
+            cur_open = ""
+            alt_open = ""
+        elif not alt_open and _diag_fits_list_quote(
+            tok[-1], len(tok) - 1, first, first_run
+        ):
+            alt_open = tok
+    key_end = -1
+    # The value of a key may start with another key (`token=token=v`).
+    for _ in range(4):
+        m = _DIAG_KEPT_KEY_RE.match(text, key_at)
+        if m is None or not _diag_is_sensitive_list_flag(m.group(1) or m.group(2)):
+            break
+        key_end = m.end()
+        key_at = _DIAG_KEPT_GAP_RE.match(text, key_end).end()
+    is_kept = False
+    if key_end != -1 and (m := _DIAG_KEPT_VALUE_RE.match(text, key_end)) is not None:
+        # Its value is a marker, or comes after the quote that ends the string.
+        if m.group(2) is not None:
+            key_end_m = _DIAG_KEPT_KEY_END_RE.match(text, m.end())
+            if key_end_m is not None:
+                is_kept = True
+                # Another string after the one that the quote ends is more of the value.
+                if "," not in m.group():
+                    line_end = len(text)
+                    for nl_ch in ("\r", "\n"):
+                        nl = text.find(nl_ch, m.end(), line_end)
+                        if nl != -1:
+                            line_end = nl
+                    cur_closed = False
+                    alt_next = False
+                    for qm in _DIAG_KEPT_QUOTE_RE.finditer(text, m.end(), line_end):
+                        tok = qm.group()
+                        if cur_open and _diag_closes_kept_quote(tok, cur_open, sq_unit):
+                            cur_closed = True
+                            if (
+                                _DIAG_AFTER_STRING_RE.match(text, qm.end()) is None
+                                or _diag_is_list_string_next(
+                                    text, qm.end(), first, first_run
+                                )
+                            ):
+                                is_kept = False
+                            break
+                        if (
+                            _diag_fits_list_quote(
+                                tok[-1], len(tok) - 1, first, first_run
+                            )
+                            or alt_open
+                            and _diag_closes_kept_quote(tok, alt_open, sq_unit)
+                        ) and (
+                            _DIAG_AFTER_STRING_RE.match(text, qm.end()) is None
+                            or _diag_is_list_string_next(
+                                text, qm.end(), first, first_run
+                            )
+                        ):
+                            alt_next = True
+                            if not cur_open:
+                                is_kept = False
+                                break
+                    if not cur_closed and alt_next:
+                        is_kept = False
+        else:
+            q_end = m.end()
+            q_tok = text[q_end - 1 - _diag_leading_backslashes(text, q_end - 1) : q_end]
+            is_kept = (
+                bool(cur_open)
+                and not alt_open
+                and _diag_closes_kept_quote(q_tok, cur_open, sq_unit)
+                and not _diag_ends_list_item(
+                    text, q_end, item_end_re, first, first_run
+                )
+            )
+    for prev_st in visited_states:
+        quote_map[prev_st] = is_kept
+    state[opening] = (pos, safe_end, is_kept)
+    return is_kept
+
+
+def _diag_next_sensitive_list_flag(
+    text: str, start: int, state: list[int], stop: int | None = None
+) -> int:
+    """Returns the first sensitive `_DIAG_LIST_FLAG_RE` match index in
+    `[start, stop)`, or `stop` (default `len(text)`) if none exists, memoized
+    monotonically in `state`. This is sanitize._next_sensitive_list_flag."""
+    end = len(text) if stop is None else stop
+    if (
+        state[0] != -1
+        and state[0] <= start <= state[1]
+        and (len(state) < 4 or state[3] >= end)
+    ):
+        if state[1] >= end:
+            return end
+        if len(state) >= 4 and state[2] <= end:
+            return state[1]
+    pos = start
+    found = end
+    found_end = end
+    while (m := _DIAG_LIST_FLAG_RE.search(text, pos, end)) is not None:
+        f_q, f_run = m[2], len(m[1])
+        if (
+            f_run in ((0, 1, 3, 7) if f_q == '"' else (0, 1, 2, 4, 8))
+            and _diag_fits_list_quote(m[5], len(m[4]), f_q, f_run)
+            and _diag_is_sensitive_list_flag(m[3])
+        ):
+            found = m.start()
+            found_end = m.end()
+            break
+        next_pos = text.rfind(",", m.end(3), m.start(4))
+        pos = next_pos if next_pos > m.start() else m.end()
+    state[:] = start, found, found_end, end
+    return found
+
+
+def _diag_list_chunk_state(
+    text: str,
+    quote_at: int,
+    quote: str,
+    run: int,
+    unit: int,
+    inner_opened: int,
+    chunk_close_cache: dict[tuple[str | int, ...], tuple[int, ...]],
+    first: str,
+    first_run: int,
+    list_opened: int,
+    around: int,
+    pair_memo: dict[tuple[int, int, int, bool], bool],
+    end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]],
+    next_flag_cache: list[int],
+    next_key_cache: list[int],
+    established: bool = False,
+    after_flag: bool = True,
+) -> tuple[bool, bool, bool, int]:
+    """Returns `(closed, clean, collided, cut_at)` for a quoted continuation
+    chunk at `quote_at`: whether a matching quote closes it before a valid
+    post-string delimiter, whether that close avoids trailing a delimited secret
+    key or quote collision, whether a quote collision occurred, and the
+    truncation index `cut_at` (or `-1` if none) before an embedded sensitive
+    flag or key. `established` tells that a string of the value that is no flag
+    comes before the chunk, and `after_flag` that the first string of the value is
+    a flag. This is sanitize._list_chunk_state."""
+    cache_key = (
+        quote,
+        run,
+        unit,
+        inner_opened,
+        first,
+        first_run,
+        list_opened,
+        around,
+        established,
+        after_flag,
+    )
+    cached = chunk_close_cache.get(cache_key)
+    if cached is not None and cached[0] <= quote_at < cached[1]:
+        return cached[2], cached[3], cached[4], cached[5]
+    end = quote_at + 1
+    closed = True
+    has_delimited_key = False
+    collided = False
+    cut_at = -1
+    unquoted_scan_from = -1
+    quoted_glue_start = -1
+    quoted_scan_from = -1
+    quoted_delim_from = -1
+    first_iter = True
+    empty_prefix_end = quote_at + 1
+    quote_prefix_from = quote_at + 1
+    quote_only_prefix = True
+    glued_key_from = -1
+    glued_empty_key_at = -1
+    glued_empty_opening = ""
+    is_whole_item = False
+    item_end_re = _DIAG_KEY_ITEM_END_RE if after_flag else _DIAG_LIST_CHUNK_ITEM_END_RE
+    # A glued scan of an established value goes on the same way from any string of it
+    # that it comes to, so a scan that starts later takes over the result there.
+    scan_states: list[tuple[str | int, ...]] = []
+    known = None
+    while closed:
+        if established and (unquoted_scan_from != -1 or quoted_scan_from != -1):
+            scan_state = (
+                *cache_key,
+                end,
+                unquoted_scan_from,
+                quoted_scan_from,
+                quoted_delim_from,
+                quoted_glue_start == quoted_scan_from,
+            )
+            known = chunk_close_cache.get(scan_state)
+            if known is not None:
+                break
+            scan_states.append(scan_state)
+        if quote == "'" and run:
+            end, closed = _diag_escaped_quote_end(
+                text, end, run, unit, inner_opened
+            )
+            if not closed:
+                break
+        else:
+            end, closed = _diag_string_end(text, end, unit, inner_opened, False)
+            if not closed:
+                break
+            # Each escaped backslash before the quote leaves it a closing one (`"a\\"`).
+            if _diag_leading_backslashes(text, end - 1) % (2 * unit) != (
+                unit - 1 if quote == '"' else 0
+            ):
+                continue
+        content_end = end - unit if quote == '"' else end - 1 - run
+        if unquoted_scan_from != -1:
+            flag_at = _diag_next_sensitive_list_flag(
+                text, unquoted_scan_from, next_flag_cache
+            )
+            if flag_at < content_end or _diag_glue_delim_collides(
+                text, unquoted_scan_from, content_end, next_key_cache
+            ):
+                collided = True
+                if established and flag_at < content_end:
+                    cut_at = quote_at + 1
+                break
+            unquoted_scan_from = content_end
+        if quoted_scan_from != -1:
+            flag_at = _diag_next_sensitive_list_flag(
+                text, quoted_delim_from, next_flag_cache
+            )
+            if flag_at < content_end or _diag_glue_delim_collides(
+                text, quoted_delim_from, content_end, next_key_cache
+            ):
+                collided = True
+                if established and flag_at < content_end:
+                    cut_at = quote_at + 1
+                elif (
+                    not (established or quote_only_prefix)
+                    and emb_start < content_end
+                    and not _diag_starts_sensitive_flag_or_key(
+                        text, quote_at + 1, content_end
+                    )
+                ):
+                    # What comes before the first key is the value of the flag.
+                    cut_at = emb_start
+                break
+            quoted_delim_from = content_end
+            rb = text.find("]", quoted_scan_from, content_end)
+            while rb != -1:
+                if (
+                    rb > quoted_glue_start
+                    and rb + 1 < content_end
+                    and text[rb + 1] in " \t\r\n,;)]}"
+                    and not (rb >= 9 and text[rb - 9 : rb + 1] == "[REDACTED]")
+                ):
+                    collided = True
+                    break
+                rb = text.find("]", rb + 1, content_end)
+            if collided:
+                break
+            quoted_scan_from = max(quoted_scan_from, content_end - 1)
+        if unquoted_scan_from == -1 and quoted_scan_from == -1:
+            flag_at = _diag_next_sensitive_list_flag(
+                text, quote_at + 1, next_flag_cache
+            )
+            emb_start, emb_end = _diag_next_embedded_sensitive_key(
+                text, quote_at + 1, next_key_cache
+            )
+            hit_at = flag_at if flag_at < content_end else content_end
+            if (
+                established
+                and hit_at < content_end
+                and _diag_ends_list_item(text, end, item_end_re, first, first_run)
+            ):
+                hit_at = content_end
+            # The string before an established value is no flag, so all of the value
+            # is secret, whatever keys it holds.
+            if (
+                not established
+                and emb_start < content_end
+                and text[emb_end:content_end].strip()
+                and not _diag_is_list_string_next(text, end, first, first_run)
+            ):
+                # A key may come before it, at the start of the string.
+                hit_at = min(
+                    hit_at,
+                    quote_at + 1
+                    if _diag_starts_sensitive_flag_or_key(
+                        text, quote_at + 1, content_end
+                    )
+                    else emb_start,
+                )
+                is_whole_item = (
+                    _DIAG_LIST_CHUNK_ITEM_END_RE.match(text, end) is not None
+                    or _diag_continues_list_chunk(
+                        text,
+                        end,
+                        first,
+                        first_run,
+                        list_opened,
+                        around,
+                        pair_memo,
+                        end_cache,
+                    )
+                )
+            elif (
+                not established
+                and (
+                    emb_start < content_end
+                    or _diag_starts_sensitive_flag_or_key(text, quote_at + 1)
+                )
+                and not _diag_continues_list_chunk(
+                    text,
+                    end,
+                    first,
+                    first_run,
+                    list_opened,
+                    around,
+                    pair_memo,
+                    end_cache,
+                )
+            ):
+                hit_at = min(
+                    hit_at,
+                    emb_start if emb_start < content_end else quote_at + 1,
+                )
+            if hit_at < content_end:
+                has_delimited_key = True
+                cut_at = hit_at
+                break
+        key_info = (
+            None
+            if established
+            else _diag_key_before_value(text, quote_at + 1, content_end)
+        )
+        if (
+            key_info is not None
+            and key_info[0] > quote_at + 1
+            and text[key_info[0] - 1] in " \t,;(&|"
+            and _diag_is_sensitive_list_flag(text[key_info[0] : key_info[1]])
+            and not _diag_continues_list_chunk(
+                text,
+                end,
+                first,
+                first_run,
+                list_opened,
+                around,
+                pair_memo,
+                end_cache,
+            )
+        ):
+            has_delimited_key = True
+            if unquoted_scan_from == -1 and quoted_scan_from == -1:
+                flag_at = _diag_next_sensitive_list_flag(
+                    text, quote_at + 1, next_flag_cache
+                )
+                cut_at = min(flag_at, key_info[0] - 1)
+            break
+        glued_at, is_unquoted_glue, empty_end = _diag_adj_empty_glued_end(
+            text, end, quote, run
+        )
+        if first_iter:
+            if content_end == quote_at + 1 and empty_end > end:
+                empty_prefix_end = empty_end
+            first_iter = False
+        if glued_at != -1:
+            if (
+                established
+                and not is_unquoted_glue
+                and content_end > quote_at + 1
+                and unquoted_scan_from == -1
+            ):
+                break
+            if (
+                quote_only_prefix
+                and not established
+                and content_end > quote_prefix_from
+            ):
+                if (
+                    text[quote_prefix_from:content_end].strip("'\"\\ \t")
+                    and _DIAG_GLUE_RUN_RE.fullmatch(
+                        text, quote_prefix_from, content_end
+                    )
+                    is None
+                ):
+                    quote_only_prefix = False
+                quote_prefix_from = content_end
+            if (
+                glued_key_from == -1
+                and (not established or content_end == quote_at + 1)
+                and _diag_starts_sensitive_flag_or_key(text, glued_at)
+            ):
+                if established or quote_only_prefix:
+                    collided = True
+                    glued_empty_key_at = glued_at
+                    glued_empty_opening = "" if is_unquoted_glue else "\\" * run + quote
+                    break
+                glued_key_from = content_end
+            if is_unquoted_glue:
+                if unquoted_scan_from == -1:
+                    unquoted_scan_from = glued_at
+            elif quoted_glue_start == -1:
+                quoted_glue_start = glued_at
+                quoted_scan_from = glued_at
+                quoted_delim_from = glued_at
+            end = glued_at
+            continue
+        if empty_end > end:
+            end = empty_end
+            break
+        if _DIAG_AFTER_STRING_RE.match(text, end) is None and not (
+            quote == "'"
+            and run
+            and (after_q := _diag_backslashes_end(text, end)) < len(text)
+            and text[after_q] == "'"
+            and after_q - end == run
+        ):
+            if (
+                glued_key_from == -1
+                and (not established or content_end == quote_at + 1)
+                and _diag_starts_sensitive_flag_or_key(text, end)
+            ):
+                if content_end == quote_at + 1:
+                    collided = True
+                    glued_empty_key_at = end
+                    break
+                kf = content_end
+                while kf > quote_at + 1 and text[kf - 1] in " \t":
+                    kf -= 1
+                if kf > quote_at + 1 and text[kf - 1] == "-":
+                    dash_at = kf - 1
+                    if dash_at == quote_at + 1 or text[dash_at - 1] in " \t\r\n'\"":
+                        kf = dash_at
+                        while kf > quote_at + 1 and text[kf - 1] in " \t":
+                            kf -= 1
+                        if kf > quote_at + 1 and text[kf - 1] in "\r\n":
+                            kf -= 1
+                    elif (esc_at := _diag_escape_start(text, quote_at + 1, dash_at)) < dash_at:
+                        kf = esc_at
+                    else:
+                        kf = content_end
+                else:
+                    kf = content_end
+                glued_key_from = kf
+            if content_end == quote_at + 1:
+                if unquoted_scan_from == -1:
+                    unquoted_scan_from = end
+                continue
+            if content_end < quote_at + 1 or not (
+                _diag_is_word_char(text, content_end - 1)
+                or established
+                and quote == first
+                and run == first_run
+                and text[content_end - 1] in "=:"
+            ):
+                if unquoted_scan_from != -1 or quoted_scan_from != -1:
+                    continue
+                collided = True
+                break
+            continue
+        break
+    if known is not None:
+        end, closed, collided, has_delimited_key, cut_at, unquoted_scan_from = known
+    limit = end - 1 if closed else end
+    if known is None and cut_at == -1 and not has_delimited_key:
+        # A key whose value is not in the chunk comes from code after a stray quote
+        # (`"x"--token="|v"`), so the chunk ends before that key.
+        if glued_key_from != -1:
+            if (
+                collided
+                or not closed
+                or not _diag_ends_list_item(
+                    text, end, _DIAG_KEY_ITEM_END_RE, first, first_run
+                )
+            ):
+                cut_at = glued_key_from
+        elif glued_empty_key_at != -1:
+            if established:
+                if _diag_is_kept_key(
+                    text,
+                    glued_empty_key_at,
+                    _DIAG_KEY_ITEM_END_RE,
+                    first,
+                    first_run,
+                    {},
+                    glued_empty_opening,
+                    1 << around.bit_length(),
+                ):
+                    cut_at = quote_at + 1
+                else:
+                    # The same holds from each empty string before the key.
+                    limit = glued_empty_key_at - 1
+        elif (
+            closed
+            and _DIAG_AFTER_STRING_RE.match(text, end) is not None
+            and (key_info := _diag_key_before_value(text, quote_at + 1, content_end))
+            is not None
+            and _diag_is_sensitive_list_flag(text[key_info[0] : key_info[1]])
+        ):
+            key_cut_at = _diag_before_key_delim(text, quote_at + 1, key_info[0])
+            if not _diag_ends_list_item(
+                text, end, item_end_re, first, first_run
+            ):
+                cut_at = key_cut_at
+        has_delimited_key = cut_at != -1
+    if (
+        known is None
+        and not closed
+        and quote == "'"
+        and run
+        and unquoted_scan_from != -1
+        and _diag_glue_delim_collides(
+            text, unquoted_scan_from, end, next_key_cache
+        )
+    ):
+        collided = True
+    if (
+        known is None
+        and not closed
+        and not collided
+        and quoted_scan_from != -1
+    ):
+        if quote == "'" and run:
+            if _diag_glue_delim_collides(
+                text, quoted_delim_from, end, next_key_cache
+            ):
+                collided = True
+        else:
+            rb = text.find("]", quoted_scan_from, end)
+            while rb != -1:
+                if (
+                    rb > quoted_glue_start
+                    and rb + 1 < end
+                    and text[rb + 1] in " \t\r\n,;)]}"
+                    and not (rb >= 9 and text[rb - 9 : rb + 1] == "[REDACTED]")
+                ):
+                    collided = True
+                    break
+                rb = text.find("]", rb + 1, end)
+    for scan_state in scan_states:
+        chunk_close_cache[scan_state] = (
+            end,
+            closed,
+            collided,
+            has_delimited_key,
+            cut_at,
+            unquoted_scan_from,
+        )
+    if not (has_delimited_key or collided):
+        # A string that no quote closes ends with its line or the string around it, so
+        # a key after `end` is not in it.
+        scan_end = max(end, quote_at + 1)
+        red_at = (
+            -1
+            if established
+            else text.find("[REDACTED]", quote_at + 1, scan_end)
+        )
+        while red_at != -1:
+            key_info = _diag_key_before_value(text, quote_at + 1, red_at)
+            if (
+                key_info is not None
+                and text[key_info[0] - 1] in " \t,;(&|'\"["
+                and _diag_is_sensitive_list_flag(text[key_info[0] : key_info[1]])
+            ):
+                has_delimited_key = True
+                if not closed:
+                    limit = key_info[0]
+                if unquoted_scan_from == -1 and quoted_scan_from == -1:
+                    k_pos = key_info[0]
+                    if k_pos >= quote_at + 3 and text[k_pos - 2 : k_pos] == "--":
+                        k_pos -= 2
+                    flag_at = _diag_next_sensitive_list_flag(
+                        text, quote_at + 1, next_flag_cache
+                    )
+                    emb_start, _ = _diag_next_embedded_sensitive_key(
+                        text, quote_at + 1, next_key_cache
+                    )
+                    hit = min(flag_at, emb_start, k_pos)
+                    if hit >= quote_at + 1:
+                        cut_at = hit
+                break
+            red_at = text.find("[REDACTED]", red_at + 10, scan_end)
+        if not has_delimited_key and (closed or unquoted_scan_from == -1):
+            flag_at = _diag_next_sensitive_list_flag(
+                text, quote_at + 1, next_flag_cache
+            )
+            bisected_flag = (
+                flag_at < scan_end
+                and len(next_flag_cache) >= 4
+                and next_flag_cache[1] == flag_at
+                and next_flag_cache[2] > scan_end
+            )
+            hit_at = flag_at
+            if (
+                not (closed or established)
+                and unquoted_scan_from == -1
+                and quoted_scan_from == -1
+            ):
+                emb_start, emb_end = _diag_next_embedded_sensitive_key(
+                    text, quote_at + 1, next_key_cache
+                )
+                if emb_start < scan_end and text[emb_end:scan_end].strip():
+                    hit_at = min(hit_at, emb_start)
+                if _diag_starts_sensitive_flag_or_key(
+                    text, quote_at + 1, scan_end
+                ):
+                    hit_at = quote_at + 1
+            if hit_at < scan_end and (
+                bisected_flag
+                or not (
+                    established
+                    and closed
+                    and _diag_ends_list_item(text, end, item_end_re, first, first_run)
+                )
+            ):
+                has_delimited_key = True
+                if bisected_flag or (unquoted_scan_from == -1 and quoted_scan_from == -1):
+                    cut_at = flag_at if bisected_flag else hit_at
+                limit = min(limit, hit_at)
+    if unquoted_scan_from != -1 or quoted_scan_from != -1:
+        limit = min(limit, empty_prefix_end)
+    if cut_at != -1:
+        limit = min(limit, quote_at + 1)
+        if (
+            not established
+            and not is_whole_item
+            and text[quote_at + 1 : quote_at + 2] in (" ", "\t")
+        ):
+            # The quote may be a stray one, and what follows it no value of the flag
+            # (`'-p'' tool --token='v'`).
+            cut_at = quote_at + 1
+    clean = not (has_delimited_key or collided)
+    chunk_close_cache[cache_key] = (
+        quote_at,
+        limit,
+        closed,
+        clean,
+        collided,
+        cut_at,
+    )
+    return closed, clean, collided, cut_at
+
+
+def _diag_cut_list_value(
+    text: str,
+    found: list[tuple[int, int]],
+    first_span: int,
+    key_at: int,
+) -> None:
+    """Takes what comes from `key_at` on out of the spans in `found` of a value, of
+    which the first is that of a flag, keeping any range that holds a sensitive list
+    flag so the outer scan never moves backward. This is sanitize._cut_list_value."""
+    popped: list[tuple[int, int]] = []
+    while len(found) > first_span and found[-1][1] > key_at:
+        popped.append(found.pop())
+    if not popped:
+        return
+    limit = popped[0][1]
+    cut = popped.pop()
+    prefix_end = key_at
+    while prefix_end > cut[0] and text[prefix_end - 1] in " \t\\'\"":
+        prefix_end -= 1
+    if prefix_end > cut[0]:
+        found.append((cut[0], prefix_end))
+    elif len(found) == first_span + 1:
+        # Nothing but the flag is left.
+        found.pop()
+    flag_at = _diag_next_sensitive_list_flag(
+        text, max(cut[0], key_at), [-1, -1], limit
+    )
+    if flag_at < cut[1]:
+        found.append((flag_at, cut[1]))
+        found.extend(reversed(popped))
+    elif flag_at < limit:
+        for span in reversed(popped):
+            if span[1] > flag_at:
+                found.append(span)
+
+
 def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
     """Returns where the values start and end that come after a secret flag in the repr
     or the JSON of a list, or in a call (`['--password', 'v']`).
@@ -3326,59 +4718,640 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
     found: list[tuple[int, int]] = []
     levels = [0, 0]
     memo: dict[Any, Any] = {}
+    pair_memo: dict[tuple[int, int, int, bool], bool] = {}
     end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]] = {}
+    chunk_close_cache: dict[tuple[str | int, ...], tuple[int, ...]] = {}
+    empty_cache: dict[tuple[str, int], tuple[int, int, bool]] = {}
+    esc_empty_cache: dict[int, tuple[int, int, bool]] = {}
+    cont_cache: dict[int, tuple[int, int, bool]] = {}
+    next_flag_cache = [-1, -1]
+    next_key_cache = [-1, -1, -1]
+    kept_key_cache: dict[str, Any] = {}
     pos = 0
     while (m := _DIAG_LIST_FLAG_RE.search(text, pos)) is not None:
         # The next item may be a flag too.
         pos = text.rfind(",", m.end(3), m.start(4))
         first, first_run, quote_at = m[2], len(m[1]), m.end() - 1
-        if first_run not in (
-            (0, 1, 3, 7) if first == '"' else (0, 1, 2, 4, 8)
-        ) or not _diag_fits_list_quote(m[5], len(m[4]), first, first_run):
+        if (
+            first_run not in ((0, 1, 3, 7) if first == '"' else (0, 1, 2, 4, 8))
+            or not _diag_fits_list_quote(m[5], len(m[4]), first, first_run)
+            or not _diag_is_sensitive_list_flag(m[3])
+        ):
             continue
         # A quote in an item before the flag opens no string of JSON
         # (`['"', '--password'`).
         opened = around = _diag_open_levels(text, levels, m.start(4))
         for unit in (1, 2, 4, 8):
-            if opened & unit and not _diag_starts_json_string(
-                text, m.start(4), unit, memo
-            ):
-                around &= ~unit
+            if opened & unit:
+                if _diag_unquoted_dq_open_at(text, m.start(4), unit, memo) == -1:
+                    opened &= ~unit
+                    around &= ~unit
+                elif not _diag_starts_json_string(text, m.start(4), unit, memo):
+                    around &= ~unit
         first_chunk = True
+        flag_first = False
+        after_flag = False
+        is_plain = False
+        is_redacted_before = False
+        kept_key_cache.clear()
+        pending_flag: tuple[int, int] | None = None
+        first_span = len(found)
         while True:
             start = quote_at + 1
             run = _diag_leading_backslashes(text, quote_at)
             end, closed = _diag_list_string_end(text, quote_at, around, end_cache)
             val_end = end - 1 - run if closed else end
-            if first_chunk and (
-                text.startswith("--", start, val_end)
-                or (
+            is_marker = val_end - start == 10 and text.startswith(
+                "[REDACTED]", start
+            )
+            is_blank = _DIAG_BLANK_RE.match(text, start, val_end).end() == val_end
+            if first_chunk:
+                flag_first = text.startswith("--", start, val_end) or (
                     val_end - start == 2
-                    and _DIAG_SHORT_FLAG_RE.match(text, start, val_end) is not None
+                    and _DIAG_SHORT_FLAG_RE.match(text, start, val_end)
+                    is not None
                 )
-            ):
-                break
-            first_chunk = False
-            if val_end > start and _DIAG_MARKER_RE.fullmatch(text, start, val_end) is None:
-                found.append((start, val_end))
-            pos = end
-            start = _DIAG_LINE_GAP_RE.match(text, end).end()
-            quote_at = _diag_backslashes_end(text, start)
-            if (
-                not closed
-                or text[quote_at : quote_at + 1] not in ("'", '"')
-                or not _diag_fits_list_quote(
-                    text[quote_at], quote_at - start, first, first_run
+                after_flag = flag_first
+                # A marker may stand for a flag that an earlier pass masked.
+                is_plain = not (flag_first or is_marker)
+                first_chunk = False
+            elif val_end > start:
+                flag_first = False
+            if pending_flag is not None and not is_blank:
+                p_start, p_end = pending_flag
+                if _DIAG_MARKER_RE.fullmatch(text, p_start, p_end) is None:
+                    found.append((p_start, p_end))
+                pending_flag = None
+            is_flag_first = flag_first
+            if not is_blank:
+                is_redacted_before = is_marker
+                is_plain = is_plain or not (after_flag or is_marker)
+            if not closed:
+                has_continuation = False
+            else:
+                cached_cont = cont_cache.get(end)
+                if cached_cont is None:
+                    next_start = _DIAG_LINE_GAP_RE.match(text, end).end()
+                    next_quote_at = _diag_backslashes_end(text, next_start)
+                    raw_ends_json = (
+                        text[next_quote_at : next_quote_at + 1] == '"'
+                        and _diag_match_json_string_end(text, next_quote_at)
+                        is not None
+                    )
+                    cached_cont = (next_start, next_quote_at, raw_ends_json)
+                    cont_cache[end] = cached_cont
+                next_start, next_quote_at, raw_ends_json = cached_cont
+                next_run = next_quote_at - next_start
+                next_q = text[next_quote_at : next_quote_at + 1]
+                same_dq = first == '"' and next_q == '"' and next_run == first_run
+                ends_json = raw_ends_json and not (same_dq and next_start > end)
+                # Where an earlier pass cut the next string. That pass put a marker
+                # before the key there if it masked text of that string.
+                earlier_cut_at = -1
+                if (
+                    is_redacted_before
+                    and not is_flag_first
+                    and next_q in ("'", '"')
+                ):
+                    has_marker = text.startswith("[REDACTED]", next_quote_at + 1)
+                    cut_at = next_quote_at + (11 if has_marker else 1)
+                    if _diag_is_kept_key(
+                        text,
+                        cut_at,
+                        _DIAG_LIST_CHUNK_ITEM_END_RE,
+                        first,
+                        first_run,
+                        kept_key_cache,
+                        text[next_start : next_quote_at + 1],
+                        1 << around.bit_length(),
+                    ):
+                        earlier_cut_at = cut_at
+                is_stray_quote = False
+                check_unclosed = False
+                chunk_closed = False
+                chunk_collided = False
+                chunk_cut_at = -1
+                adj_empty_cont = (
+                    next_start == end
+                    and next_q in ("'", '"')
+                    and _diag_is_adj_empty_continuation(
+                        text, next_quote_at, next_q, next_run, empty_cache
+                    )
                 )
-                or text[quote_at] == '"'
-                and (
-                    opened & (quote_at - start + 1)
-                    and not _diag_is_word_char(text, quote_at + 1)
+                # All of a value that starts with no flag is secret, whatever keys,
+                # quotes, and backslashes it holds. Only a quote that may close a string
+                # around the list may end it.
+                is_secret = (
+                    is_plain
+                    and not raw_ends_json
+                    and _DIAG_STRAY_QUOTE_FLAG_RE.match(text, next_quote_at) is None
+                    and not (
+                        next_q == '"'
+                        and opened & (next_run + 1)
+                        and not _diag_is_word_char(text, next_quote_at + 1)
+                    )
+                )
+                if is_secret and next_q in ("'", '"'):
+                    next_end, _ = _diag_list_string_end(
+                        text, next_quote_at, around, end_cache
+                    )
+                    flag_at = _diag_next_sensitive_list_flag(
+                        text, next_quote_at + 1, next_flag_cache
+                    )
+                    # No string holds another item of the list with its own kind of quote,
+                    # nor bisects a nested sensitive list flag before its value begins.
+                    is_secret = flag_at >= next_end or (
+                        not text.startswith(
+                            "\\" * next_run + next_q,
+                            _DIAG_LINE_GAP_RE.match(text, flag_at + 1).end(),
+                        )
+                        and not (
+                            len(next_flag_cache) >= 4
+                            and next_flag_cache[1] == flag_at
+                            and next_flag_cache[2] > next_end
+                        )
+                    )
+                if is_secret:
+                    pass
+                elif not ends_json and not adj_empty_cont:
+                    if next_q == '"' and (opened & (next_run + 1)):
+                        if not _diag_is_word_char(text, next_quote_at + 1):
+                            if not same_dq:
+                                is_stray_quote = True
+                            elif _diag_quotes_pair_up(
+                                text,
+                                next_quote_at + 1,
+                                next_run + 1,
+                                around & next_run,
+                                False,
+                                pair_memo,
+                            ):
+                                is_stray_quote = True
+                            elif (
+                                _DIAG_AFTER_STRING_RE.match(text, next_quote_at + 1)
+                                is not None
+                            ):
+                                chunk_closed, chunk_clean, _, chunk_cut_at = (
+                                    _diag_list_chunk_state(
+                                        text,
+                                        next_quote_at,
+                                        '"',
+                                        next_run,
+                                        next_run + 1,
+                                        around & next_run,
+                                        chunk_close_cache,
+                                        first,
+                                        first_run,
+                                        opened,
+                                        around,
+                                        pair_memo,
+                                        end_cache,
+                                        next_flag_cache,
+                                        next_key_cache,
+                                        not is_flag_first,
+                                        after_flag,
+                                    )
+                                )
+                                is_stray_quote = not chunk_clean or (
+                                    not chunk_closed
+                                    and _DIAG_AFTER_PUNCT_STRAY_RE.match(
+                                        text, next_quote_at + 1
+                                    )
+                                    is not None
+                                )
+                    elif (
+                        next_q in ("'", '"')
+                        and (next_start == end or raw_ends_json)
+                        and (
+                            _DIAG_AFTER_STRING_RE.match(text, next_quote_at + 1)
+                            is not None
+                            or (
+                                next_q == "'"
+                                and next_run > 0
+                                and (
+                                    after_em := _diag_backslashes_end(
+                                        text, next_quote_at + 1
+                                    )
+                                )
+                                < len(text)
+                                and text[after_em] == "'"
+                                and after_em - (next_quote_at + 1) == next_run
+                            )
+                        )
+                    ):
+                        q_opened = (around & next_run) if next_q == '"' else around
+                        q_unit = (
+                            next_run + 1
+                            if next_q == '"'
+                            else 1 << around.bit_length()
+                        )
+                        chunk_closed, chunk_clean, chunk_collided, chunk_cut_at = (
+                            _diag_list_chunk_state(
+                                text,
+                                next_quote_at,
+                                next_q,
+                                next_run,
+                                q_unit,
+                                q_opened,
+                                chunk_close_cache,
+                                first,
+                                first_run,
+                                opened,
+                                around,
+                                pair_memo,
+                                end_cache,
+                                next_flag_cache,
+                                next_key_cache,
+                                not is_flag_first,
+                                after_flag,
+                            )
+                        )
+                        is_empty_next = (
+                            (
+                                after_em := _diag_backslashes_end(
+                                    text, next_quote_at + 1
+                                )
+                            )
+                            < len(text)
+                            and text[after_em] == next_q
+                            and after_em - (next_quote_at + 1) == next_run
+                        )
+                        punct_stray = (
+                            _DIAG_AFTER_PUNCT_STRAY_RE.match(
+                                text, next_quote_at + 1
+                            )
+                            is not None
+                        )
+                        closed_punct_stray = (
+                            punct_stray
+                            and text[next_quote_at + 1 : next_quote_at + 2]
+                            not in " \t"
+                        )
+                        esc_empty_stray = False
+                        if (
+                            is_flag_first
+                            and is_empty_next
+                            and next_q == "'"
+                            and next_run > 0
+                        ):
+                            em_start = after_em + 1
+                            em_cached = esc_empty_cache.get(next_run)
+                            if (
+                                em_cached is not None
+                                and em_cached[0] <= em_start <= em_cached[1]
+                                and (em_start - em_cached[0]) % (2 * (next_run + 1))
+                                == 0
+                            ):
+                                esc_empty_stray = em_cached[2]
+                            else:
+                                em_cur = em_start
+                                n_text = len(text)
+                                while True:
+                                    em_o = _diag_backslashes_end(text, em_cur)
+                                    if (
+                                        em_o >= n_text
+                                        or text[em_o] != "'"
+                                        or em_o - em_cur != next_run
+                                    ):
+                                        break
+                                    em_c = _diag_backslashes_end(text, em_o + 1)
+                                    if (
+                                        em_c >= n_text
+                                        or text[em_c] != "'"
+                                        or em_c - (em_o + 1) != next_run
+                                    ):
+                                        break
+                                    em_cur = em_c + 1
+                                esc_empty_stray = (
+                                    _DIAG_AFTER_PUNCT_STRAY_RE.match(text, em_cur)
+                                    is not None
+                                )
+                                esc_empty_cache[next_run] = (
+                                    em_start,
+                                    em_cur,
+                                    esc_empty_stray,
+                                )
+                        if chunk_closed and (
+                            (is_flag_first and not chunk_clean)
+                            or (
+                                (
+                                    (
+                                        closed_punct_stray
+                                        and (
+                                            after_flag
+                                            or _DIAG_STRAY_QUOTE_FLAG_RE.match(
+                                                text, next_quote_at
+                                            )
+                                            is not None
+                                        )
+                                    )
+                                    or raw_ends_json
+                                )
+                                and chunk_collided
+                            )
+                            or esc_empty_stray
+                            or (
+                                is_flag_first
+                                and (next_q == '"' or next_run == 0)
+                                and _diag_quotes_pair_up(
+                                    text,
+                                    next_quote_at + 1,
+                                    q_unit,
+                                    q_opened,
+                                    False,
+                                    pair_memo,
+                                )
+                                and (
+                                    not is_empty_next
+                                    or _DIAG_AFTER_PUNCT_STRAY_RE.match(
+                                        text, after_em + 1
+                                    )
+                                    is not None
+                                )
+                            )
+                        ):
+                            is_stray_quote = True
+                        elif not chunk_closed and is_flag_first and not is_empty_next:
+                            is_stray_quote = True
+                        elif (
+                            not chunk_closed
+                            and is_flag_first
+                            and next_start > end
+                        ):
+                            check_unclosed = True
+                    elif is_flag_first and next_q in ("'", '"'):
+                        q_opened = (around & next_run) if next_q == '"' else around
+                        q_unit = (
+                            next_run + 1
+                            if next_q == '"'
+                            else 1 << around.bit_length()
+                        )
+                        chunk_closed, chunk_clean, _, chunk_cut_at = (
+                            _diag_list_chunk_state(
+                                text,
+                                next_quote_at,
+                                next_q,
+                                next_run,
+                                q_unit,
+                                q_opened,
+                                chunk_close_cache,
+                                first,
+                                first_run,
+                                opened,
+                                around,
+                                pair_memo,
+                                end_cache,
+                                next_flag_cache,
+                                next_key_cache,
+                            )
+                        )
+                        if not chunk_clean or (
+                            _DIAG_AFTER_PUNCT_STRAY_RE.match(
+                                text, next_quote_at + 1
+                            )
+                            is not None
+                            and (
+                                not chunk_closed
+                                or (
+                                    (next_q == '"' or next_run == 0)
+                                    and _diag_quotes_pair_up(
+                                        text,
+                                        next_quote_at + 1,
+                                        q_unit,
+                                        q_opened,
+                                        False,
+                                        pair_memo,
+                                    )
+                                )
+                            )
+                        ):
+                            is_stray_quote = True
+                        elif not chunk_closed and next_start > end:
+                            check_unclosed = True
+                    elif next_q in ("'", '"') and _diag_fits_list_quote(
+                        next_q, next_run, first, first_run
+                    ):
+                        q_opened = (
+                            (around & next_run) if next_q == '"' else around
+                        )
+                        q_unit = (
+                            next_run + 1
+                            if next_q == '"'
+                            else 1 << around.bit_length()
+                        )
+                        chunk_closed, _, chunk_collided, chunk_cut_at = (
+                            _diag_list_chunk_state(
+                                text,
+                                next_quote_at,
+                                next_q,
+                                next_run,
+                                q_unit,
+                                q_opened,
+                                chunk_close_cache,
+                                first,
+                                first_run,
+                                opened,
+                                around,
+                                pair_memo,
+                                end_cache,
+                                next_flag_cache,
+                                next_key_cache,
+                                True,
+                                after_flag,
+                            )
+                        )
+                        if chunk_cut_at != -1:
+                            is_stray_quote = True
+                    if check_unclosed:
+                        # What comes after its line or the string of JSON around it is not
+                        # in it.
+                        next_end, _ = _diag_list_string_end(
+                            text, next_quote_at, around, end_cache
+                        )
+                        is_stray_quote = _diag_next_sensitive_list_flag(
+                            text, next_quote_at + 1, next_flag_cache
+                        ) < next_end or _diag_glue_delim_collides(
+                            text, next_quote_at + 1, next_end, next_key_cache
+                        )
+                elif not ends_json and next_q in ("'", '"'):
+                    q_opened = (around & next_run) if next_q == '"' else around
+                    q_unit = (
+                        next_run + 1
+                        if next_q == '"'
+                        else 1 << around.bit_length()
+                    )
+                    _, chunk_clean, _, chunk_cut_at = _diag_list_chunk_state(
+                        text,
+                        next_quote_at,
+                        next_q,
+                        next_run,
+                        q_unit,
+                        q_opened,
+                        chunk_close_cache,
+                        first,
+                        first_run,
+                        opened,
+                        around,
+                        pair_memo,
+                        end_cache,
+                        next_flag_cache,
+                        next_key_cache,
+                        not is_flag_first,
+                        after_flag,
+                    )
+                    if is_flag_first and not chunk_clean:
+                        is_stray_quote = True
+                if earlier_cut_at != -1 and not is_plain:
+                    chunk_cut_at = earlier_cut_at
+                if (
+                    chunk_cut_at != -1
+                    and not ends_json
+                    and _diag_fits_list_quote(
+                        next_q, next_run, first, first_run
+                    )
+                ):
+                    prefix_start = next_quote_at + 1
+                    prefix_end = chunk_cut_at
+                    while prefix_end > prefix_start:
+                        ch = text[prefix_end - 1]
+                        if ch in " \t":
+                            prefix_end -= 1
+                            continue
+                        if ch != first and ch != next_q:
+                            break
+                        bs = _diag_leading_backslashes(text, prefix_end - 1)
+                        if (
+                            prefix_end - (1 + first_run) >= prefix_start
+                            and ch == first
+                            and (
+                                bs % (2 * (first_run + 1)) == first_run
+                                if first == '"'
+                                else (
+                                    bs % 2 == 0
+                                    if first_run == 0
+                                    else bs >= first_run
+                                    and (bs - first_run) % (4 * first_run) == 0
+                                )
+                            )
+                        ):
+                            prefix_end -= 1 + first_run
+                        elif (
+                            prefix_end - (1 + next_run) >= prefix_start
+                            and ch == next_q
+                            and (
+                                bs % (2 * (next_run + 1)) == next_run
+                                if next_q == '"'
+                                else (
+                                    bs % 2 == 0
+                                    if next_run == 0
+                                    else bs >= next_run
+                                    and (bs - next_run) % (4 * next_run) == 0
+                                )
+                            )
+                        ):
+                            prefix_end -= 1 + next_run
+                        else:
+                            break
+                    if text[prefix_start:prefix_end].strip():
+                        if pending_flag is not None:
+                            p_start, p_end = pending_flag
+                            if (
+                                _DIAG_MARKER_RE.fullmatch(text, p_start, p_end)
+                                is None
+                            ):
+                                found.append((p_start, p_end))
+                        if (
+                            val_end > start
+                            and _DIAG_MARKER_RE.fullmatch(text, start, val_end)
+                            is None
+                        ):
+                            found.append((start, val_end))
+                        if (
+                            _DIAG_MARKER_RE.fullmatch(
+                                text, prefix_start, prefix_end
+                            )
+                            is None
+                        ):
+                            found.append((prefix_start, prefix_end))
+                        pos = chunk_cut_at
+                        break
+                    is_stray_quote = True
+                has_continuation = (
+                    next_q in ("'", '"')
+                    and _diag_fits_list_quote(next_q, next_run, first, first_run)
                     # Quotes before the list may hide that a string of JSON is open here.
-                    or _DIAG_JSON_STRING_END_RE.match(text, quote_at) is not None
+                    and not (ends_json or is_stray_quote)
                 )
-            ):
+            if is_flag_first and not has_continuation:
                 break
+            if is_flag_first and text[quote_at] not in text[start:val_end]:
+                if pending_flag is None and val_end > start:
+                    pending_flag = (start, val_end)
+            else:
+                flag_first = False
+                bisected_at = -1
+                if val_end > start:
+                    f_at = _diag_next_sensitive_list_flag(
+                        text, start, next_flag_cache
+                    )
+                    if (
+                        f_at < val_end
+                        and len(next_flag_cache) >= 4
+                        and next_flag_cache[1] == f_at
+                        and next_flag_cache[2] > val_end
+                    ):
+                        bisected_at = f_at
+                        val_end = f_at
+                        has_continuation = False
+                if (
+                    val_end > start
+                    and (is_plain or not is_blank)
+                    and _DIAG_MARKER_RE.fullmatch(text, start, val_end) is None
+                ):
+                    found.append((start, val_end))
+                if bisected_at != -1:
+                    pos = bisected_at
+                elif not closed:
+                    sep = end
+                    while sep > start and text[sep - 1] in " \t\r":
+                        sep -= 1
+                    pos = sep - 1 if sep > start and text[sep - 1] == "," else end
+                else:
+                    pos = end
+            if not has_continuation:
+                if after_flag:
+                    key_at, _ = _diag_next_embedded_sensitive_key(
+                        text, m.end(), next_key_cache
+                    )
+                    item_end_re = _DIAG_LIST_CHUNK_ITEM_END_RE
+                    key_info = _diag_key_before_value(
+                        text,
+                        start,
+                        val_end - _diag_leading_backslashes(text, val_end),
+                    )
+                    if key_info is not None and _diag_is_sensitive_list_flag(
+                        text[key_info[0] : key_info[1]]
+                    ):
+                        # The value of a key at the end may come after the string.
+                        item_end_re = _DIAG_KEY_ITEM_END_RE
+                        is_flag_key = text.endswith("--", start, key_info[0])
+                        key_at = min(key_at, key_info[0] - 2 * is_flag_key)
+                    if key_at < end and not (
+                        closed
+                        and (
+                            item_end_re.match(text, end) is not None
+                            or raw_ends_json
+                            and opened & (next_run + 1)
+                            or _DIAG_STRAY_QUOTE_FLAG_RE.match(text, next_quote_at)
+                            is not None
+                        )
+                    ):
+                        # The value does not end with its item, so text after it may be
+                        # the value of a key in it. Leave all from that key on to what
+                        # redacts such keys.
+                        _diag_cut_list_value(text, found, first_span, key_at)
+                break
+            quote_at = next_quote_at
     return found
 
 
@@ -3529,7 +5502,10 @@ def redact_diagnostic(
         cleaned = _apply_diag_patterns(
             _DIAG_CONTROL_RE.sub("", cleaned), sanitize_mod is not None
         )
+    had_line_break = any(c in cleaned for c in ("\n", "\r", "\u2028", "\u2029"))
     cleaned = " ".join(cleaned.split())
+    if had_line_break and sanitize_mod is None:
+        cleaned = _apply_diag_patterns(cleaned, False)
     if max_chars > 0 and len(cleaned) > max_chars:
         cut = max(0, max_chars - 3)
         open_bracket = cleaned.rfind("[REDACTED", 0, cut)

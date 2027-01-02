@@ -608,6 +608,23 @@ def _name_parts(name: str) -> list[str]:
   return [p for p in _NON_ALNUM_RE.split(s) if p]
 
 
+def _is_sensitive_parts(parts: list[str]) -> bool:
+  norm = "_".join(parts)
+  if norm in _SENSITIVE_WORDS:
+    return True
+  if any(norm.endswith(ending) for ending in _SENSITIVE_ENDINGS):
+    return True
+  if any(sub in norm for sub in _SENSITIVE_SUBSTRINGS):
+    return True
+  for part in parts:
+    bare = part.rstrip("0123456789")
+    if bare in _SENSITIVE_WORDS or (
+        bare.endswith("s") and bare[:-1] in _SENSITIVE_WORDS
+    ):
+      return True
+  return False
+
+
 def is_sensitive_key(name: str) -> bool:
   """Returns True if a dict/env/flag key name indicates credential material."""
   cached = _SENSITIVE_KEY_CACHE.get(name)
@@ -624,23 +641,14 @@ def is_sensitive_key(name: str) -> bool:
       res = False
     else:
       norm = "_".join(parts)
-      if norm in SAFE_TELEMETRY_KEYS:
+      plain_parts = [p for p in _NON_ALNUM_RE.split(low) if p]
+      plain_norm = "_".join(plain_parts)
+      if norm in SAFE_TELEMETRY_KEYS or plain_norm in SAFE_TELEMETRY_KEYS:
         res = False
-      elif norm in _SENSITIVE_WORDS:
-        res = True
-      elif any(norm.endswith(ending) for ending in _SENSITIVE_ENDINGS):
-        res = True
-      elif any(sub in norm for sub in _SENSITIVE_SUBSTRINGS):
-        res = True
       else:
-        res = False
-        for part in parts:
-          bare = part.rstrip("0123456789")
-          if bare in _SENSITIVE_WORDS or (
-              bare.endswith("s") and bare[:-1] in _SENSITIVE_WORDS
-          ):
-            res = True
-            break
+        res = _is_sensitive_parts(parts) or (
+            plain_parts != parts and _is_sensitive_parts(plain_parts)
+        )
   if len(name) <= 128:
     if len(_SENSITIVE_KEY_CACHE) >= 4096:
       _SENSITIVE_KEY_CACHE.clear()
@@ -1172,9 +1180,9 @@ def _sensitive_env_val_end_at_eq(
     val_start += 1
   if val_start >= target:
     return -1
+  is_flag = key_start >= 2 and text[key_start - 2 : key_start] == "--"
   if (
-      key_start >= 2
-      and text[key_start - 2 : key_start] == "--"
+      is_flag
       and val_start > eq + 1
       and text.startswith("--", val_start)
   ):
@@ -1191,6 +1199,7 @@ def _sensitive_env_val_end_at_eq(
       quote_cursor=env_quote_cursor,
       quote_find_cache=env_quote_find_cache,
       pair_memo=env_pair_memo,
+      later_chars=_FLAG_STOP_CHARS if is_flag else None,
   )
   if val_end <= val_start or val_end > target:
     return -1
@@ -17170,7 +17179,7 @@ def _outer_quote_in_value(
         and "\\" * level + '"' in stack
         and (
             _is_mapping_outer_closer(text, q, stop, '"')
-            or _JSON_STRING_END_RE.match(text, q, stop) is not None
+            or _match_json_string_end(text, q, stop) is not None
         )
         and not (
             _follows_secret_key(text, val_start, q - _leading_backslashes(text, q))
@@ -18028,7 +18037,12 @@ def _is_safe_telemetry_key(name: str) -> bool:
   if cached is not None:
     return cached
   parts = _name_parts(name)
-  res = bool(parts) and "_".join(parts) in SAFE_TELEMETRY_KEYS
+  if not parts:
+    res = False
+  else:
+    low = name.strip().lower()
+    plain_norm = "_".join(p for p in _NON_ALNUM_RE.split(low) if p)
+    res = "_".join(parts) in SAFE_TELEMETRY_KEYS or plain_norm in SAFE_TELEMETRY_KEYS
   if len(name) <= 128:
     if len(_SAFE_TELEMETRY_KEY_CACHE) >= 4096:
       _SAFE_TELEMETRY_KEY_CACHE.clear()
@@ -18409,9 +18423,14 @@ def _string_end(
 # of JSON around the code turn one backslash into, so a double quote in the code has
 # one backslash less.
 _EMPTY_STRINGS_RE = {
+    unit: re.compile(rf"(?:{quote}{quote})+(?={quote}{quote})")
+    for unit, quote in ((1, '"'), (2, r'\\"'), (4, r'\\{3}"'), (8, r'\\{7}"'))
+}
+_EMPTY_ANY_STRINGS_RE = {
     unit: re.compile(rf"(?:''|{quote}{quote})+(?=''|{quote}{quote})")
     for unit, quote in ((1, '"'), (2, r'\\"'), (4, r'\\{3}"'), (8, r'\\{7}"'))
 }
+_EMPTY_SQ_STRINGS_RE = re.compile(r"(?:'')+(?='')")
 
 
 def _last_empty_string(text: str, pos: int, opened: int, stop: int) -> int:
@@ -18419,7 +18438,9 @@ def _last_empty_string(text: str, pos: int, opened: int, stop: int) -> int:
   ``pos``. A long run of them is so read once. ``opened`` tells which strings are open
   around the code (see _open_dq_levels). This is bigquery_rest._diag_last_empty_string.
   """
-  run = _EMPTY_STRINGS_RE.get(1 << opened.bit_length())
+  run = _EMPTY_ANY_STRINGS_RE.get(1 << opened.bit_length())
+  if run is None and pos < stop and text[pos] == "'":
+    run = _EMPTY_SQ_STRINGS_RE
   m = None if run is None else run.match(text, pos, stop)
   return pos if m is None else m.end()
 
@@ -18453,6 +18474,11 @@ def _quotes_pair_up(
     ):
       last = _last_empty_string(text, pos, opened, stop)
       if last > pos:
+        step_pos = pos
+        while step_pos < last:
+          step_pos += 2 if text[step_pos] == "'" else 2 * unit
+          if step_pos < last:
+            path.append((step_pos, unit, opened, raw))
         pos = last
         continue
     start = _next_string(text, pos, unit, opened, stop)
@@ -18561,8 +18587,15 @@ def _escaped_quote_end(
   while closed:
     pos, closed = _string_end(text, pos, unit, opened, True, stop)
     escapes = _leading_backslashes(text, pos - 1)
-    if closed and escapes <= run:
-      return (pos, True) if escapes == run else (pos - 1 - escapes, False)
+    if closed and escapes < run:
+      return pos - 1 - escapes, False
+    # Each escaped backslash before the quote leaves it a closing one.
+    if closed and (
+        escapes == run
+        or (escapes - run) % (4 * run) == 0
+        and _LIST_CHUNK_ITEM_END_RE.match(text, pos, stop) is not None
+    ):
+      return pos, True
   return pos, False
 
 
@@ -18644,14 +18677,40 @@ def _plain_quote_opens(
 
 # The space between two parts of JSON, also when the JSON is a string itself.
 _JSON_SPACE = r"(?:\s|\\+[nrt])*"
+_JSON_NUM = r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
 # The quote that ends a string of JSON, and what comes after it.
 _JSON_STRING_END_RE = re.compile(
     rf'"{_JSON_SPACE}(?:[}}\]](?={_JSON_SPACE}(?:[,}}\]]|\\*"|\Z)|[ \t]*[\r\n])'
-    rf'|,{_JSON_SPACE}(?:\\*"|[{{\[]|-?[0-9]|true\b|false\b|null\b)|\Z)'
+    rf'|,{_JSON_SPACE}(?:\\*"|[{{\[]'
+    rf'|(?:{_JSON_NUM}|true|false|null)'
+    rf'(?={_JSON_SPACE}(?:[}}\]](?:{_JSON_SPACE}(?:[,}}\]]|\Z)|[ \t]*[\r\n]|{_JSON_SPACE}(\\*)(?="))'
+    rf'|,(?={_JSON_SPACE}(?:\\*"|[{{\[]|(?:{_JSON_NUM}|true|false|null)'
+    rf'(?={_JSON_SPACE}(?:[,}}\]]|\Z)|[ \t]*[\r\n])))|\Z)))|\Z)'
+)
+# Cut JSON string ending before a number followed by whitespace (`",5 x`).
+_CUT_JSON_NUM_END_RE = re.compile(
+    rf'"{_JSON_SPACE},{_JSON_SPACE}'
+    r'-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?=\s|\\+[nrt])'
 )
 # What comes after the next string, and what comes before a string.
 _AFTER_JSON_STRING_RE = re.compile(rf"{_JSON_SPACE}[,:}}\]]")
 _BEFORE_JSON_STRING_RE = re.compile(rf'(?:\A|[\[{{,:"]){_JSON_SPACE}\Z')
+
+
+def _match_json_string_end(
+    text: str, quote_at: int, stop: int | None = None
+) -> re.Match[str] | None:
+  """Matches ``_JSON_STRING_END_RE`` at ``quote_at``, requiring any quote after a
+  numeric closing bracket to have fewer leading backslashes than ``quote_at``."""
+  m = (
+      _JSON_STRING_END_RE.match(text, quote_at)
+      if stop is None
+      else _JSON_STRING_END_RE.match(text, quote_at, stop)
+  )
+  if m is not None and m.group(1) is not None:
+    if len(m.group(1)) >= _leading_backslashes(text, quote_at):
+      return None
+  return m
 
 
 def _ends_json_string(text: str, quote_at: int, level: int, stop: int) -> bool:
@@ -18660,7 +18719,7 @@ def _ends_json_string(text: str, quote_at: int, level: int, stop: int) -> bool:
   Otherwise the text is in a value, as in ``5" token='abc", "def'``. Instead, the
   string around it may end right after it. This is
   bigquery_rest._diag_ends_json_string."""
-  after = _JSON_STRING_END_RE.match(text, quote_at, stop)
+  after = _match_json_string_end(text, quote_at, stop)
   if after is None:
     outer_at = _backslash_run_end(text, quote_at + 1, stop)
     return outer_at - quote_at <= level and text.startswith('"', outer_at, stop)
@@ -18816,7 +18875,7 @@ def _ends_string_around(text: str, end: int, stop: int) -> bool:
   run = _leading_backslashes(text, quote_at)
   return (
       run == _quote_open_bs_level(run)
-      and _JSON_STRING_END_RE.match(text, quote_at, stop) is not None
+      and _match_json_string_end(text, quote_at, stop) is not None
   )
 
 
@@ -18961,7 +19020,7 @@ def _end_around_strings(text: str, quote_at: int, stop: int, opened: int) -> int
     level = pos - 1 - start
     if ch == '"':
       level = _quote_open_bs_level(level)
-      if opened & (level + 1) and _JSON_STRING_END_RE.match(text, pos - 1):
+      if opened & (level + 1) and _match_json_string_end(text, pos - 1):
         return -1
       if first != '"' and inner == -1:
         unit = level + 1
@@ -19307,7 +19366,14 @@ def _entry_gap_start(text: str, lo: int, pos: int, tabs_only: bool) -> int:
 
 
 def _end_of_joined_parts(
-    text: str, lo: int, end: int, opened: int, stop: int, memo: dict[Any, Any]
+    text: str,
+    lo: int,
+    end: int,
+    opened: int,
+    stop: int,
+    memo: dict[Any, Any],
+    *,
+    is_flag: bool = False,
 ) -> int:
   """Returns where the value whose text starts at ``lo`` ends with what a shell joins to
   its closing quote before ``end`` (see _next_part). ``opened`` tells which strings are
@@ -19334,7 +19400,7 @@ def _end_of_joined_parts(
   after = _scan_assign_val_end(
       text,
       part,
-      _ENV_STOP_CHARS,
+      _FLAG_STOP_CHARS if is_flag else _ENV_STOP_CHARS,
       [stop],
       quote_cursor=[part, levels & 1, 0, part, levels],
       pair_memo=memo,
@@ -19352,6 +19418,8 @@ def _end_after_openers(
     stop: int,
     memo: dict[tuple[int, int, int, bool], bool],
     closed: bool,
+    *,
+    is_flag: bool = False,
 ) -> int:
   """Returns where a value after ``lo`` ends that seems to end before ``end``, after
   a quote. That quote opens the value of another entry when a secret key comes
@@ -19376,11 +19444,17 @@ def _end_after_openers(
       gap = _entry_gap_start(text, lo, key[0], False)
       return gap if lo < gap < key[0] else end
     if closed_op and after - end == op_bs + 1:
-      after = _end_of_joined_parts(text, lo, after, opened, stop, memo)
+      after = _end_of_joined_parts(
+          text, lo, after, opened, stop, memo, is_flag=is_flag
+      )
     end, closed = after, closed_op
   if closed:
-    end = _end_of_joined_parts(text, lo, end, opened, stop, memo)
-  return _end_with_open_string(text, lo, end, opened, stop, memo)
+    end = _end_of_joined_parts(
+        text, lo, end, opened, stop, memo, is_flag=is_flag
+    )
+  return _end_with_open_string(
+      text, lo, end, opened, stop, memo, is_flag=is_flag
+  )
 
 
 def _next_entry_before_quote(
@@ -19393,6 +19467,7 @@ def _next_entry_before_quote(
     outer: bool = False,
     cursor: list[int] | None = None,
     memo: dict[tuple[int, int, int, bool], bool] | None = None,
+    is_flag: bool = False,
 ) -> tuple[int, int] | None:
   """Finds the key of the next entry right before a quote.
 
@@ -19471,9 +19546,9 @@ def _next_entry_before_quote(
   key = _key_before_value(text, lo, key_pos)
   if key is None:
     return None
-  i, key_end, is_flag = key
+  i, key_end, key_is_flag = key
   secret = is_sensitive_key(text[i:key_end])
-  if not secret and (is_flag or i >= key_end or text[i] in "0123456789.-"):
+  if not secret and (key_is_flag or i >= key_end or text[i] in "0123456789.-"):
     return None
   opens: bool | None = _opens_next_entry_value(text, quote_at, stop) or None
   if not secret and not opens:
@@ -19482,6 +19557,7 @@ def _next_entry_before_quote(
   opened = 0
   empty_joined = False
   one = closed = False
+  tells: bool | None = None
   if secret and not outer:
     if memo is not None:
       depth = _leading_backslashes(text, lo - 1)
@@ -19512,8 +19588,12 @@ def _next_entry_before_quote(
     if not opens or string_end == -1:
       return None
     if empty_joined:
-      string_end = _end_of_joined_parts(text, lo, string_end, opened, stop, memo)
-    return i, _end_after_openers(text, lo, string_end, opened, stop, memo, closed)
+      string_end = _end_of_joined_parts(
+          text, lo, string_end, opened, stop, memo, is_flag=is_flag
+      )
+    return i, _end_after_openers(
+        text, lo, string_end, opened, stop, memo, closed, is_flag=is_flag
+    )
   if not secret:
     gap = _entry_gap_start(text, lo, i, True)
     if _escape_start_before(text, lo, gap) == gap and _follows_secret_key(
@@ -19531,6 +19611,27 @@ def _next_entry_before_quote(
   end = _entry_gap_start(text, lo, end, False)
   if end == i or end <= lo and string_end == -1:
     return None
+  if (
+      text[key_end:key_pos] == "="
+      and end > lo
+      and text[i - 1] not in " \t,;(&|=:'\"\\"
+      and all(
+          not text[j].isspace()
+          and text[j] not in ";|&,()[]{}<>`"
+          and not (text[j] == "\\" and j + 1 < i and text[j + 1] in "rnt")
+          for j in range(lo, i)
+      )
+  ):
+    if not secret:
+      return None
+    if (
+        not closed
+        and _PLAIN_SECRET_KEY_RE.fullmatch(text, i, key_end) is None
+        and any(ch.isdigit() for ch in text[i:key_end])
+    ):
+      if string_end == -1:
+        return None
+      one = True
   if secret and not outer:
     # No string ends right before a word.
     fits = (
@@ -19550,8 +19651,12 @@ def _next_entry_before_quote(
     one = one or closed or _ends_string_around(text, string_end, stop)
   if string_end != -1 and (one or end <= lo):
     if empty_joined:
-      string_end = _end_of_joined_parts(text, lo, string_end, opened, stop, memo)
-    end = _end_after_openers(text, lo, string_end, opened, stop, memo, closed)
+      string_end = _end_of_joined_parts(
+          text, lo, string_end, opened, stop, memo, is_flag=is_flag
+      )
+    end = _end_after_openers(
+        text, lo, string_end, opened, stop, memo, closed, is_flag=is_flag
+    )
   return i, end
 
 
@@ -20177,7 +20282,12 @@ def _text_in_quotes(
 
 
 def _assign_val_span(
-    text: str, val_start: int, val_end: int, keep_quotes: bool = False
+    text: str,
+    val_start: int,
+    val_end: int,
+    keep_quotes: bool = False,
+    *,
+    is_flag: bool = False,
 ) -> tuple[int, int, str, int, int]:
   """Returns the span that masks an assignment value.
 
@@ -20192,15 +20302,29 @@ def _assign_val_span(
   quote closes. Without the quotes, a second pass, or bigquery_rest after
   this module, would mask that text with the marker before it. Any other
   value is masked whole. When such text follows one that ends in the quotes of
-  another value (see _scan_assign_val_part), its marker is in quotes.
+  another value (see _scan_assign_val_part), its marker is in quotes unless a
+  shell operator already ends a bare marker there.
   """
   inner = _text_in_quotes(text, val_start, val_end)
   glued = _glued_after_quote(text, val_end)
-  if inner is not None and (
+  flag_op_glued = (
+      text.startswith(("&&", "||"), val_end)
+      or (is_flag and text[val_end : val_end + 1] in "|<>")
+  )
+  if inner is not None and not (
+      is_flag
+      and flag_op_glued
+      and text[inner[0] - 1] in text[inner[0] : inner[1]]
+  ) and (
       (inner[0] - val_start) % 2 == 0 or keep_quotes or glued
   ):
     return *inner, REDACTED, 1, 1
-  if inner is None and glued and text[val_end - 1] in "'\"":
+  if (
+      inner is None
+      and glued
+      and text[val_end - 1] in "'\""
+      and not flag_op_glued
+  ):
     run = _quote_open_bs_level(_leading_backslashes(text, val_end - 1))
     quote = text[val_end - 1 - run : val_end]
     return val_start, val_end, f"{quote}{REDACTED}{quote}", 1, 1
@@ -20434,6 +20558,7 @@ def _scan_escaped_quote_assign_end(
     open_levels: int = 0,
     cursor: list[int] | None = None,
     memo: dict[tuple[int, int, int, bool], bool] | None = None,
+    is_flag: bool = False,
 ) -> int:
   """Returns the end of an assignment value that opens with an escaped quote.
 
@@ -20469,7 +20594,7 @@ def _scan_escaped_quote_assign_end(
       if ch == quote:
         # An unescaped quote closes the string that holds the value.
         entry = _next_entry_before_quote(
-            text, body, k, k, stop, cursor=cursor, memo=memo
+            text, body, k, k, stop, cursor=cursor, memo=memo, is_flag=is_flag
         )
         return k if entry is None else entry[1]
       if (
@@ -20492,7 +20617,7 @@ def _scan_escaped_quote_assign_end(
       closes = _matches_bs_quote_count(run, depth)
       if closes or _closes_shallower_quote(run, depth):
         entry = _next_entry_before_quote(
-            text, body, k, j, stop, cursor=cursor, memo=memo
+            text, body, k, j, stop, cursor=cursor, memo=memo, is_flag=is_flag
         )
         if entry is not None:
           return entry[1]
@@ -20526,6 +20651,8 @@ def _end_after_key_text(
     opened: int,
     stop: int,
     memo: dict[tuple[int, int, int, bool], bool],
+    *,
+    is_flag: bool = False,
 ) -> int:
   """Returns where a value ends that the quote at ``quote_at`` seems to open and that
   the one before ``end`` seems to close.
@@ -20554,7 +20681,9 @@ def _end_after_key_text(
   _, after, closed = _quote_opens(text, end - 1, opened, stop, memo)
   if after <= end:
     return end
-  return _end_after_openers(text, quote_at + 1, after, opened, stop, memo, closed)
+  return _end_after_openers(
+      text, quote_at + 1, after, opened, stop, memo, closed, is_flag=is_flag
+  )
 
 
 # The space before the next text, on the same line or on another one.
@@ -20746,6 +20875,8 @@ def _scan_assign_val_end(
     pair_memo: dict[tuple[int, int, int, bool], bool] | None = None,
     later: bool = False,
     later_chars: frozenset[str] | None = None,
+    prior_starts: list[int] | None = None,
+    prior_ends: list[int] | None = None,
 ) -> int:
   """Scans quoted or unquoted assignment value end monotonically in
   O(value_len).
@@ -20756,6 +20887,11 @@ def _scan_assign_val_end(
   """
   end = val_start
   part: int | None = val_start
+  self_end = 0
+  if prior_starts and prior_ends:
+    p = bisect_right(prior_starts, val_start) - 1
+    if p >= 0 and prior_ends[p] > val_start:
+      self_end = prior_ends[p]
   if later_chars is not None:
     marker = _REDACTED_VALUE_RE.match(text, val_start)
     if marker is not None and text[marker.end() : marker.end() + 1] in later_chars:
@@ -20782,6 +20918,11 @@ def _scan_assign_val_end(
         quote_find_cache=quote_find_cache,
         pair_memo={} if pair_memo is None else pair_memo,
         later=is_later,
+        is_flag=stop_chars in (_CLI_STOP_CHARS, _FLAG_STOP_CHARS)
+        or later_chars is _FLAG_STOP_CHARS,
+        prior_starts=prior_starts,
+        prior_ends=prior_ends,
+        self_end=self_end,
     )
     end = max(end, part_end)
     stop_at_start_nul = False
@@ -20871,6 +21012,8 @@ def _end_with_open_string(
     opened: int,
     stop: int,
     memo: dict[tuple[int, int, int, bool], bool],
+    *,
+    is_flag: bool = False,
 ) -> int:
   """Returns where a value ends whose text starts at ``lo`` and that seems to end at
   ``end``, when the value of a secret key in it goes on there.
@@ -20914,7 +21057,12 @@ def _end_with_open_string(
       return end
   if closed_at == -1 or _SPACE_RE.search(text, closed_at, end) is not None:
     return end
-  return max(end, _end_of_joined_parts(text, lo, closed_at, opened, stop, memo))
+  return max(
+      end,
+      _end_of_joined_parts(
+          text, lo, closed_at, opened, stop, memo, is_flag=is_flag
+      ),
+  )
 
 
 def _end_after_last_key(
@@ -20941,10 +21089,13 @@ def _end_after_last_key(
   """
   nb_idx = bisect_right(nul_bounds, lo)
   stop = nul_bounds[nb_idx] if nb_idx < len(nul_bounds) else len(text)
+  is_flag = stop_chars in (_CLI_STOP_CHARS, _FLAG_STOP_CHARS)
   while lo < end <= stop:
     opened = _open_dq_levels(text, cursor, lo)
     first = _backslash_run_end(text, lo, end - 1)
-    end = _end_with_open_string(text, first + 1, end, opened, stop, memo)
+    end = _end_with_open_string(
+        text, first + 1, end, opened, stop, memo, is_flag=is_flag
+    )
     at = end - 1
     if text[at] not in "'\"":
       at = _backslash_run_end(text, _LAST_KEY_GAP_RE.match(text, end, stop).end(), stop)
@@ -20973,7 +21124,8 @@ def _end_after_last_key(
               _AFTER_STRING_RE.match(text, after, stop) is None
               if closed
               else _CUT_VALUE_RE.match(text, at + 1, stop) is None
-              or _JSON_STRING_END_RE.match(text, at, stop) is not None
+              or _match_json_string_end(text, at, stop) is not None
+              or _CUT_JSON_NUM_END_RE.match(text, at, stop) is not None
               or text[at] == "'"
               and text.find("\\'", lo, at) == -1
               and not _no_open_sq_before(text, at, opened, memo)
@@ -20996,6 +21148,250 @@ def _end_after_last_key(
   return end
 
 
+def _is_sq_quoted_key(text: str, val_start: int) -> bool:
+  """True when the single quote at ``val_start`` closes a single-quoted key ending
+  in ``=`` or ``:`` (e.g. ``grep 'token=' f``), independent of earlier line edits."""
+  i = val_start - 1
+  while i >= 0 and text[i] in " \t":
+    i -= 1
+  if i <= 0 or text[i] not in "=:":
+    return False
+  i -= 1
+  end = i
+  while i >= 0 and (text[i].isalnum() or text[i] in "_.-"):
+    i -= 1
+  return (
+      i < end
+      and i >= 0
+      and text[i] == "'"
+      and (i == 0 or text[i - 1] != "\\")
+      and _is_single_quote_opener(text, i)
+  )
+
+
+_SQ_PLAIN_ARG_RE = re.compile(r"[A-Za-z0-9_./-]+")
+
+
+def _closes_enclosing_json_quote(
+    text: str,
+    pos: int,
+    anchor: int,
+    stop: int,
+    opened: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> bool:
+  if text[pos] == '"':
+    return (
+        bool(opened & 1)
+        and _starts_json_string(text, anchor, 0, memo)
+        and _ends_json_string(text, pos, 0, stop)
+    )
+  if text[pos] != "\\":
+    return False
+  after_bs = _backslash_run_end(text, pos, stop)
+  bs_run = after_bs - pos
+  if bs_run % 2 == 1 and after_bs < stop and text[after_bs] == '"':
+    lvl = _quote_open_bs_level(bs_run)
+    return (
+        bs_run == lvl
+        and bool(opened & (lvl + 1))
+        and _starts_json_string(text, anchor, lvl, memo)
+        and _ends_json_string(text, after_bs, lvl, stop)
+    )
+  return False
+
+
+def _is_sq_quoted_key_boundary(
+    text: str,
+    after: int,
+    stop: int,
+    json_stop: int,
+    opened: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> bool:
+  """True when ``after`` (past closing ``'`` of a single-quoted key inside
+  double quotes) is a genuine delimiter rather than a glued secret payload."""
+  if after >= stop:
+    return True
+  anchor = after - 1
+  ch = text[after]
+  if ch in ",}])":
+    nxt = after + 1
+    while nxt < stop and text[nxt] in ",}])":
+      nxt += 1
+    if nxt >= stop or (
+        (text[nxt] == '"' or text[nxt - 1] in "}])")
+        and _closes_enclosing_json_quote(
+            text, nxt, anchor, json_stop, opened, memo
+        )
+    ):
+      return True
+    if not (
+        text[nxt - 1] in "}])"
+        and text[nxt] == "\\"
+        and _backslash_run_end(text, nxt, stop) - nxt == 1
+        and nxt + 1 < stop
+        and text[nxt + 1] in "rn"
+    ):
+      return False
+    nxt += 2
+  elif ch == "\\":
+    after_bs = _backslash_run_end(text, after, stop)
+    if after_bs - after != 1 or after_bs >= stop or text[after_bs] not in "rn":
+      return False
+    nxt = after_bs + 1
+  elif ch in " \t":
+    nxt = after + 1
+  else:
+    return False
+  while True:
+    while nxt < stop:
+      c = text[nxt]
+      if c in " \t":
+        nxt += 1
+      elif c == "\\":
+        after_bs = _backslash_run_end(text, nxt, stop)
+        bs_run = after_bs - nxt
+        if bs_run == 1 and after_bs < stop and text[after_bs] in "rnt":
+          nxt = after_bs + 1
+        else:
+          return (
+              after_bs < stop
+              and text[after_bs] == '"'
+              and _closes_enclosing_json_quote(
+                  text,
+                  nxt if bs_run % 2 == 1 else after_bs,
+                  anchor,
+                  json_stop,
+                  opened,
+                  memo,
+              )
+          )
+      else:
+        break
+    if nxt >= stop:
+      return True
+    if text[nxt] == '"':
+      return _closes_enclosing_json_quote(
+          text, nxt, anchor, json_stop, opened, memo
+      )
+    m = _SQ_PLAIN_ARG_RE.match(text, nxt, stop)
+    if m is None:
+      return False
+    nxt = m.end()
+    if nxt >= stop:
+      return True
+    if text[nxt] == ";":
+      if nxt + 1 >= stop:
+        return True
+      if text[nxt + 1] not in " \t\"\\":
+        return False
+      nxt += 1
+      while nxt < stop and text[nxt] in " \t":
+        nxt += 1
+      if nxt >= stop:
+        return True
+      if text[nxt] == "[":
+        m_lf = _LIST_FLAG_RE.match(text, nxt, stop)
+        if m_lf is None:
+          return False
+        f_q, f_run = m_lf[2], len(m_lf[1])
+        if (
+            f_run not in ((0, 1, 3, 7) if f_q == '"' else (0, 1, 2, 4, 8))
+            or not _fits_list_quote(m_lf[5], len(m_lf[4]), f_q, f_run)
+            or not is_sensitive_key(m_lf.group(3))
+        ):
+          return False
+        p = m_lf.end()
+        while True:
+          rb = text.find("]", p, stop)
+          if rb == -1:
+            return False
+          lb = text.rfind("[", max(p, rb - 80), rb)
+          if (
+              lb != -1
+              and _EXACT_REDACTED_TOKEN_RE.fullmatch(text, lb, rb + 1)
+              is not None
+          ):
+            p = rb + 1
+            continue
+          if ";" in text[m_lf.end() : rb]:
+            return False
+          nxt = rb + 1
+          break
+        if nxt < stop and text[nxt] == "|":
+          nxt += 1
+      continue
+    if text[nxt] not in " \t\"\\":
+      return False
+
+
+def _find_quote_outside_prior(
+    text: str,
+    quote: str,
+    pos: int,
+    stop: int,
+    prior_starts: list[int] | None,
+    prior_ends: list[int] | None,
+    cache: dict[str, tuple[int, int]] | None,
+    self_end: int = 0,
+) -> int:
+  """Finds the next quote in [pos, stop) outside prior_intervals, cached monotonically."""
+  if not prior_starts or not prior_ends:
+    if quote == '"':
+      return _find_unescaped_dq_cached(text, pos, stop, cache)
+    return text.find(quote, pos, stop)
+  if pos < self_end:
+    inner_stop = min(self_end, stop)
+    search_pos = pos
+    while search_pos < inner_stop:
+      idx = text.find(quote, search_pos, inner_stop)
+      if idx == -1:
+        break
+      if quote == '"':
+        bs = idx - 1
+        while bs >= 0 and text[bs] == "\\":
+          bs -= 1
+        if ((idx - 1 - bs) & 1) != 0:
+          search_pos = idx + 1
+          continue
+      return idx
+    pos = inner_stop
+    if pos >= stop:
+      return -1
+  key = 'p"' if quote == '"' else "p'"
+  if cache is not None:
+    entry = cache.get(key)
+    if entry is not None:
+      cached_idx, cached_stop = entry
+      if cached_idx >= pos:
+        return cached_idx if cached_idx < stop else -1
+      if cached_idx == -1 and cached_stop >= stop:
+        return -1
+  search_pos = pos
+  found = -1
+  while search_pos < stop:
+    idx = text.find(quote, search_pos, stop)
+    if idx == -1:
+      break
+    if quote == '"':
+      bs = idx - 1
+      while bs >= 0 and text[bs] == "\\":
+        bs -= 1
+      if ((idx - 1 - bs) & 1) != 0:
+        search_pos = idx + 1
+        continue
+    p = bisect_right(prior_starts, idx) - 1
+    if p >= 0 and prior_ends[p] > idx:
+      search_pos = prior_ends[p]
+      continue
+    found = idx
+    break
+  if cache is not None:
+    cache[key] = (found, stop)
+  return found
+
+
 def _scan_assign_val_part(
     text: str,
     val_start: int,
@@ -21009,6 +21405,10 @@ def _scan_assign_val_part(
     quote_find_cache: dict[str, tuple[int, int]] | None,
     pair_memo: dict[tuple[int, int, int, bool], bool],
     later: bool,
+    is_flag: bool = False,
+    prior_starts: list[int] | None = None,
+    prior_ends: list[int] | None = None,
+    self_end: int = 0,
 ) -> tuple[int, int | None]:
   """Scans one part of an assignment value, in quotes or not.
 
@@ -21055,7 +21455,9 @@ def _scan_assign_val_part(
       if _unquoted_dq_open_at(text, quote_at, unit - 1, pair_memo) == -1:
         opened &= unit - 1
     if not later:
-      after = _end_after_key_text(text, quote_at, end, opened, n, pair_memo)
+      after = _end_after_key_text(
+          text, quote_at, end, opened, n, pair_memo, is_flag=is_flag
+      )
       if after > end:
         return after, None
     next_part = _next_part(text, end, opened, n, pair_memo)
@@ -21098,12 +21500,17 @@ def _scan_assign_val_part(
         and line_end == no_quote_before[first]
     ):
       q_end = -1
-    elif first == '"':
-      q_end = _find_unescaped_dq_cached(
-          text, val_start + 1, line_end, quote_find_cache
-      )
     else:
-      q_end = text.find(first, val_start + 1, line_end)
+      q_end = _find_quote_outside_prior(
+          text,
+          first,
+          val_start + 1,
+          line_end,
+          prior_starts,
+          prior_ends,
+          quote_find_cache,
+          self_end,
+      )
     if q_end == -1:
       if not nul_bounds and no_quote_before is not None:
         no_quote_before[first] = line_end
@@ -21115,7 +21522,26 @@ def _scan_assign_val_part(
           else (0, 0)
       )
       if (
-          (first == '"' and dq_open) or (first == "'" and sq_open)
+          (first == '"' and dq_open)
+          or (
+              first == "'"
+              and (
+                  sq_open
+                  or (
+                      not later
+                      and dq_open
+                      and _is_sq_quoted_key(text, val_start)
+                      and _is_sq_quoted_key_boundary(
+                          text,
+                          val_start + 1,
+                          line_end,
+                          n,
+                          _open_dq_levels(text, quote_cursor, val_start),
+                          pair_memo,
+                      )
+                  )
+              )
+          )
       ) and _is_closing_boundary(text, val_start + 1, line_end, first):
         return val_start, None
       outer_q = (
@@ -21273,6 +21699,7 @@ def _scan_assign_val_part(
         n,
         cursor=quote_cursor,
         memo=pair_memo,
+        is_flag=is_flag,
     )
     if entry is not None:
       return entry[1], None
@@ -21339,7 +21766,7 @@ def _scan_assign_val_part(
           if (
               bs_cnt & 1
               and not later
-              and _JSON_STRING_END_RE.match(text, j)
+              and _match_json_string_end(text, j)
               and not _opens_value(
                   text,
                   j,
@@ -21360,6 +21787,7 @@ def _scan_assign_val_part(
               n,
               cursor=quote_cursor,
               memo=pair_memo,
+              is_flag=is_flag,
           )
           return joined(end, j)
         break
@@ -21382,6 +21810,7 @@ def _scan_assign_val_part(
             open_levels=_open_dq_levels(text, quote_cursor, val_start),
             cursor=quote_cursor,
             memo=pair_memo,
+            is_flag=is_flag,
         )
         return joined(end, j)
       # JSON and the repr of a string double the backslash of an escaped shell operator
@@ -21436,14 +21865,44 @@ def _scan_assign_val_part(
             )
             if outer_end != -1:
               q_limit = outer_end
-          if q == '"':
-            q_end = _find_unescaped_dq_cached(
-                text, i + 2, q_limit, quote_find_cache
-            )
-          else:
-            q_end = _find_cached(text, q, i + 2, q_limit, quote_find_cache)
+          q_end = _find_quote_outside_prior(
+              text,
+              q,
+              i + 2,
+              q_limit,
+              prior_starts,
+              prior_ends,
+              quote_find_cache,
+              self_end,
+          )
           if q_end != -1:
-            return q_end + 1, None
+            entry = _next_entry_before_quote(
+                text,
+                i + 2,
+                q_end,
+                q_end,
+                n,
+                cursor=quote_cursor,
+                memo=pair_memo,
+                is_flag=is_flag,
+            )
+            if entry is not None:
+              key_end = entry[0]
+              while key_end < q_end and (
+                  text[key_end].isalnum() or text[key_end] in "_.-"
+              ):
+                key_end += 1
+              if is_sensitive_key(text[entry[0] : key_end]) or (
+                  entry[0] > i + 2 and text[entry[0] - 1] in " \t,;(&|"
+              ):
+                return q_end + 1, None
+            opened = _open_dq_levels(text, quote_cursor, i + 1)
+            if q == "'":
+              bs_run = _leading_backslashes(text, q_end)
+              if bs_run and (bs_run & -bs_run) <= (1 << opened.bit_length()):
+                # The quote may be an escaped apostrophe (see _apostrophe_tail_end).
+                return q_end + 1, None
+            return q_end + 1, _next_part(text, q_end + 1, opened, n, pair_memo)
     i += 1
   key = _secret_key_at_end(text, val_start, i, n, quote_cursor, pair_memo)
   if key is None:
@@ -22495,7 +22954,7 @@ def _collect_pattern_spans(
 # A flag in quotes that is an item of a list or a call, and the quote that opens the
 # next item (`['--password', 'v']`).
 _LIST_FLAG_RE = re.compile(
-    rf"[\[,(]{_JSON_SPACE}(\\*)(['\"])--([A-Za-z0-9][A-Za-z0-9_-]{{1,63}})\1\2"
+    rf"[\[,(;]{_JSON_SPACE}(\\*)(['\"])--([A-Za-z0-9][A-Za-z0-9_-]{{1,63}})\1\2"
     rf"{_JSON_SPACE},{_JSON_SPACE}(\\*)(['\"])"
 )
 # A flag of one letter, as a second name of a flag (`f('--password', '-p')`).
@@ -22516,7 +22975,7 @@ def _list_string_end(
     quote_at: int,
     opened: int,
     stop: int,
-    end_cache: dict[tuple[str, int, int, int], tuple[int, int, int, bool]] | None = None,
+    end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]] | None = None,
 ) -> tuple[int, bool]:
   """Returns where the string of a list ends that the quote at ``quote_at`` opens, and
   whether a quote closes it (see _string_end). One before a word is an apostrophe.
@@ -22531,7 +22990,7 @@ def _list_string_end(
   if quote == '"':
     unit = run + 1
     opened &= run
-  cache_key = (quote, unit, opened, stop)
+  cache_key = (quote, unit, opened)
   if end_cache is not None:
     cached = end_cache.get(cache_key)
     if cached is not None and cached[0] <= quote_at < cached[1]:
@@ -22547,6 +23006,1137 @@ def _list_string_end(
   return end, closed
 
 
+_AFTER_PUNCT_STRAY_RE = re.compile(
+    r"[,)\]}](?:[\s)\]}]|\\+[rnt]|\Z)|[ \t]*(?:&&|\|\||[;|])(?:[\s]|\\+[rnt]|\Z)"
+    r"|[ \t]+(?:[\w.-]{1,64}[=:]|--)"
+)
+# What ends an item of a list right after its last string.
+_LIST_CHUNK_ITEM_END_RE = re.compile(r"(?:\s|\\+[rnt])*(?:[,)\]}]|\Z)")
+# The same after a flag, for a string that ends with a secret key. More text after the
+# separators is the value of that key instead (`"--token=", v"`, `"--token=") )v"`).
+_KEY_ITEM_END_RE = re.compile(
+    r"(?:\s|\\+[rnt])*(?:,(?:\s|\\+[rnt])*(?:\\*['\"]|\Z)"
+    r"|[)\]}][ \t]*(?:&&|\|\||[;|])(?:\s|\\+[rnt]|\Z)"
+    r"|(?:,(?:\s|\\+[rnt])*)?[)\]}](?:[ \t]*(?:,(?:\s|\\+[rnt])*)?[)\]}])*"
+    r"(?:[ \t]*\\*['\"](?:[ \t]*(?:\\*['\"]|[)\]}]))*)?[ \t]*"
+    r"(?:[\r\n]|\\+[rn]|,(?:\s|\\+[rnt])*(?:\\*['\"]|\Z)|\Z)|\Z)"
+)
+_LIST_CHUNK_CLOSE_SEP_RE = re.compile(
+    r"(?:,[ \t]*(?:['\"\\\]})\r\n]|\Z)|[\]})](?:[\s\]}),;|&\\'\"]|\Z))"
+)
+
+
+def _is_adj_empty_continuation(
+    text: str,
+    quote_at: int,
+    quote: str,
+    run: int,
+    stop: int,
+    cache: dict[tuple[str, int], tuple[int, int, bool]],
+) -> bool:
+  """True when ``quote_at`` (immediately following a closed list chunk) opens one
+  or more adjacent empty same-quote literals followed by a glued continuation
+  payload (word, punctuation, or opposite-quoted fragment) rather than a
+  delimiter or stray quote. This is bigquery_rest._diag_is_adj_empty_continuation."""
+  key = (quote, run)
+  cached = cache.get(key)
+  if cached is not None and cached[0] <= quote_at < cached[1]:
+    return cached[2]
+  probe = quote_at
+  count = 0
+  pos_after = quote_at
+  has_trailing = False
+  enter_loop = True
+  if quote == '"':
+    em_re = _EMPTY_STRINGS_RE.get(run + 1)
+    if em_re is not None:
+      em_m = em_re.match(text, quote_at - run, stop)
+      if em_m is not None:
+        count = 1
+        pos_after = em_m.end()
+        next_open = _backslash_run_end(text, pos_after, stop)
+        if (
+            next_open < stop
+            and text[next_open] == quote
+            and next_open - pos_after == run
+        ):
+          probe = next_open
+          has_trailing = True
+        else:
+          enter_loop = False
+  while enter_loop:
+    after_nq = _backslash_run_end(text, probe + 1, stop)
+    if (
+        after_nq >= stop
+        or text[after_nq] != quote
+        or after_nq - (probe + 1) != run
+    ):
+      break
+    count += 1
+    pos_after = after_nq + 1
+    has_trailing = False
+    next_open = _backslash_run_end(text, pos_after, stop)
+    if (
+        next_open < stop
+        and text[next_open] == quote
+        and next_open - pos_after == run
+    ):
+      probe = next_open
+      has_trailing = True
+      continue
+    break
+  if count == 0:
+    return False
+  check_at = probe + 1 if has_trailing else pos_after
+  if check_at >= stop:
+    res = False
+  elif _AFTER_STRING_RE.match(text, check_at, stop) is None:
+    res = True
+  else:
+    opp = "'" if quote == '"' else '"'
+    opp_at = _backslash_run_end(text, check_at, stop)
+    res = (
+        opp_at < stop
+        and text[opp_at] == opp
+        and opp_at + 1 < stop
+        and _AFTER_STRING_RE.match(text, opp_at + 1, stop) is None
+    )
+  cache[key] = (quote_at, pos_after, res)
+  return res
+
+
+def _continues_list_chunk(
+    text: str,
+    end: int,
+    first: str,
+    first_run: int,
+    list_opened: int,
+    around: int,
+    stop: int,
+    pair_memo: dict[tuple[int, int, int, bool], bool],
+    end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]],
+) -> bool:
+  """True when ``end`` (right after a closed continuation chunk) is followed by
+  end-of-input, a list separator, or another quoted fragment that the list-flag
+  loop will continue into rather than reject as a stray quote."""
+  cur = end
+  while cur < stop:
+    q_open = _backslash_run_end(text, cur, stop)
+    q_run = q_open - cur
+    q_ch = text[q_open : q_open + 1]
+    if q_ch not in ("'", '"') or not _fits_list_quote(
+        q_ch, q_run, first, first_run
+    ):
+      break
+    q_close = _backslash_run_end(text, q_open + 1, stop)
+    if (
+        q_close >= stop
+        or text[q_close] != q_ch
+        or q_close - (q_open + 1) != q_run
+    ):
+      break
+    cur = q_close + 1
+  if (
+      cur > end
+      and _AFTER_STRING_RE.match(text, cur, stop) is None
+      and not (
+          text[cur : cur + 1] == "\\"
+          and text[(esc_q := _backslash_run_end(text, cur, stop)) : esc_q + 1]
+          in ("'", '"')
+      )
+  ):
+    return True
+  next_start = _LINE_GAP_RE.match(text, cur, stop).end()
+  if cur == end and (
+      next_start >= stop
+      or _LIST_CHUNK_CLOSE_SEP_RE.match(text, next_start, stop) is not None
+  ):
+    return True
+  next_q_at = _backslash_run_end(text, next_start, stop)
+  next_q = text[next_q_at : next_q_at + 1]
+  next_run = next_q_at - next_start
+  if next_q not in ("'", '"') or not _fits_list_quote(
+      next_q, next_run, first, first_run
+  ):
+    return False
+  same_dq = first == '"' and next_q == '"' and next_run == first_run
+  raw_ends_json = (
+      next_q == '"'
+      and _match_json_string_end(text, next_q_at, stop) is not None
+  )
+  if raw_ends_json and not (same_dq and next_start > cur):
+    return False
+  if next_q == '"' and (list_opened & (next_run + 1)):
+    if not _is_word_char(text, next_q_at + 1, stop):
+      if not same_dq:
+        return False
+      if _quotes_pair_up(
+          text,
+          next_q_at + 1,
+          next_run + 1,
+          around & next_run,
+          False,
+          stop,
+          pair_memo,
+      ):
+        return False
+      if _AFTER_STRING_RE.match(text, next_q_at + 1, stop) is not None:
+        _, next_closed = _list_string_end(
+            text, next_q_at, around, stop, end_cache
+        )
+        if (
+            not next_closed
+            and _AFTER_PUNCT_STRAY_RE.match(text, next_q_at + 1, stop)
+            is not None
+        ):
+          return False
+    return True
+  if (
+      next_start == cur
+      and _AFTER_STRING_RE.match(text, next_q_at + 1, stop) is not None
+  ):
+    _, next_closed = _list_string_end(text, next_q_at, around, stop, end_cache)
+    if next_closed:
+      if (next_q == '"' or next_run == 0) and _quotes_pair_up(
+          text,
+          next_q_at + 1,
+          next_run + 1 if next_q == '"' else 1 << around.bit_length(),
+          (around & next_run) if next_q == '"' else around,
+          False,
+          stop,
+          pair_memo,
+      ):
+        return False
+      return True
+    return _AFTER_PUNCT_STRAY_RE.match(text, next_q_at + 1, stop) is None
+  return True
+
+
+def _adj_empty_glued_end(
+    text: str, pos: int, quote: str, run: int, stop: int
+) -> tuple[int, bool, int]:
+  """When ``pos`` (immediately after a closed list chunk) starts adjacent empty
+  same-quote literals (or a matching quote), returns
+  ``(glued_pos, is_unquoted_glue, empty_end)`` where ``glued_pos`` is ``-1`` if
+  no glued continuation follows and ``empty_end`` is the index after any skipped
+  empty pairs. This is bigquery_rest._diag_adj_empty_glued_end."""
+  cur = pos
+  while True:
+    q_open = _backslash_run_end(text, cur, stop)
+    if q_open >= stop or text[q_open] != quote or q_open - cur != run:
+      break
+    q_close = _backslash_run_end(text, q_open + 1, stop)
+    if q_close < stop and text[q_close] == quote and q_close - (q_open + 1) == run:
+      cur = q_close + 1
+      continue
+    if q_open + 1 < stop:
+      return q_open + 1, False, cur
+    return -1, False, cur
+  if cur > pos and _AFTER_STRING_RE.match(text, cur, stop) is None:
+    return cur, True, cur
+  return -1, False, cur
+
+
+_GLUE_DELIM_RE = re.compile(r"[,;\])]")
+# Quotes and spaces between two strings that touch, as far as they go. Each character
+# matches in one way only.
+_GLUE_RUN_RE = re.compile(r"(?:[\s'\"\\]|(?<=\\)[rnt])*")
+_GLUE_CHAIN_AFTER_RE = re.compile(r"(?:&&|\|\||[|;])")
+_GLUE_FLAG_AFTER_RE = re.compile(
+    r"\{?[ \t]*\\*['\"]?--([A-Za-z0-9][A-Za-z0-9_-]{1,63})"
+    r"(?=\\*['\"\s,;\]}):=]|$)"
+)
+_GLUE_KEY_PREFIX_RE = re.compile(
+    r"\{?[ \t]*(?:-[ \t]+)?\\*['\"]?([A-Za-z0-9_.-]{1,64})"
+    r"(?:\\*['\"])?[ \t]*[:=]"
+)
+_EMBEDDED_SENSITIVE_KEY_RE = re.compile(
+    r"(?:(?:&&|\|\||[,;(&|])[ \t]*|"
+    r"(?:(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![\w.-]))-[ \t]+|[ \t])"
+    r"(?:--([A-Za-z0-9][A-Za-z0-9_-]{1,63})(?:[ \t]*[:=]|(?=\s|$))"
+    r"|\\*(['\"]?)([A-Za-z0-9_.-]{1,64})(?:\\*\2)?[ \t]*[:=])"
+)
+_BLANK_RE = re.compile(r"\s*")
+# A stray quote after a string, and the next item of the list, which is a flag.
+_STRAY_QUOTE_FLAG_RE = re.compile(r"(['\"])[ \t]*,[ \t]*\\*\1--[A-Za-z0-9]")
+# What comes before a key that _is_kept_key looks for, and that key. Each character
+# of the former matches in one way only.
+_KEPT_GAP_RE = re.compile(r"(?:[\s'\"\\,;(&|\])}{]|(?<=\\)[rnt])*")
+_KEPT_QUOTE_RE = re.compile(r"\\*['\"]")
+_KEPT_KEY_RE = re.compile(
+    r"--([A-Za-z0-9][A-Za-z0-9_-]{1,63})(?:[ \t]*[:=]|(?=[ \t]|\\*['\"]))"
+    r"|(?:-[ \t]+)?([A-Za-z0-9_.-]{1,64})(?:\\*['\"])?[ \t]*[:=]"
+)
+# The marker for the value of that key, or the quote that ends the string with it.
+_KEPT_VALUE_RE = re.compile(
+    r"(?:\s|\\+[rnt])*(?:(?:\\*['\"](?:\s|\\+[rnt])*,(?:\s|\\+[rnt])*)?"
+    r"(\\*['\"])?(\[REDACTED\])(?(1)\1)|\\*['\"])"
+)
+# What comes after that marker when nothing else of the string was kept.
+_KEPT_KEY_END_RE = re.compile(
+    r"(?:\s|\\+[rnt])*(?:(?:,(?:\s|\\+[rnt])*)*(\\*['\"])"
+    r"|,(?:\s|\\+[rnt])*(?![\w.-]{1,64}[=:])|[)\]}]|--|\Z)"
+)
+# An empty string that is all of the value of a key, as no more text touches it.
+_EMPTY_KEY_VALUE_RE = re.compile(
+    r"(\\*)(['\"])\1\2(?=\\*['\"]?(?:[\s;,&|)\]}]|\\+[rnt]|\Z))"
+)
+
+
+def _starts_sensitive_flag_or_key(text: str, pos: int, stop: int) -> bool:
+  """True when ``text[pos:stop]`` begins with a sensitive flag or key."""
+  fm = _GLUE_FLAG_AFTER_RE.match(text, pos, stop)
+  if fm is not None and is_sensitive_key(fm.group(1)):
+    return True
+  km = _GLUE_KEY_PREFIX_RE.match(text, pos, stop)
+  return km is not None and is_sensitive_key(km.group(1))
+
+
+def _embedded_key_has_value(text: str, key_end: int, stop: int) -> bool:
+  """True when a value may start at ``key_end``, right after a sensitive key that
+  _EMBEDDED_SENSITIVE_KEY_RE found. A key without one gives way to the key after
+  it, but only to one that _next_embedded_sensitive_key finds too. This is
+  bigquery_rest._diag_embedded_key_has_value."""
+  val = key_end
+  while val < stop and text[val] in " \t":
+    val += 1
+  if val >= stop:
+    return True
+  if text[val] in ";,&|)]}":
+    return False
+  empty = _EMPTY_KEY_VALUE_RE.match(text, val, stop)
+  gap = key_end
+  if empty is not None:
+    val = gap = empty.end()
+    while val < stop and text[val] in " \t":
+      val += 1
+  is_found = (
+      val > gap
+      and (m := _EMBEDDED_SENSITIVE_KEY_RE.match(text, val - 1, stop)) is not None
+      and is_sensitive_key(m.group(1) or m.group(3))
+  )
+  if empty is None:
+    return not is_found
+  return not is_found and _starts_sensitive_flag_or_key(text, val, stop)
+
+
+def _next_embedded_sensitive_key(
+    text: str, start: int, stop: int, state: list[int]
+) -> tuple[int, int]:
+  """Returns ``(match_start, match_end)`` of the first delimited sensitive
+  flag or key assignment in ``[start, stop)``, or ``(stop, stop)``, memoized
+  monotonically in ``state``. This is
+  bigquery_rest._diag_next_embedded_sensitive_key."""
+  if state[0] != -1 and state[0] <= start <= state[1]:
+    return state[1], state[2]
+  pos = start
+  found_start = stop
+  found_end = stop
+  while (m := _EMBEDDED_SENSITIVE_KEY_RE.search(text, pos, stop)) is not None:
+    key_name = m.group(1) or m.group(3)
+    if key_name and is_sensitive_key(key_name):
+      if _embedded_key_has_value(text, m.end(), stop):
+        found_start = m.start()
+        found_end = m.end()
+        break
+    pos = m.start() + 1
+  state[0] = start
+  state[1] = found_start
+  state[2] = found_end
+  return found_start, found_end
+
+
+def _glue_delim_collides(
+    text: str,
+    scan_from: int,
+    scan_end: int,
+    stop: int,
+    next_key_cache: list[int],
+) -> bool:
+  """True when a delimiter in ``text[scan_from:scan_end]`` introduces a shell
+  chain or sensitive flag/key rather than continuing a glued value. This is
+  bigquery_rest._diag_glue_delim_collides."""
+  emb_start, emb_end = _next_embedded_sensitive_key(
+      text, scan_from, stop, next_key_cache
+  )
+  if emb_start < scan_end and text[emb_end:scan_end].strip():
+    return True
+  pos = scan_from
+  while (m := _GLUE_DELIM_RE.search(text, pos, scan_end)) is not None:
+    d_pos = m.start()
+    if (
+        text[d_pos] == "]"
+        and d_pos >= 9
+        and text[d_pos - 9 : d_pos + 1] == "[REDACTED]"
+    ):
+      pos = d_pos + 1
+      continue
+    p = _LINE_GAP_RE.match(text, d_pos + 1, stop).end()
+    if p < stop and _GLUE_CHAIN_AFTER_RE.match(text, p, stop) is not None:
+      return True
+    p = _GLUE_RUN_RE.match(text, p, stop).end()
+    if p < stop and _starts_sensitive_flag_or_key(text, p, stop):
+      return True
+    pos = max(d_pos + 1, min(p, scan_end))
+  return False
+
+
+def _is_list_string_next(
+    text: str, end: int, first: str, first_run: int, stop: int
+) -> bool:
+  """True when another string of the same item of the list comes at ``end``. This is
+  bigquery_rest._diag_is_list_string_next."""
+  gap_end = _LINE_GAP_RE.match(text, end, stop).end()
+  next_q_at = _backslash_run_end(text, gap_end, stop)
+  next_q = text[next_q_at : next_q_at + 1]
+  return next_q in ("'", '"') and _fits_list_quote(
+      next_q, next_q_at - gap_end, first, first_run
+  )
+
+
+def _ends_list_item(
+    text: str,
+    end: int,
+    item_end_re: re.Pattern[str],
+    first: str,
+    first_run: int,
+    stop: int,
+) -> bool:
+  """True when the string that ends at ``end``, with a secret key as the last thing
+  in it, ends an item of the list as ``item_end_re`` tells, or another string of that
+  item comes next. Else the value of the key does. This is
+  bigquery_rest._diag_ends_list_item."""
+  if item_end_re.match(text, end, stop) is not None:
+    return True
+  return _is_list_string_next(text, end, first, first_run, stop)
+
+
+def _before_key_delim(text: str, lo: int, key_at: int) -> int:
+  """Returns where the delimiter and the spaces before the key at ``key_at`` start,
+  but not before ``lo``. This is bigquery_rest._diag_before_key_delim."""
+  while key_at > lo and text[key_at - 1] in " \t,;(&|":
+    key_at -= 1
+  return key_at
+
+
+def _closes_kept_quote(tok: str, opening: str, sq_unit: int = 1) -> bool:
+  """True when quote token ``tok`` closes a string opened by ``opening`` at
+  single-quote backslash unit ``sq_unit``. This is
+  bigquery_rest._diag_closes_kept_quote."""
+  if not opening or not tok or tok[-1] != opening[-1]:
+    return False
+  o_run, bs = len(opening) - 1, len(tok) - 1
+  if opening[-1] == '"':
+    return bs % (2 * (o_run + 1)) == o_run
+  if o_run == 0:
+    return bs % (2 * sq_unit) == 0
+  return bs >= o_run and (bs - o_run) % (4 * o_run) == 0
+
+
+def _is_kept_key(
+    text: str,
+    pos: int,
+    item_end_re: re.Pattern[str],
+    first: str,
+    first_run: int,
+    stop: int,
+    state: dict[str, Any],
+    opening: str = "",
+    sq_unit: int = 1,
+) -> bool:
+  """Tells whether a secret key comes at ``pos``, or after quotes, spaces, and
+  delimiters there, that an earlier pass kept when it cut a string before it (see
+  _list_chunk_state), which it does not if the string that the key ends also ends the
+  item as ``item_end_re`` tells. ``state`` keeps the last answer per opening quote, so
+  that a long run of empty strings is read once. ``opening`` is the quote that opens
+  the string, if more strings after it are of the same value. This is
+  bigquery_rest._diag_is_kept_key."""
+  cached = state.get(opening)
+  if cached is not None and cached[0] <= pos <= cached[1]:
+    return cached[2]
+  gap_key = (stop, sq_unit, first, first_run, item_end_re)
+  gap_memo = state.get("\x00")
+  if (
+      gap_memo is not None
+      and gap_memo[0] <= pos <= gap_memo[1]
+      and gap_memo[2] == gap_key
+      and (pos == gap_memo[0] or text[pos - 1] != "\\")
+  ):
+    gap_end = key_at = gap_memo[1]
+    quote_map: dict[tuple[str, str, int], bool] = gap_memo[3]
+  else:
+    gap_end = key_at = _KEPT_GAP_RE.match(text, pos, stop).end()
+    quote_map = {}
+    state["\x00"] = (pos, gap_end, gap_key, quote_map)
+  cur_open = opening
+  alt_open = ""
+  safe_end = gap_end
+  visited_states: list[tuple[str, str, int]] = []
+  for qm in _KEPT_QUOTE_RE.finditer(text, pos, gap_end):
+    q_start = qm.start()
+    if safe_end == gap_end:
+      safe_end = q_start
+    st_key = (cur_open, alt_open, q_start)
+    if st_key in quote_map:
+      is_kept = quote_map[st_key]
+      for prev_st in visited_states:
+        quote_map[prev_st] = is_kept
+      state[opening] = (pos, safe_end, is_kept)
+      return is_kept
+    visited_states.append(st_key)
+    tok = qm.group()
+    if not cur_open:
+      cur_open = tok
+      alt_open = ""
+    elif _closes_kept_quote(tok, cur_open, sq_unit):
+      cur_open = ""
+      alt_open = ""
+    elif not alt_open and _fits_list_quote(
+        tok[-1], len(tok) - 1, first, first_run
+    ):
+      alt_open = tok
+  key_end = -1
+  # The value of a key may start with another key (`token=token=v`).
+  for _ in range(4):
+    m = _KEPT_KEY_RE.match(text, key_at, stop)
+    if m is None or not is_sensitive_key(m.group(1) or m.group(2)):
+      break
+    key_end = m.end()
+    key_at = _KEPT_GAP_RE.match(text, key_end, stop).end()
+  is_kept = False
+  if key_end != -1 and (m := _KEPT_VALUE_RE.match(text, key_end, stop)) is not None:
+    # Its value is a marker, or comes after the quote that ends the string.
+    if m.group(2) is not None:
+      key_end_m = _KEPT_KEY_END_RE.match(text, m.end(), stop)
+      if key_end_m is not None:
+        is_kept = True
+        # Another string after the one that the quote ends is more of the value.
+        if "," not in m.group():
+          line_end = stop
+          for nl_ch in ("\r", "\n"):
+            nl = text.find(nl_ch, m.end(), line_end)
+            if nl != -1:
+              line_end = nl
+          cur_closed = False
+          alt_next = False
+          for qm in _KEPT_QUOTE_RE.finditer(text, m.end(), line_end):
+            tok = qm.group()
+            if cur_open and _closes_kept_quote(tok, cur_open, sq_unit):
+              cur_closed = True
+              if (
+                  _AFTER_STRING_RE.match(text, qm.end(), stop) is None
+                  or _is_list_string_next(text, qm.end(), first, first_run, stop)
+              ):
+                is_kept = False
+              break
+            if (
+                _fits_list_quote(tok[-1], len(tok) - 1, first, first_run)
+                or alt_open
+                and _closes_kept_quote(tok, alt_open, sq_unit)
+            ) and (
+                _AFTER_STRING_RE.match(text, qm.end(), stop) is None
+                or _is_list_string_next(text, qm.end(), first, first_run, stop)
+            ):
+              alt_next = True
+              if not cur_open:
+                is_kept = False
+                break
+          if not cur_closed and alt_next:
+            is_kept = False
+    else:
+      q_end = m.end()
+      q_tok = text[q_end - 1 - _leading_backslashes(text, q_end - 1) : q_end]
+      is_kept = (
+          bool(cur_open)
+          and not alt_open
+          and _closes_kept_quote(q_tok, cur_open, sq_unit)
+          and not _ends_list_item(
+              text, q_end, item_end_re, first, first_run, stop
+          )
+      )
+  for prev_st in visited_states:
+    quote_map[prev_st] = is_kept
+  state[opening] = (pos, safe_end, is_kept)
+  return is_kept
+
+
+def _next_sensitive_list_flag(
+    text: str, start: int, stop: int, state: list[int]
+) -> int:
+  """Returns the first sensitive ``_LIST_FLAG_RE`` match index in
+  ``[start, stop)``, or ``stop`` if none exists, memoized monotonically in
+  ``state``. This is bigquery_rest._diag_next_sensitive_list_flag."""
+  if (
+      state[0] != -1
+      and state[0] <= start <= state[1]
+      and (len(state) < 4 or state[3] >= stop)
+  ):
+    if state[1] >= stop:
+      return stop
+    if len(state) >= 4 and state[2] <= stop:
+      return state[1]
+  pos = start
+  found = stop
+  found_end = stop
+  while (m := _LIST_FLAG_RE.search(text, pos, stop)) is not None:
+    f_q, f_run = m[2], len(m[1])
+    if (
+        f_run in ((0, 1, 3, 7) if f_q == '"' else (0, 1, 2, 4, 8))
+        and _fits_list_quote(m[5], len(m[4]), f_q, f_run)
+        and is_sensitive_key(m[3])
+    ):
+      found = m.start()
+      found_end = m.end()
+      break
+    next_pos = text.rfind(",", m.end(3), m.start(4))
+    pos = next_pos if next_pos > m.start() else m.end()
+  state[:] = start, found, found_end, stop
+  return found
+
+
+def _list_chunk_state(
+    text: str,
+    quote_at: int,
+    quote: str,
+    run: int,
+    unit: int,
+    opened: int,
+    stop: int,
+    cache: dict[tuple[str | int, ...], tuple[int, ...]],
+    first: str,
+    first_run: int,
+    list_opened: int,
+    around: int,
+    pair_memo: dict[tuple[int, int, int, bool], bool],
+    end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]],
+    next_flag_cache: list[int],
+    next_key_cache: list[int],
+    established: bool = False,
+    after_flag: bool = True,
+) -> tuple[bool, bool, bool, int]:
+  """Returns ``(closed, clean, collided, cut_at)`` for a quoted continuation
+  chunk at ``quote_at``: whether a matching quote closes it before a valid
+  post-string delimiter, whether that close avoids trailing a delimited secret
+  key or quote collision, whether a quote collision occurred, and the truncation
+  index ``cut_at`` (or ``-1`` if none) before an embedded sensitive flag or
+  key. ``established`` tells that a string of the value that is no flag comes before
+  the chunk, and ``after_flag`` that the first string of the value is a flag."""
+  key = (
+      quote,
+      run,
+      unit,
+      opened,
+      first,
+      first_run,
+      list_opened,
+      around,
+      established,
+      after_flag,
+  )
+  cached = cache.get(key)
+  if cached is not None and cached[0] <= quote_at < cached[1]:
+    return cached[2], cached[3], cached[4], cached[5]
+  end = quote_at + 1
+  closed = True
+  has_delimited_key = False
+  collided = False
+  cut_at = -1
+  unquoted_scan_from = -1
+  quoted_glue_start = -1
+  quoted_scan_from = -1
+  quoted_delim_from = -1
+  first_iter = True
+  empty_prefix_end = quote_at + 1
+  quote_prefix_from = quote_at + 1
+  quote_only_prefix = True
+  glued_key_from = -1
+  glued_empty_key_at = -1
+  glued_empty_opening = ""
+  is_whole_item = False
+  item_end_re = _KEY_ITEM_END_RE if after_flag else _LIST_CHUNK_ITEM_END_RE
+  # A glued scan of an established value goes on the same way from any string of it
+  # that it comes to, so a scan that starts later takes over the result there.
+  scan_states: list[tuple[str | int, ...]] = []
+  known = None
+  while closed:
+    if established and (unquoted_scan_from != -1 or quoted_scan_from != -1):
+      scan_state = (
+          *key,
+          end,
+          unquoted_scan_from,
+          quoted_scan_from,
+          quoted_delim_from,
+          quoted_glue_start == quoted_scan_from,
+      )
+      known = cache.get(scan_state)
+      if known is not None:
+        break
+      scan_states.append(scan_state)
+    if quote == "'" and run:
+      end, closed = _escaped_quote_end(text, end, run, unit, opened, stop)
+      if not closed:
+        break
+    else:
+      end, closed = _string_end(text, end, unit, opened, False, stop)
+      if not closed:
+        break
+      # Each escaped backslash before the quote leaves it a closing one (`"a\\"`).
+      if _leading_backslashes(text, end - 1) % (2 * unit) != (
+          unit - 1 if quote == '"' else 0
+      ):
+        continue
+    content_end = end - unit if quote == '"' else end - 1 - run
+    if unquoted_scan_from != -1:
+      flag_at = _next_sensitive_list_flag(
+          text, unquoted_scan_from, stop, next_flag_cache
+      )
+      if flag_at < content_end or _glue_delim_collides(
+          text, unquoted_scan_from, content_end, stop, next_key_cache
+      ):
+        collided = True
+        if established and flag_at < content_end:
+          cut_at = quote_at + 1
+        break
+      unquoted_scan_from = content_end
+    if quoted_scan_from != -1:
+      flag_at = _next_sensitive_list_flag(
+          text, quoted_delim_from, stop, next_flag_cache
+      )
+      if flag_at < content_end or _glue_delim_collides(
+          text, quoted_delim_from, content_end, stop, next_key_cache
+      ):
+        collided = True
+        if established and flag_at < content_end:
+          cut_at = quote_at + 1
+        elif (
+            not (established or quote_only_prefix)
+            and emb_start < content_end
+            and not _starts_sensitive_flag_or_key(text, quote_at + 1, content_end)
+        ):
+          # What comes before the first key is the value of the flag.
+          cut_at = emb_start
+        break
+      quoted_delim_from = content_end
+      rb = text.find("]", quoted_scan_from, content_end)
+      while rb != -1:
+        if (
+            rb > quoted_glue_start
+            and rb + 1 < content_end
+            and text[rb + 1] in " \t\r\n,;)]}"
+            and not (rb >= 9 and text[rb - 9 : rb + 1] == "[REDACTED]")
+        ):
+          collided = True
+          break
+        rb = text.find("]", rb + 1, content_end)
+      if collided:
+        break
+      quoted_scan_from = max(quoted_scan_from, content_end - 1)
+    if unquoted_scan_from == -1 and quoted_scan_from == -1:
+      flag_at = _next_sensitive_list_flag(
+          text, quote_at + 1, stop, next_flag_cache
+      )
+      emb_start, emb_end = _next_embedded_sensitive_key(
+          text, quote_at + 1, stop, next_key_cache
+      )
+      hit_at = flag_at if flag_at < content_end else content_end
+      if (
+          established
+          and hit_at < content_end
+          and _ends_list_item(text, end, item_end_re, first, first_run, stop)
+      ):
+        hit_at = content_end
+      # The string before an established value is no flag, so all of the value is
+      # secret, whatever keys it holds.
+      if (
+          not established
+          and emb_start < content_end
+          and text[emb_end:content_end].strip()
+          and not _is_list_string_next(text, end, first, first_run, stop)
+      ):
+        # A key may come before it, at the start of the string.
+        hit_at = min(
+            hit_at,
+            quote_at + 1
+            if _starts_sensitive_flag_or_key(text, quote_at + 1, content_end)
+            else emb_start,
+        )
+        is_whole_item = (
+            _LIST_CHUNK_ITEM_END_RE.match(text, end, stop) is not None
+            or _continues_list_chunk(
+                text,
+                end,
+                first,
+                first_run,
+                list_opened,
+                around,
+                stop,
+                pair_memo,
+                end_cache,
+            )
+        )
+      elif (
+          not established
+          and (
+              emb_start < content_end
+              or _starts_sensitive_flag_or_key(text, quote_at + 1, stop)
+          )
+          and not _continues_list_chunk(
+              text,
+              end,
+              first,
+              first_run,
+              list_opened,
+              around,
+              stop,
+              pair_memo,
+              end_cache,
+          )
+      ):
+        hit_at = min(
+            hit_at, emb_start if emb_start < content_end else quote_at + 1
+        )
+      if hit_at < content_end:
+        has_delimited_key = True
+        cut_at = hit_at
+        break
+    key_info = (
+        None
+        if established
+        else _key_before_value(text, quote_at + 1, content_end)
+    )
+    if (
+        key_info is not None
+        and key_info[0] > quote_at + 1
+        and text[key_info[0] - 1] in " \t,;(&|"
+        and is_sensitive_key(text[key_info[0] : key_info[1]])
+        and not _continues_list_chunk(
+            text,
+            end,
+            first,
+            first_run,
+            list_opened,
+            around,
+            stop,
+            pair_memo,
+            end_cache,
+        )
+    ):
+      has_delimited_key = True
+      if unquoted_scan_from == -1 and quoted_scan_from == -1:
+        flag_at = _next_sensitive_list_flag(
+            text, quote_at + 1, stop, next_flag_cache
+        )
+        cut_at = min(flag_at, key_info[0] - 1)
+      break
+    glued_at, is_unquoted_glue, empty_end = _adj_empty_glued_end(
+        text, end, quote, run, stop
+    )
+    if first_iter:
+      if content_end == quote_at + 1 and empty_end > end:
+        empty_prefix_end = empty_end
+      first_iter = False
+    if glued_at != -1:
+      if (
+          established
+          and not is_unquoted_glue
+          and content_end > quote_at + 1
+          and unquoted_scan_from == -1
+      ):
+        break
+      if (
+          quote_only_prefix
+          and not established
+          and content_end > quote_prefix_from
+      ):
+        if (
+            text[quote_prefix_from:content_end].strip("'\"\\ \t")
+            and _GLUE_RUN_RE.fullmatch(text, quote_prefix_from, content_end)
+            is None
+        ):
+          quote_only_prefix = False
+        quote_prefix_from = content_end
+      if (
+          glued_key_from == -1
+          and (not established or content_end == quote_at + 1)
+          and _starts_sensitive_flag_or_key(text, glued_at, stop)
+      ):
+        if established or quote_only_prefix:
+          collided = True
+          glued_empty_key_at = glued_at
+          glued_empty_opening = "" if is_unquoted_glue else "\\" * run + quote
+          break
+        glued_key_from = content_end
+      if is_unquoted_glue:
+        if unquoted_scan_from == -1:
+          unquoted_scan_from = glued_at
+      elif quoted_glue_start == -1:
+        quoted_glue_start = glued_at
+        quoted_scan_from = glued_at
+        quoted_delim_from = glued_at
+      end = glued_at
+      continue
+    if empty_end > end:
+      end = empty_end
+      break
+    if _AFTER_STRING_RE.match(text, end, stop) is None and not (
+        quote == "'"
+        and run
+        and (after_q := _backslash_run_end(text, end, stop)) < stop
+        and text[after_q] == "'"
+        and after_q - end == run
+    ):
+      if (
+          glued_key_from == -1
+          and (not established or content_end == quote_at + 1)
+          and _starts_sensitive_flag_or_key(text, end, stop)
+      ):
+        if content_end == quote_at + 1:
+          collided = True
+          glued_empty_key_at = end
+          break
+        kf = content_end
+        while kf > quote_at + 1 and text[kf - 1] in " \t":
+          kf -= 1
+        if kf > quote_at + 1 and text[kf - 1] == "-":
+          dash_at = kf - 1
+          if dash_at == quote_at + 1 or text[dash_at - 1] in " \t\r\n'\"":
+            kf = dash_at
+            while kf > quote_at + 1 and text[kf - 1] in " \t":
+              kf -= 1
+            if kf > quote_at + 1 and text[kf - 1] in "\r\n":
+              kf -= 1
+          elif (esc_at := _escape_start_before(text, quote_at + 1, dash_at)) < dash_at:
+            kf = esc_at
+          else:
+            kf = content_end
+        else:
+          kf = content_end
+        glued_key_from = kf
+      if content_end == quote_at + 1:
+        if unquoted_scan_from == -1:
+          unquoted_scan_from = end
+        continue
+      if content_end < quote_at + 1 or not (
+          _is_word_char(text, content_end - 1, stop)
+          or established
+          and quote == first
+          and run == first_run
+          and text[content_end - 1] in "=:"
+      ):
+        if unquoted_scan_from != -1 or quoted_scan_from != -1:
+          continue
+        collided = True
+        break
+      continue
+    break
+  if known is not None:
+    end, closed, collided, has_delimited_key, cut_at, unquoted_scan_from = known
+  limit = end - 1 if closed else end
+  if known is None and cut_at == -1 and not has_delimited_key:
+    # A key whose value is not in the chunk comes from code after a stray quote
+    # (`"x"--token="|v"`), so the chunk ends before that key.
+    if glued_key_from != -1:
+      if (
+          collided
+          or not closed
+          or not _ends_list_item(
+              text, end, _KEY_ITEM_END_RE, first, first_run, stop
+          )
+      ):
+        cut_at = glued_key_from
+    elif glued_empty_key_at != -1:
+      if established:
+        if _is_kept_key(
+            text,
+            glued_empty_key_at,
+            _KEY_ITEM_END_RE,
+            first,
+            first_run,
+            stop,
+            {},
+            glued_empty_opening,
+            1 << around.bit_length(),
+        ):
+          cut_at = quote_at + 1
+        else:
+          # The same holds from each empty string before the key.
+          limit = glued_empty_key_at - 1
+    elif (
+        closed
+        and _AFTER_STRING_RE.match(text, end, stop) is not None
+        and (key_info := _key_before_value(text, quote_at + 1, content_end))
+        is not None
+        and is_sensitive_key(text[key_info[0] : key_info[1]])
+    ):
+      key_cut_at = _before_key_delim(text, quote_at + 1, key_info[0])
+      if not _ends_list_item(text, end, item_end_re, first, first_run, stop):
+        cut_at = key_cut_at
+    has_delimited_key = cut_at != -1
+  if (
+      known is None
+      and not closed
+      and quote == "'"
+      and run
+      and unquoted_scan_from != -1
+      and _glue_delim_collides(
+          text, unquoted_scan_from, end, stop, next_key_cache
+      )
+  ):
+    collided = True
+  if (
+      known is None
+      and not closed
+      and not collided
+      and quoted_scan_from != -1
+  ):
+    if quote == "'" and run:
+      if _glue_delim_collides(
+          text, quoted_delim_from, end, stop, next_key_cache
+      ):
+        collided = True
+    else:
+      rb = text.find("]", quoted_scan_from, end)
+      while rb != -1:
+        if (
+            rb > quoted_glue_start
+            and rb + 1 < end
+            and text[rb + 1] in " \t\r\n,;)]}"
+            and not (rb >= 9 and text[rb - 9 : rb + 1] == "[REDACTED]")
+        ):
+          collided = True
+          break
+        rb = text.find("]", rb + 1, end)
+  for scan_state in scan_states:
+    cache[scan_state] = (
+        end,
+        closed,
+        collided,
+        has_delimited_key,
+        cut_at,
+        unquoted_scan_from,
+    )
+  if not (has_delimited_key or collided):
+    # A string that no quote closes ends with its line or the string around it, so
+    # a key after ``end`` is not in it.
+    scan_end = max(end, quote_at + 1)
+    red_at = (
+        -1
+        if established
+        else text.find("[REDACTED]", quote_at + 1, scan_end)
+    )
+    while red_at != -1:
+      key_info = _key_before_value(text, quote_at + 1, red_at)
+      if (
+          key_info is not None
+          and text[key_info[0] - 1] in " \t,;(&|'\"["
+          and is_sensitive_key(text[key_info[0] : key_info[1]])
+      ):
+        has_delimited_key = True
+        if not closed:
+          limit = key_info[0]
+        if unquoted_scan_from == -1 and quoted_scan_from == -1:
+          k_pos = key_info[0]
+          if k_pos >= quote_at + 3 and text[k_pos - 2 : k_pos] == "--":
+            k_pos -= 2
+          flag_at = _next_sensitive_list_flag(
+              text, quote_at + 1, stop, next_flag_cache
+          )
+          emb_start, _ = _next_embedded_sensitive_key(
+              text, quote_at + 1, stop, next_key_cache
+          )
+          hit = min(flag_at, emb_start, k_pos)
+          if hit >= quote_at + 1:
+            cut_at = hit
+        break
+      red_at = text.find("[REDACTED]", red_at + 10, scan_end)
+    if not has_delimited_key and (closed or unquoted_scan_from == -1):
+      flag_at = _next_sensitive_list_flag(
+          text, quote_at + 1, stop, next_flag_cache
+      )
+      bisected_flag = (
+          flag_at < scan_end
+          and len(next_flag_cache) >= 4
+          and next_flag_cache[1] == flag_at
+          and next_flag_cache[2] > scan_end
+      )
+      hit_at = flag_at
+      if (
+          not (closed or established)
+          and unquoted_scan_from == -1
+          and quoted_scan_from == -1
+      ):
+        emb_start, emb_end = _next_embedded_sensitive_key(
+            text, quote_at + 1, stop, next_key_cache
+        )
+        if emb_start < scan_end and text[emb_end:scan_end].strip():
+          hit_at = min(hit_at, emb_start)
+        if _starts_sensitive_flag_or_key(text, quote_at + 1, scan_end):
+          hit_at = quote_at + 1
+      if hit_at < scan_end and (
+          bisected_flag
+          or not (
+              established
+              and closed
+              and _ends_list_item(text, end, item_end_re, first, first_run, stop)
+          )
+      ):
+        has_delimited_key = True
+        if bisected_flag or (unquoted_scan_from == -1 and quoted_scan_from == -1):
+          cut_at = flag_at if bisected_flag else hit_at
+        limit = min(limit, hit_at)
+  if unquoted_scan_from != -1 or quoted_scan_from != -1:
+    limit = min(limit, empty_prefix_end)
+  if cut_at != -1:
+    limit = min(limit, quote_at + 1)
+    if (
+        not established
+        and not is_whole_item
+        and text[quote_at + 1 : quote_at + 2] in (" ", "\t")
+    ):
+      # The quote may be a stray one, and what follows it no value of the flag
+      # (`'-p'' tool --token='v'`).
+      cut_at = quote_at + 1
+  clean = not (has_delimited_key or collided)
+  cache[key] = (quote_at, limit, closed, clean, collided, cut_at)
+  return closed, clean, collided, cut_at
+
+
+def _cut_list_value(
+    text: str,
+    spans: list[tuple[int, int, str, int, int]],
+    first_span: int,
+    key_at: int,
+) -> None:
+  """Takes what comes from ``key_at`` on out of the ``spans`` of a value, of which the
+  first is that of a flag, keeping any range that holds a sensitive list flag so the
+  outer scan never moves backward. This is bigquery_rest._diag_cut_list_value."""
+  popped: list[tuple[int, int, str, int, int]] = []
+  while len(spans) > first_span and spans[-1][1] > key_at:
+    popped.append(spans.pop())
+  if not popped:
+    return
+  limit = popped[0][1]
+  cut = popped.pop()
+  prefix_end = key_at
+  while prefix_end > cut[0] and text[prefix_end - 1] in " \t\\'\"":
+    prefix_end -= 1
+  if prefix_end > cut[0]:
+    spans.append((cut[0], prefix_end, *cut[2:]))
+  elif len(spans) == first_span + 1:
+    # Nothing but the flag is left.
+    spans.pop()
+  flag_at = _next_sensitive_list_flag(
+      text, max(cut[0], key_at), limit, [-1, -1]
+  )
+  if flag_at < cut[1]:
+    spans.append((flag_at, cut[1], *cut[2:]))
+    spans.extend(reversed(popped))
+  elif flag_at < limit:
+    for span in reversed(popped):
+      if span[1] > flag_at:
+        spans.append(span)
+
+
 def _collect_list_flag_spans(
     text: str, nul_bounds: tuple[int, ...]
 ) -> list[tuple[int, int, str, int, int]]:
@@ -22560,7 +24150,16 @@ def _collect_list_flag_spans(
   spans: list[tuple[int, int, str, int, int]] = []
   cursor = [0, 0, 0, 0, 0]
   memo: dict[Any, Any] = {}
-  end_cache: dict[tuple[str, int, int, int], tuple[int, int, int, bool]] = {}
+  pair_memo: dict[tuple[int, int, int, bool], bool] = {}
+  end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]] = {}
+  chunk_close_cache: dict[tuple[str | int, ...], tuple[int, ...]] = {}
+  empty_cache: dict[tuple[str, int], tuple[int, int, bool]] = {}
+  esc_empty_cache: dict[int, tuple[int, int, bool]] = {}
+  cont_cache: dict[int, tuple[int, int, bool]] = {}
+  next_flag_cache = [-1, -1]
+  next_key_cache = [-1, -1, -1]
+  kept_key_cache: dict[str, Any] = {}
+  cache_stop = -1
   pos = 0
   while (m := _LIST_FLAG_RE.search(text, pos)) is not None:
     # The next item may be a flag too.
@@ -22574,46 +24173,564 @@ def _collect_list_flag_spans(
       continue
     nb_idx = bisect_right(nul_bounds, quote_at)
     stop = nul_bounds[nb_idx] if nb_idx < len(nul_bounds) else len(text)
+    if stop != cache_stop:
+      pair_memo.clear()
+      end_cache.clear()
+      chunk_close_cache.clear()
+      empty_cache.clear()
+      esc_empty_cache.clear()
+      cont_cache.clear()
+      next_flag_cache[:] = (-1, -1)
+      next_key_cache[:] = (-1, -1, -1)
+      cache_stop = stop
     # A quote in an item before the flag opens no string of JSON (`['"', '--password'`).
     opened = around = _open_dq_levels(text, cursor, m.start(4))
     for level in (0, 1, 3, 7):
-      if opened & (level + 1) and not _starts_json_string(
-          text, m.start(4), level, memo
-      ):
-        around &= ~(level + 1)
+      if opened & (level + 1):
+        if _unquoted_dq_open_at(text, m.start(4), level, memo) == -1:
+          opened &= ~(level + 1)
+          around &= ~(level + 1)
+        elif not _starts_json_string(text, m.start(4), level, memo):
+          around &= ~(level + 1)
     first_chunk = True
+    flag_first = False
+    after_flag = False
+    is_plain = False
+    is_redacted_before = False
+    kept_key_cache.clear()
+    pending_flag: tuple[int, int] | None = None
+    first_span = len(spans)
     while True:
       start = quote_at + 1
       run = _leading_backslashes(text, quote_at)
       end, closed = _list_string_end(text, quote_at, around, stop, end_cache)
       val_end = end - 1 - run if closed else end
-      if first_chunk and (
-          text.startswith("--", start, val_end)
-          or (
-              val_end - start == 2
-              and _SHORT_FLAG_RE.match(text, start, val_end) is not None
+      is_marker = val_end - start == 10 and text.startswith("[REDACTED]", start)
+      is_blank = _BLANK_RE.match(text, start, val_end).end() == val_end
+      if first_chunk:
+        flag_first = text.startswith("--", start, val_end) or (
+            val_end - start == 2
+            and _SHORT_FLAG_RE.match(text, start, val_end) is not None
+        )
+        after_flag = flag_first
+        # A marker may stand for a flag that an earlier pass masked.
+        is_plain = not (flag_first or is_marker)
+        first_chunk = False
+      elif val_end > start:
+        flag_first = False
+      if pending_flag is not None and not is_blank:
+        p_start, p_end = pending_flag
+        if not _is_already_redacted_val(text[p_start:p_end]):
+          spans.append((p_start, p_end, REDACTED, 1, 1))
+        pending_flag = None
+      is_flag_first = flag_first
+      if not is_blank:
+        is_redacted_before = is_marker
+        is_plain = is_plain or not (after_flag or is_marker)
+      if not closed:
+        has_continuation = False
+      else:
+        cached_cont = cont_cache.get(end)
+        if cached_cont is None:
+          next_start = _LINE_GAP_RE.match(text, end, stop).end()
+          next_quote_at = _backslash_run_end(text, next_start, stop)
+          raw_ends_json = (
+              text[next_quote_at : next_quote_at + 1] == '"'
+              and _match_json_string_end(text, next_quote_at, stop) is not None
           )
-      ):
-        break
-      first_chunk = False
-      if val_end > start and not _is_already_redacted_val(text[start:val_end]):
-        spans.append((start, val_end, REDACTED, 1, 1))
-      pos = end
-      start = _LINE_GAP_RE.match(text, end, stop).end()
-      quote_at = _backslash_run_end(text, start, stop)
-      if (
-          not closed
-          or text[quote_at : quote_at + 1] not in ("'", '"')
-          or not _fits_list_quote(text[quote_at], quote_at - start, first, first_run)
-          or text[quote_at] == '"'
-          and (
-              opened & (quote_at - start + 1)
-              and not _is_word_char(text, quote_at + 1, stop)
-              # Quotes before the list may hide that a string of JSON is open here.
-              or _JSON_STRING_END_RE.match(text, quote_at, stop) is not None
+          cached_cont = (next_start, next_quote_at, raw_ends_json)
+          cont_cache[end] = cached_cont
+        next_start, next_quote_at, raw_ends_json = cached_cont
+        next_run = next_quote_at - next_start
+        next_q = text[next_quote_at : next_quote_at + 1]
+        same_dq = first == '"' and next_q == '"' and next_run == first_run
+        ends_json = raw_ends_json and not (same_dq and next_start > end)
+        # Where an earlier pass cut the next string. That pass put a marker before
+        # the key there if it masked text of that string.
+        earlier_cut_at = -1
+        if (
+            is_redacted_before and not is_flag_first and next_q in ("'", '"')
+        ):
+          has_marker = text.startswith("[REDACTED]", next_quote_at + 1)
+          cut_at = next_quote_at + (11 if has_marker else 1)
+          if _is_kept_key(
+              text,
+              cut_at,
+              _LIST_CHUNK_ITEM_END_RE,
+              first,
+              first_run,
+              stop,
+              kept_key_cache,
+              text[next_start : next_quote_at + 1],
+              1 << around.bit_length(),
+          ):
+            earlier_cut_at = cut_at
+        is_stray_quote = False
+        check_unclosed = False
+        chunk_closed = False
+        chunk_collided = False
+        chunk_cut_at = -1
+        adj_empty_cont = (
+            next_start == end
+            and next_q in ("'", '"')
+            and _is_adj_empty_continuation(
+                text, next_quote_at, next_q, next_run, stop, empty_cache
+            )
+        )
+        # All of a value that starts with no flag is secret, whatever keys, quotes, and
+        # backslashes it holds. Only a quote that may close a string around the list
+        # may end it.
+        is_secret = (
+            is_plain
+            and not raw_ends_json
+            and _STRAY_QUOTE_FLAG_RE.match(text, next_quote_at, stop) is None
+            and not (
+                next_q == '"'
+                and opened & (next_run + 1)
+                and not _is_word_char(text, next_quote_at + 1, stop)
+            )
+        )
+        if is_secret and next_q in ("'", '"'):
+          next_end, _ = _list_string_end(
+              text, next_quote_at, around, stop, end_cache
           )
-      ):
+          flag_at = _next_sensitive_list_flag(
+              text, next_quote_at + 1, stop, next_flag_cache
+          )
+          # No string holds another item of the list with its own kind of quote,
+          # nor bisects a nested sensitive list flag before its value begins.
+          is_secret = flag_at >= next_end or (
+              not text.startswith(
+                  "\\" * next_run + next_q,
+                  _LINE_GAP_RE.match(text, flag_at + 1, stop).end(),
+              )
+              and not (
+                  len(next_flag_cache) >= 4
+                  and next_flag_cache[1] == flag_at
+                  and next_flag_cache[2] > next_end
+              )
+          )
+        if is_secret:
+          pass
+        elif not ends_json and not adj_empty_cont:
+          if next_q == '"' and (opened & (next_run + 1)):
+            if not _is_word_char(text, next_quote_at + 1, stop):
+              if not same_dq:
+                is_stray_quote = True
+              elif _quotes_pair_up(
+                  text,
+                  next_quote_at + 1,
+                  next_run + 1,
+                  around & next_run,
+                  False,
+                  stop,
+                  pair_memo,
+              ):
+                is_stray_quote = True
+              elif _AFTER_STRING_RE.match(text, next_quote_at + 1, stop) is not None:
+                chunk_closed, chunk_clean, _, chunk_cut_at = _list_chunk_state(
+                    text,
+                    next_quote_at,
+                    '"',
+                    next_run,
+                    next_run + 1,
+                    around & next_run,
+                    stop,
+                    chunk_close_cache,
+                    first,
+                    first_run,
+                    opened,
+                    around,
+                    pair_memo,
+                    end_cache,
+                    next_flag_cache,
+                    next_key_cache,
+                    not is_flag_first,
+                    after_flag,
+                )
+                is_stray_quote = not chunk_clean or (
+                    not chunk_closed
+                    and _AFTER_PUNCT_STRAY_RE.match(
+                        text, next_quote_at + 1, stop
+                    )
+                    is not None
+                )
+          elif (
+              next_q in ("'", '"')
+              and (next_start == end or raw_ends_json)
+              and (
+                  _AFTER_STRING_RE.match(text, next_quote_at + 1, stop)
+                  is not None
+                  or (
+                      next_q == "'"
+                      and next_run > 0
+                      and (
+                          after_em := _backslash_run_end(
+                              text, next_quote_at + 1, stop
+                          )
+                      )
+                      < stop
+                      and text[after_em] == "'"
+                      and after_em - (next_quote_at + 1) == next_run
+                  )
+              )
+          ):
+            q_opened = (around & next_run) if next_q == '"' else around
+            q_unit = (
+                next_run + 1 if next_q == '"' else 1 << around.bit_length()
+            )
+            chunk_closed, chunk_clean, chunk_collided, chunk_cut_at = (
+                _list_chunk_state(
+                    text,
+                    next_quote_at,
+                    next_q,
+                    next_run,
+                    q_unit,
+                    q_opened,
+                    stop,
+                    chunk_close_cache,
+                    first,
+                    first_run,
+                    opened,
+                    around,
+                    pair_memo,
+                    end_cache,
+                    next_flag_cache,
+                    next_key_cache,
+                    not is_flag_first,
+                    after_flag,
+                )
+            )
+            is_empty_next = (
+                (after_em := _backslash_run_end(text, next_quote_at + 1, stop))
+                < stop
+                and text[after_em] == next_q
+                and after_em - (next_quote_at + 1) == next_run
+            )
+            punct_stray = (
+                _AFTER_PUNCT_STRAY_RE.match(text, next_quote_at + 1, stop)
+                is not None
+            )
+            closed_punct_stray = (
+                punct_stray
+                and text[next_quote_at + 1 : next_quote_at + 2] not in " \t"
+            )
+            esc_empty_stray = False
+            if is_flag_first and is_empty_next and next_q == "'" and next_run > 0:
+              em_start = after_em + 1
+              em_cached = esc_empty_cache.get(next_run)
+              if (
+                  em_cached is not None
+                  and em_cached[0] <= em_start <= em_cached[1]
+                  and (em_start - em_cached[0]) % (2 * (next_run + 1)) == 0
+              ):
+                esc_empty_stray = em_cached[2]
+              else:
+                em_cur = em_start
+                while True:
+                  em_o = _backslash_run_end(text, em_cur, stop)
+                  if em_o >= stop or text[em_o] != "'" or em_o - em_cur != next_run:
+                    break
+                  em_c = _backslash_run_end(text, em_o + 1, stop)
+                  if (
+                      em_c >= stop
+                      or text[em_c] != "'"
+                      or em_c - (em_o + 1) != next_run
+                  ):
+                    break
+                  em_cur = em_c + 1
+                esc_empty_stray = (
+                    _AFTER_PUNCT_STRAY_RE.match(text, em_cur, stop) is not None
+                )
+                esc_empty_cache[next_run] = (em_start, em_cur, esc_empty_stray)
+            if chunk_closed and (
+                (is_flag_first and not chunk_clean)
+                or (
+                    (
+                        (
+                            closed_punct_stray
+                            and (
+                                after_flag
+                                or _STRAY_QUOTE_FLAG_RE.match(
+                                    text, next_quote_at, stop
+                                )
+                                is not None
+                            )
+                        )
+                        or raw_ends_json
+                    )
+                    and chunk_collided
+                )
+                or esc_empty_stray
+                or (
+                    is_flag_first
+                    and (next_q == '"' or next_run == 0)
+                    and _quotes_pair_up(
+                        text,
+                        next_quote_at + 1,
+                        q_unit,
+                        q_opened,
+                        False,
+                        stop,
+                        pair_memo,
+                    )
+                    and (
+                        not is_empty_next
+                        or _AFTER_PUNCT_STRAY_RE.match(
+                            text, after_em + 1, stop
+                        )
+                        is not None
+                    )
+                )
+            ):
+              is_stray_quote = True
+            elif not chunk_closed and is_flag_first and not is_empty_next:
+              is_stray_quote = True
+            elif not chunk_closed and is_flag_first and next_start > end:
+              check_unclosed = True
+          elif is_flag_first and next_q in ("'", '"'):
+            q_opened = (around & next_run) if next_q == '"' else around
+            q_unit = (
+                next_run + 1 if next_q == '"' else 1 << around.bit_length()
+            )
+            chunk_closed, chunk_clean, _, chunk_cut_at = _list_chunk_state(
+                text,
+                next_quote_at,
+                next_q,
+                next_run,
+                q_unit,
+                q_opened,
+                stop,
+                chunk_close_cache,
+                first,
+                first_run,
+                opened,
+                around,
+                pair_memo,
+                end_cache,
+                next_flag_cache,
+                next_key_cache,
+            )
+            if not chunk_clean or (
+                _AFTER_PUNCT_STRAY_RE.match(text, next_quote_at + 1, stop)
+                is not None
+                and (
+                    not chunk_closed
+                    or (
+                        (next_q == '"' or next_run == 0)
+                        and _quotes_pair_up(
+                            text,
+                            next_quote_at + 1,
+                            q_unit,
+                            q_opened,
+                            False,
+                            stop,
+                            pair_memo,
+                        )
+                    )
+                )
+            ):
+              is_stray_quote = True
+            elif not chunk_closed and next_start > end:
+              check_unclosed = True
+          elif next_q in ("'", '"') and _fits_list_quote(
+              next_q, next_run, first, first_run
+          ):
+            q_opened = (around & next_run) if next_q == '"' else around
+            q_unit = (
+                next_run + 1 if next_q == '"' else 1 << around.bit_length()
+            )
+            chunk_closed, _, chunk_collided, chunk_cut_at = _list_chunk_state(
+                text,
+                next_quote_at,
+                next_q,
+                next_run,
+                q_unit,
+                q_opened,
+                stop,
+                chunk_close_cache,
+                first,
+                first_run,
+                opened,
+                around,
+                pair_memo,
+                end_cache,
+                next_flag_cache,
+                next_key_cache,
+                True,
+                after_flag,
+            )
+            if chunk_cut_at != -1:
+              is_stray_quote = True
+          if check_unclosed:
+            # What comes after its line or the string of JSON around it is not in it.
+            next_end, _ = _list_string_end(
+                text, next_quote_at, around, stop, end_cache
+            )
+            is_stray_quote = _next_sensitive_list_flag(
+                text, next_quote_at + 1, stop, next_flag_cache
+            ) < next_end or _glue_delim_collides(
+                text, next_quote_at + 1, next_end, stop, next_key_cache
+            )
+        elif not ends_json and next_q in ("'", '"'):
+          q_opened = (around & next_run) if next_q == '"' else around
+          q_unit = next_run + 1 if next_q == '"' else 1 << around.bit_length()
+          _, chunk_clean, _, chunk_cut_at = _list_chunk_state(
+              text,
+              next_quote_at,
+              next_q,
+              next_run,
+              q_unit,
+              q_opened,
+              stop,
+              chunk_close_cache,
+              first,
+              first_run,
+              opened,
+              around,
+              pair_memo,
+              end_cache,
+              next_flag_cache,
+              next_key_cache,
+              not is_flag_first,
+              after_flag,
+          )
+          if is_flag_first and not chunk_clean:
+            is_stray_quote = True
+        if earlier_cut_at != -1 and not is_plain:
+          chunk_cut_at = earlier_cut_at
+        if (
+            chunk_cut_at != -1
+            and not ends_json
+            and _fits_list_quote(next_q, next_run, first, first_run)
+        ):
+          prefix_start = next_quote_at + 1
+          prefix_end = chunk_cut_at
+          while prefix_end > prefix_start:
+            ch = text[prefix_end - 1]
+            if ch in " \t":
+              prefix_end -= 1
+              continue
+            if ch != first and ch != next_q:
+              break
+            bs = _leading_backslashes(text, prefix_end - 1)
+            if (
+                prefix_end - (1 + first_run) >= prefix_start
+                and ch == first
+                and (
+                    bs % (2 * (first_run + 1)) == first_run
+                    if first == '"'
+                    else (
+                        bs % 2 == 0
+                        if first_run == 0
+                        else bs >= first_run
+                        and (bs - first_run) % (4 * first_run) == 0
+                    )
+                )
+            ):
+              prefix_end -= 1 + first_run
+            elif (
+                prefix_end - (1 + next_run) >= prefix_start
+                and ch == next_q
+                and (
+                    bs % (2 * (next_run + 1)) == next_run
+                    if next_q == '"'
+                    else (
+                        bs % 2 == 0
+                        if next_run == 0
+                        else bs >= next_run
+                        and (bs - next_run) % (4 * next_run) == 0
+                    )
+                )
+            ):
+              prefix_end -= 1 + next_run
+            else:
+              break
+          if text[prefix_start:prefix_end].strip():
+            if pending_flag is not None:
+              p_start, p_end = pending_flag
+              if not _is_already_redacted_val(text[p_start:p_end]):
+                spans.append((p_start, p_end, REDACTED, 1, 1))
+            if val_end > start and not _is_already_redacted_val(
+                text[start:val_end]
+            ):
+              spans.append((start, val_end, REDACTED, 1, 1))
+            if not _is_already_redacted_val(text[prefix_start:prefix_end]):
+              spans.append((prefix_start, prefix_end, REDACTED, 1, 1))
+            pos = chunk_cut_at
+            break
+          is_stray_quote = True
+        has_continuation = (
+            next_q in ("'", '"')
+            and _fits_list_quote(next_q, next_run, first, first_run)
+            # Quotes before the list may hide that a string of JSON is open here.
+            and not (ends_json or is_stray_quote)
+        )
+      if is_flag_first and not has_continuation:
         break
+      if is_flag_first and text[quote_at] not in text[start:val_end]:
+        if pending_flag is None and val_end > start:
+          pending_flag = (start, val_end)
+      else:
+        flag_first = False
+        bisected_at = -1
+        if val_end > start:
+          f_at = _next_sensitive_list_flag(text, start, stop, next_flag_cache)
+          if (
+              f_at < val_end
+              and len(next_flag_cache) >= 4
+              and next_flag_cache[1] == f_at
+              and next_flag_cache[2] > val_end
+          ):
+            bisected_at = f_at
+            val_end = f_at
+            has_continuation = False
+        if (
+            val_end > start
+            and (is_plain or not is_blank)
+            and not _is_already_redacted_val(text[start:val_end])
+        ):
+          spans.append((start, val_end, REDACTED, 1, 1))
+        if bisected_at != -1:
+          pos = bisected_at
+        elif not closed:
+          sep = end
+          while sep > start and text[sep - 1] in " \t\r":
+            sep -= 1
+          pos = sep - 1 if sep > start and text[sep - 1] == "," else end
+        else:
+          pos = end
+      if not has_continuation:
+        if after_flag:
+          key_at, _ = _next_embedded_sensitive_key(
+              text, m.end(), stop, next_key_cache
+          )
+          item_end_re = _LIST_CHUNK_ITEM_END_RE
+          key_info = _key_before_value(
+              text, start, val_end - _leading_backslashes(text, val_end)
+          )
+          if key_info is not None and is_sensitive_key(
+              text[key_info[0] : key_info[1]]
+          ):
+            # The value of a key at the end may come after the string.
+            item_end_re = _KEY_ITEM_END_RE
+            is_flag_key = text.endswith("--", start, key_info[0])
+            key_at = min(key_at, key_info[0] - 2 * is_flag_key)
+          if key_at < end and not (
+              closed
+              and (
+                  item_end_re.match(text, end, stop) is not None
+                  or raw_ends_json
+                  and opened & (next_run + 1)
+                  or _STRAY_QUOTE_FLAG_RE.match(text, next_quote_at, stop)
+                  is not None
+              )
+          ):
+            # The value does not end with its item, so text after it may be the value
+            # of a key in it. Leave all from that key on to what redacts such keys.
+            _cut_list_value(text, spans, first_span, key_at)
+        break
+      quote_at = next_quote_at
   return spans
 
 
@@ -22643,6 +24760,7 @@ def _collect_spans_in_pass(
   nul_bounds_set = frozenset(nul_bounds) if nul_bounds else frozenset()
   spans = list(pattern_spans)
   assign_vals: list[tuple[int, int, int, bool, frozenset[str]]] = []
+  items: list[tuple[int, int, str, int, int]] = []
   mapping_spans: list[tuple[int, int, str, int, int]] = []
   pair_memo: dict[tuple[int, int, int, bool], bool] = {}
   cli_line_cache = [-1]
@@ -22697,6 +24815,12 @@ def _collect_spans_in_pass(
             break
           if not is_sensitive_key(text[f_start + 2 : b]):
             continue
+          b_q = _backslash_run_end(text, b, n)
+          b_stop = (
+              _CLI_STOP_CHARS
+              if b_q < n and text[b_q] in ("'", '"')
+              else _FLAG_STOP_CHARS
+          )
           val_end = _scan_assign_val_end(
               text,
               b,
@@ -22707,6 +24831,7 @@ def _collect_spans_in_pass(
               quote_cursor=cli_quote_cursor,
               quote_find_cache=cli_quote_find_cache,
               pair_memo=pair_memo,
+              later_chars=None if b_stop is _CLI_STOP_CHARS else _FLAG_STOP_CHARS,
           )
           if val_end <= b:
             continue
@@ -22719,8 +24844,8 @@ def _collect_spans_in_pass(
               or (val == "-" and val_end < f_end_eff)
           ):
             continue
-          assign_vals.append((len(spans), b, val_end, False, _CLI_STOP_CHARS))
-          spans.append(_assign_val_span(text, b, val_end))
+          assign_vals.append((len(spans), b, val_end, False, b_stop))
+          spans.append(_assign_val_span(text, b, val_end, is_flag=True))
           cli_pos = max(f_end_eff, val_end)
           handled_boundary = True
           break
@@ -22748,6 +24873,12 @@ def _collect_spans_in_pass(
         ):
           cli_pos = val_start
           continue
+        val_q = _backslash_run_end(text, val_start, n)
+        flag_stop = (
+            _CLI_STOP_CHARS
+            if val_q < n and text[val_q] in ("'", '"')
+            else _FLAG_STOP_CHARS
+        )
         val_end = _scan_assign_val_end(
             text,
             val_start,
@@ -22759,6 +24890,7 @@ def _collect_spans_in_pass(
             quote_cursor=cli_quote_cursor,
             quote_find_cache=cli_quote_find_cache,
             pair_memo=pair_memo,
+            later_chars=None if flag_stop is _CLI_STOP_CHARS else _FLAG_STOP_CHARS,
         )
         if val_end <= val_start:
           cli_pos = dd if dd != -1 else val_start
@@ -22787,9 +24919,9 @@ def _collect_spans_in_pass(
           cli_pos = val_end
           continue
         assign_vals.append(
-            (len(spans), val_start, val_end, False, _CLI_STOP_CHARS)
+            (len(spans), val_start, val_end, False, flag_stop)
         )
-        spans.append(_assign_val_span(text, val_start, val_end))
+        spans.append(_assign_val_span(text, val_start, val_end, is_flag=True))
         cli_pos = val_end
       else:
         cli_pos = dd if dd != -1 else f_end
@@ -22837,6 +24969,9 @@ def _collect_spans_in_pass(
     prior_intervals = _merge_intervals(spans)
     prior_starts = [s for s, _ in prior_intervals]
     prior_ends = [e for _, e in prior_intervals]
+    list_item_intervals = _merge_intervals(items) if items else []
+    list_item_starts = [s for s, _ in list_item_intervals]
+    list_item_ends = [e for _, e in list_item_intervals]
     n_prior = len(prior_starts)
     p_idx = 0
     prev_env_end = 0
@@ -22953,6 +25088,8 @@ def _collect_spans_in_pass(
           quote_find_cache=env_quote_find_cache,
           pair_memo=pair_memo,
           later_chars=later_chars,
+          prior_starts=list_item_starts,
+          prior_ends=list_item_ends,
       )
       if val_end <= val_start:
         pos = eq + 1
@@ -22970,7 +25107,13 @@ def _collect_spans_in_pass(
       )
       # The quotes stay after an escaped break, as in bigquery_rest.
       spans.append(
-          _assign_val_span(text, val_start, val_end, val_start > sep_end)
+          _assign_val_span(
+              text,
+              val_start,
+              val_end,
+              val_start > sep_end,
+              is_flag=later_chars is _FLAG_STOP_CHARS,
+          )
       )
       prev_env_end = val_end
       pos = val_end
@@ -23054,7 +25197,13 @@ def _collect_spans_in_pass(
       if tail_end > str_end:
         grown[inner] = i
     if tail_end > val_end:
-      spans[i] = _assign_val_span(text, val_start, tail_end, keep_quotes)
+      spans[i] = _assign_val_span(
+          text,
+          val_start,
+          tail_end,
+          keep_quotes,
+          is_flag=stop_chars in (_CLI_STOP_CHARS, _FLAG_STOP_CHARS),
+      )
       if before_key and _glued_after_quote(text, tail_end):
         # Without quotes, bigquery_rest would take that key for a part of the
         # value.

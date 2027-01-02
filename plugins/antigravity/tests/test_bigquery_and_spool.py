@@ -5645,7 +5645,7 @@ class RedactDiagnosticTests(unittest.TestCase):
                 "password=[REDACTED]&x_token='[REDACTED]' x",
             ),
             # The marker is in quotes when more text is glued to it.
-            ("""api_key="v_secret_token="v_secret"-x""", "api_key='[REDACTED]'-x"),
+            ("""api_key="v_secret_token="v_secret"-x""", 'api_key="[REDACTED]"-x'),
         ]
         # In JSON, the quote after the apostrophe opens a string or a value.
         nested = [
