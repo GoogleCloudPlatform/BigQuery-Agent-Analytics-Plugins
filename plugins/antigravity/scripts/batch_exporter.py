@@ -434,6 +434,7 @@ _LEFT_ALONE = object()
 _UNREADABLE = object()  # a listed file could not be read, for a reason that may pass
 _DELEGATED = object()  # a batch was not sealed: its files were left to insertAll
 _DEFERRED = object()  # a file belongs to another destination or shares an id: wait for its batch
+_CHANGED_DEFERRED = object()  # a passed-over file changed on disk: stop this batch before later files
 _BATCH_FULL = object()  # a file exceeds max_bytes for the current batch: close batch and wait
 
 # ``spool.replay_dead_letters`` names the pending file of a replay like this.
@@ -8722,6 +8723,8 @@ class _Run:
             if item is _DEFERRED:
                 rest.append(path)
                 continue
+            if item is _CHANGED_DEFERRED:
+                return batch, False, rest + [path] + todo[index + 1 :], pending_delegates
             if isinstance(item, _DeferredPath):
                 rest.append(item.path)
                 continue
@@ -9493,6 +9496,7 @@ class _Run:
                     return _DeferredPath(kept[0])
                 if path.name in self.gone:
                     return None  # no row is left
+                return _CHANGED_DEFERRED
             if taken is not None:
                 taken.update(self._unloaded_row_ids(path, envelope, destination, taken=taken))
             return _DEFERRED

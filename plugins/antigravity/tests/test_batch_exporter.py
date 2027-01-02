@@ -30692,6 +30692,256 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertEqual(retried["attempts"], 1)
             self.assertEqual(retried["superseded_event_ids"], marks)
 
+    def test_partial_streaming_retry_tracks_superseded_event_ids(self) -> None:
+        """Partial streaming marks superseded retry events without hiding final occurrences."""
+        row_a = _row("ev-stream", content=json.dumps({"text": "A"}))
+        row_b = _row("ev-stream", content=json.dumps({"text": "B"}))
+        row_c = _row("ev-stream", content=json.dumps({"text": "C"}))
+
+        def _stream_cfg() -> types.SimpleNamespace:
+            return types.SimpleNamespace(
+                gcp_project=_PROJECT,
+                dataset=_DATASET,
+                table=_TABLE,
+                location="US",
+                auto_create_table=True,
+                partition_expiration_days=None,
+                dry_run=False,
+            )
+
+        with self.subTest(case="partial_accepts_later_suppresses_stale_retry"):
+            self._fresh()
+            self.server.reply_done = True
+            retry_path = self._envelope(
+                "00000000000000000001-1-00000001.json",
+                [row_a, row_b],
+                transcript_import=True,
+            )
+            client = mock.Mock()
+            client.insert_rows.return_value = bigquery_rest.InsertOutcome(
+                kind="partial", retry_rows={0}
+            )
+            drainer._process_envelope_file(
+                retry_path,
+                self.dest,
+                _stream_cfg(),
+                client,
+                ignore_backoff=True,
+                max_retry_age_s=0,
+                batch_size=10,
+                max_batch_bytes=1024 * 1024,
+                stats=self.stats,
+                batch_mod=batch_exporter,
+            )
+            retried = spool.read_envelope(retry_path)
+            self.assertEqual(retried["rows"], [row_a])
+            self.assertEqual(retried.get("superseded_event_ids"), ["ev-stream"])
+            # Hold retry file in backoff while [A, B] is imported again via load jobs.
+            retried["next_attempt_at"] = self.clock.wall + 3600
+            spool.write_envelope_atomic(self.dest, retried, filename=retry_path.name)
+            real_read = spool._open_regular_nofollow_read
+
+            def _unreadable_retry(
+                p: Path,
+                _orig: Any = real_read,
+                _target: str = retry_path.name,
+            ) -> bytes:
+                if p.name == _target:
+                    raise OSError(errno.EACCES, "temporarily unreadable")
+                return _orig(p)
+
+            with mock.patch.object(
+                spool, "_open_regular_nofollow_read", side_effect=_unreadable_retry
+            ):
+                self._envelope(
+                    "00000000000000000002-1-00000002.json",
+                    [row_a],
+                    transcript_import=True,
+                )
+                self._run(force=True)
+                self._envelope(
+                    "00000000000000000003-1-00000003.json",
+                    [row_b],
+                    transcript_import=True,
+                )
+                self._run(force=True)
+            self.assertEqual([r["content"]["text"] for r in self.server.table], ["A", "B"])
+            res = self._run(force=True)
+            self.assertFalse(retry_path.exists())
+            self.assertEqual(res.delegate, ())
+            self.assertEqual([r["content"]["text"] for r in self.server.table], ["A", "B"])
+
+        with self.subTest(case="partial_retries_final_occurrence_still_sends"):
+            self._fresh()
+            self.server.reply_done = True
+            retry_path = self._envelope(
+                "00000000000000000001-1-00000001.json",
+                [row_a, row_b],
+                transcript_import=True,
+            )
+            client = mock.Mock()
+            client.insert_rows.return_value = bigquery_rest.InsertOutcome(
+                kind="partial", retry_rows={1}
+            )
+            drainer._process_envelope_file(
+                retry_path,
+                self.dest,
+                _stream_cfg(),
+                client,
+                ignore_backoff=True,
+                max_retry_age_s=0,
+                batch_size=10,
+                max_batch_bytes=1024 * 1024,
+                stats=self.stats,
+                batch_mod=batch_exporter,
+            )
+            retried = spool.read_envelope(retry_path)
+            self.assertEqual(retried["rows"], [row_b])
+            self.assertNotIn("superseded_event_ids", retried)
+            # Load B then A via another import; the final occurrence B still reverts to B.
+            real_read = spool._open_regular_nofollow_read
+
+            def _unreadable_retry(
+                p: Path,
+                _orig: Any = real_read,
+                _target: str = retry_path.name,
+            ) -> bytes:
+                if p.name == _target:
+                    raise OSError(errno.EACCES, "temporarily unreadable")
+                return _orig(p)
+
+            with mock.patch.object(
+                spool, "_open_regular_nofollow_read", side_effect=_unreadable_retry
+            ):
+                self._envelope(
+                    "00000000000000000002-1-00000002.json",
+                    [row_b],
+                    transcript_import=True,
+                )
+                self._run(force=True)
+                self._envelope(
+                    "00000000000000000003-1-00000003.json",
+                    [row_a],
+                    transcript_import=True,
+                )
+                self._run(force=True)
+            res = self._run(force=True)
+            self.assertIn(retry_path, res.delegate)
+            dig = res.delegated_digests.get(retry_path.name)
+            snap = batch_exporter.screen_envelope_for_streaming(
+                retry_path,
+                self.dest,
+                self.cfg,
+                extract_destination=drainer._extract_destination,
+                stats={},
+                expected_digest=dig,
+            )
+            self.assertEqual(snap.envelope["rows"], [row_b])
+
+        edge_cases = (
+            (
+                "cross_sub_batch_superseded",
+                [row_a, row_b],
+                True,
+                {},
+                1,
+                [
+                    bigquery_rest.InsertOutcome(kind="partial", retry_rows={0}),
+                    bigquery_rest.InsertOutcome(kind="ok"),
+                ],
+                [row_a],
+                ["ev-stream"],
+            ),
+            (
+                "middle_accepted_later_retrying_not_marked",
+                [row_a, row_b, row_c],
+                True,
+                {},
+                10,
+                [bigquery_rest.InsertOutcome(kind="partial", retry_rows={0, 2})],
+                [row_a, row_c],
+                None,
+            ),
+            (
+                "later_sub_batch_retryable_failure_not_marked",
+                [row_a, row_b, row_c],
+                True,
+                {},
+                2,
+                [
+                    bigquery_rest.InsertOutcome(kind="partial", retry_rows={0}),
+                    bigquery_rest.InsertOutcome(kind="retry", message="transient_503"),
+                ],
+                [row_a, row_c],
+                None,
+            ),
+            (
+                "later_rejected_not_marked",
+                [row_a, row_b],
+                True,
+                {},
+                10,
+                [
+                    bigquery_rest.InsertOutcome(
+                        kind="partial", retry_rows={0}, rejected_rows={1: "invalid"}
+                    )
+                ],
+                [row_a],
+                None,
+            ),
+            (
+                "preserves_existing_superseded_and_ignores_invalid_ids",
+                [row_a, {"content": "no-id"}, {"event_id": 123}, row_b],
+                True,
+                {"superseded_event_ids": ["ev-other"]},
+                10,
+                [bigquery_rest.InsertOutcome(kind="partial", retry_rows={0, 1, 2})],
+                [row_a, {"content": "no-id"}, {"event_id": 123}],
+                ["ev-other", "ev-stream"],
+            ),
+            (
+                "non_import_not_marked",
+                [row_a, row_b],
+                False,
+                {},
+                10,
+                [bigquery_rest.InsertOutcome(kind="partial", retry_rows={0})],
+                [row_a],
+                None,
+            ),
+        )
+        for label, env_rows, is_import, extra, bsize, outcomes, exp_rows, exp_marks in edge_cases:
+            with self.subTest(case=label):
+                self._fresh()
+                env_kwargs: dict[str, Any] = dict(extra)
+                if is_import:
+                    env_kwargs["transcript_import"] = True
+                env_path = self._envelope(
+                    "00000000000000000001-1-00000001.json",
+                    env_rows,
+                    **env_kwargs,
+                )
+                client = mock.Mock()
+                client.insert_rows.side_effect = list(outcomes)
+                drainer._process_envelope_file(
+                    env_path,
+                    self.dest,
+                    _stream_cfg(),
+                    client,
+                    ignore_backoff=True,
+                    max_retry_age_s=0,
+                    batch_size=bsize,
+                    max_batch_bytes=1024 * 1024,
+                    stats=self.stats,
+                    batch_mod=batch_exporter,
+                )
+                retried = spool.read_envelope(env_path)
+                self.assertEqual(retried["rows"], exp_rows)
+                if exp_marks is None:
+                    self.assertNotIn("superseded_event_ids", retried)
+                else:
+                    self.assertEqual(retried.get("superseded_event_ids"), exp_marks)
+
     def test_deferred_unchanged_import_changes_nothing_for_later_ones(self) -> None:
         """What an import that waits for its own job has loaded already is not pending."""
         padding = "x" * 1200
@@ -31026,6 +31276,68 @@ class ChangedContentTest(_ExporterTestBase):
                     "projected_co_pending_ids", spool.read_envelope(self.dest / later)
                 )
                 self.assertEqual(flush(), ["unrelated", "v3"])
+                step_texts = [
+                    row["content"]["text"]
+                    for row in self.server.table
+                    if row["event_id"] == "ev-step"
+                ]
+                self.assertEqual(step_texts, ["v1", "v2", "v3"])
+
+    def test_passed_over_import_concurrent_rewrite_blocks_pass_one_overtake(self) -> None:
+        """A passed-over import rewritten concurrently stops pass 1 before later files overtake it."""
+        same, unrelated, other, v1, v2, v3 = (
+            _row(event_id, content=json.dumps({"text": text}))
+            for event_id, text in (
+                ("ev-same", "same"),
+                ("ev-unrelated", "unrelated"),
+                ("ev-other", "other"),
+                ("ev-step", "v1"),
+                ("ev-step", "v2"),
+                ("ev-step", "v3"),
+            )
+        )
+        cases = (
+            ("rewrite_adds_v2_same_dest", [same, other], [other, v2], "_rewrite_pending", False),
+            ("all_loaded_rewritten_to_v2", [same], [v2], "_move_aside", False),
+            ("rewrite_switches_to_batch_dest", [same, other], [other, v2], "_rewrite_pending", True),
+        )
+        for label, waiting_before, waiting_after, hook_name, switch_dest in cases:
+            with self.subTest(case=label):
+                queue, flush = self._import_queue()
+                queue(same, v1)
+                self.assertEqual(flush(), ["same", "v1"])
+                queue(unrelated)
+                queue(*waiting_before, auto_create_table=False)
+                waiting = self._pending_names()[-1]
+                queue(v3)
+                orig_hook = getattr(batch_exporter, hook_name)
+                replaced: list[str] = []
+
+                def _replace_once(
+                    dest: Path,
+                    name: str,
+                    *args: Any,
+                    _orig: Any = orig_hook,
+                    _target: str = waiting,
+                    _rows: list[dict[str, Any]] = waiting_after,
+                    _switch: bool = switch_dest,
+                    _replaced: list[str] = replaced,
+                    **kwargs: Any,
+                ) -> Any:
+                    if name == _target and not _replaced:
+                        _replaced.append(name)
+                        changed = spool.read_envelope(dest / name)
+                        changed["enqueued_at"] += 1
+                        changed["rows"] = list(_rows)
+                        if _switch:
+                            changed["destination"]["auto_create_table"] = True
+                        spool.write_envelope_atomic(dest, changed, filename=name)
+                    return _orig(dest, name, *args, **kwargs)
+
+                expected_after = [json.loads(x["content"])["text"] for x in waiting_after]
+                with mock.patch.object(batch_exporter, hook_name, _replace_once):
+                    self.assertEqual(flush(), ["unrelated", *expected_after, "v3"])
+                self.assertEqual(replaced, [waiting])
                 step_texts = [
                     row["content"]["text"]
                     for row in self.server.table
