@@ -925,12 +925,23 @@ warning.
   300 s, and with `insert_all` the other files are sent in the meantime. A
   replay of `dead-letter/` keeps the rows that the record lists as set aside,
   and loses only the ones it lists as loaded. The record also stores a per-row
-  content digest for each loaded batch: a re-import from another origin whose
-  row content changed is loaded, while identical repeats (and same-outbox-batch
-  recoveries) are skipped and counted in `rows_already_loaded`, which `flush`
-  and `import --flush` surface in their text and `--json` output. The record
-  keeps recent batches only: rows written again after their batch has left it
-  are sent as new rows.
+  content digest and structural metadata digest for each loaded batch: a
+  re-import from another origin whose row content changed is loaded, while
+  identical repeats (and unchanged same-outbox-batch recoveries) are skipped and
+  counted in `rows_already_loaded`, which `flush` and `import --flush` surface
+  in their text and `--json` output. Within a single load-job file, identical
+  same-`event_id` repeats are deduplicated while distinct-digest versions of the
+  same `event_id` are split into a sibling pending file so each version loads in
+  order across consecutive batches. During outbox recovery after an outbox
+  `metadata_only` load (or pre-downgrade replay of an `event_id` whose recent
+  load was `metadata_only`), same-prefix non-`metadata_only` repeats with
+  unchanged structural metadata are skipped (cross-prefix repeats and
+  structural corrections such as status, error presence, latency, model, or
+  token-usage updates are projected into privacy-safe `metadata_only` form
+  before loading, parking, or deferring so withheld payload text is never
+  uploaded); fresh non-outbox imports and post-upgrade replays are not
+  suppressed. The record keeps recent batches only:
+  rows written again after their batch has left it are sent as new rows.
   To load listed rows again on purpose, for example into a table that was
   emptied, delete `.load_completed.json` while `status` shows no load job in
   flight, then run the `import` or `backfill` again. `doctor` says so while the
@@ -1701,6 +1712,8 @@ python3 -B plugins/antigravity/scripts/bqaa_agy.py backfill
 python3 -B plugins/antigravity/scripts/bqaa_agy.py flush --wait --timeout 60
 
 # Import historical transcript_full.jsonl files (dry-run or flush to BigQuery)
+# To override the inferred ID, pass --conversation-id with a nonblank value.
+# The override requires exactly one transcript. Omit it for batch imports.
 python3 -B plugins/antigravity/scripts/bqaa_agy.py import /path/to/transcript_full.jsonl --dry-run
 python3 -B plugins/antigravity/scripts/bqaa_agy.py import ~/.gemini/antigravity/brain --flush
 

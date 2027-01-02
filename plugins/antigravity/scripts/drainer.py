@@ -2495,6 +2495,30 @@ def _handle_screened_corrupt_file(
     )
 
 
+def _record_streamed_revisions(
+    dest_dir: Path,
+    batch_mod: Any,
+    envelope: Mapping[str, Any],
+    destination: tuple[str, str, str, bool, int | None],
+    rows: Sequence[Mapping[str, Any]],
+) -> None:
+    """Record accepted insertAll rows in ``.load_completed.json`` if it already exists."""
+    if (
+        not rows
+        or batch_mod is None
+        or bool(envelope.get("dry_run"))
+        or not os.path.lexists(dest_dir / _LOAD_COMPLETED_FILENAME)
+    ):
+        return
+    recorder = getattr(batch_mod, "record_streamed_revisions", None)
+    if not callable(recorder):
+        return
+    try:
+        recorder(dest_dir, destination, rows, now=time.time)
+    except OSError:
+        pass
+
+
 def _process_envelope_file(
     env_path: Path,
     dest_dir: Path,
@@ -2510,6 +2534,7 @@ def _process_envelope_file(
     envelope: dict[str, Any] | None = None,
     expected_identity: tuple[int, int, int, int] | None = None,
     expected_raw: bytes | None = None,
+    batch_mod: Any = None,
 ) -> float | None:
     """Process one spool envelope file.
 
@@ -2708,11 +2733,19 @@ def _process_envelope_file(
 
         if outcome.kind == "ok":
             stats["rows_sent"] += len(sub_rows)
+            _record_streamed_revisions(
+                dest_dir,
+                batch_mod,
+                envelope,
+                (project, dataset, table, auto_create, partition_exp),
+                sub_rows,
+            )
             continue
 
         if outcome.kind == "partial":
             rejected_list: list[dict[str, Any]] = []
             rejected_errs: dict[int, str] = {}
+            accepted_rows: list[dict[str, Any]] = []
             for idx, row in enumerate(sub_rows):
                 if idx in outcome.rejected_rows:
                     rejected_errs[len(rejected_list)] = outcome.rejected_rows[idx]
@@ -2721,6 +2754,15 @@ def _process_envelope_file(
                     remaining_for_retry.append(row)
                 else:
                     stats["rows_sent"] += 1
+                    accepted_rows.append(row)
+            if accepted_rows:
+                _record_streamed_revisions(
+                    dest_dir,
+                    batch_mod,
+                    envelope,
+                    (project, dataset, table, auto_create, partition_exp),
+                    accepted_rows,
+                )
             if rejected_list:
                 try:
                     _spool.quarantine_rows(
@@ -3398,16 +3440,19 @@ def drain_destination(
                                 if earliest_next is None or prev_entry[1] < earliest_next:
                                     earliest_next = prev_entry[1]
                                 continue
+                        expected_digest = delegated_digests.get(env_path.name)
                         snap = batch_mod.screen_envelope_for_streaming(
                             env_path,
                             dest_dir,
                             cfg,
                             extract_destination=_extract_destination,
                             stats=stats,
-                            expected_digest=delegated_digests.get(env_path.name),
+                            expected_digest=expected_digest,
                             now=time.time,
                             monotonic=time.monotonic,
                         )
+                        if snap.did_work or expected_digest is None:
+                            delegated_digests = {}
                         if snap.did_work:
                             did_work = True
                         if snap.action == "skip":
@@ -3484,6 +3529,8 @@ def drain_destination(
                         )
                         if snap.raw is not None:
                             process_kwargs["expected_raw"] = snap.raw
+                    if batch_mod is not None:
+                        process_kwargs["batch_mod"] = batch_mod
                     try:
                         deferred_until = _process_envelope_file(
                             live_path,

@@ -269,6 +269,14 @@ def _is_ascii_digits(s: str) -> bool:
   return s.isascii() and s.isdigit()
 
 
+def _is_tcp_port(word: str) -> bool:
+  """True iff `word` is an ASCII decimal TCP/UDP port in 1..65535."""
+  if not _is_ascii_digits(word):
+    return False
+  stripped = word.lstrip("0")
+  return bool(stripped) and len(stripped) <= 5 and 1 <= int(stripped) <= 65535
+
+
 def _rstrip_horiz_ws(s: str) -> str:
   """Trims trailing ASCII/Unicode horizontal whitespace without stripping line breaks."""
   end = len(s)
@@ -22170,6 +22178,11 @@ _SHORT_PASSWORD_FLAGS: dict[str, re.Pattern[str]] = {
     "redis-cli": _REDIS_PASSWORD_FLAG_RE,
     "valkey-cli": _REDIS_PASSWORD_FLAG_RE,
 }
+_P_PASSWORD_FLAG_RES = (
+    _MYSQL_PASSWORD_FLAG_RE,
+    _LOGIN_PASSWORD_FLAG_RE,
+    _SHORT_PASSWORD_FLAGS["sshpass"],
+)
 # Flags whose value is the next word, so that word is no command: a user or a
 # host after `sudo` and the like, and any value of docker, ssh, and sshpass.
 _NAME_VALUE_FLAG = (
@@ -22303,6 +22316,12 @@ def _collect_short_flag_spans(
     else:
       at, end = _assign_val_span(text, at, end)[:2]
     val = text[at:end]
+    if (
+        val[-1:] in ("'", '"')
+        and not parts
+        and _is_already_redacted_val(val[:-1])
+    ):
+      return
     # Punctuation alone ends a sentence (`Type mysql -p.`).
     if val.strip(".,:;!?") and not _is_blank_or_redacted_assign_val(val):
       spans.append((at, end, repl, 1, 1))
@@ -22321,20 +22340,22 @@ def _collect_short_flag_spans(
     if pending is not None:
       # mysql asks for the password when a space comes after `-p`, so a flag
       # there is no password. The others take one with a dash, but not `-h` or
-      # a whole flag of another client (`-su`).
+      # a whole flag of another client (`-su`). Quoted tokens stay values.
       dashes = "-" if pending is _MYSQL_PASSWORD_FLAG_RE else "--"
       if (
-          not word.startswith(dashes)
-          and pending.match(word) is None
-          and not any(
-              f.fullmatch(word) for f in (_CLI_LETTER_FLAG_RE, *line.flags)
-          )
+          quote
+          or (not word.startswith(dashes) and pending.match(word) is None)
+      ) and not any(
+          f.fullmatch(word) for f in (_CLI_LETTER_FLAG_RE, *line.flags)
       ):
-        if line.want == "port":
-          is_port = word.isdigit()
+        is_p_flag = pending in _P_PASSWORD_FLAG_RES
+        if is_p_flag and line.want == "port":
+          is_port = _is_tcp_port(word)
         else:  # `docker run -p 80:80`
-          is_port = (dashes == "-" or line.want == "image") and (
-              _CLI_PORTS_RE.fullmatch(word) is not None
+          is_port = (
+              is_p_flag
+              and (dashes == "-" or line.want == "image")
+              and _CLI_PORTS_RE.fullmatch(word) is not None
           )
         if not is_port:
           _mask(pending, start, end, parts)
@@ -22474,6 +22495,13 @@ def _collect_short_flag_spans(
         start = strings.pop().start
       strings[-1].parts.append((start, end, text[at:end]))
       return True
+    if (
+        not i
+        and not starts_word
+        and line.word != -1
+        and text.endswith(REDACTED, line.word, at)
+    ):
+      return False
     if level > line.unit and not (
         line.unit == 1 and is_opener and starts_word
     ):

@@ -6013,7 +6013,8 @@ def sanitize_outbox_rows_for_privacy(
         separators=(",", ":"),
     )
     row["error_message"] = filtered_err
-    out.append(sanitize_mod.fit_row_bytes(row, max_row_bytes))
+    fitted = sanitize_mod.fit_row_bytes(row, max_row_bytes)
+    out.append(schema_mod.preserve_metadata_only_marker(fitted, max_row_bytes))
   return out
 
 

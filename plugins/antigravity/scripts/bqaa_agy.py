@@ -38,6 +38,7 @@ import shlex
 import shutil
 import stat
 import tempfile
+import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Mapping, Sequence
 
@@ -5399,15 +5400,18 @@ def _cmd_import(args: argparse.Namespace) -> int:
                 f"Cannot resolve home directory for destination spool directory: {dest_check}"
             )
     files = _discover_transcript_files(target)
+    if args.conversation_id is not None:
+        if not args.conversation_id.strip():
+            raise ValueError("--conversation-id must not be blank")
+        if len(files) != 1:
+            raise ValueError("--conversation-id requires exactly one transcript")
     transcript_mod = _import_sibling("transcript")
 
     all_rows: list[dict[str, Any]] = []
     file_summaries: list[dict[str, Any]] = []
 
     for fpath in files:
-        conv_id = _infer_conversation_id(
-            fpath, args.conversation_id if len(files) == 1 else None
-        )
+        conv_id = _infer_conversation_id(fpath, args.conversation_id)
         steps = _read_all_transcript_steps(transcript_mod, fpath)
         rows = _steps_to_rows(transcript_mod, steps, cfg, conv_id)
         all_rows.extend(rows)
@@ -5431,7 +5435,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
             import_pre_status = _drainer._read_status_snapshot(
                 _spool.destination_dir(cfg)
             )
-        written = _spool.enqueue_rows(cfg, all_rows)
+        written = _spool.enqueue_rows(cfg, all_rows, transcript_import=True)
         enqueued_files = [str(p) for p in written]
         if args.flush and not dry_run:
             dest = _spool.destination_dir(cfg)
@@ -5442,14 +5446,55 @@ def _cmd_import(args: argparse.Namespace) -> int:
                 drain_res = _drainer.skipped_destination_result(dest, drain_cfg)
             else:
                 flush_requested, flush_request_errors = _request_load_job_flushes([dest], plan)
-                drain_res = _drainer.drain_destination(
-                    dest,
-                    drain_cfg,
-                    once=True,
-                    ignore_backoff=True,
-                    deadline_s=float(args.timeout),
-                    pre_status=import_pre_status,
+                additive_keys = (
+                    "rows_sent",
+                    "rows_dead_lettered",
+                    "files_drained",
+                    "files_retried",
+                    "files_dead_lettered",
+                    *_drainer._LOAD_JOB_COUNTERS,
                 )
+                deadline_mono = time.monotonic() + max(0.0, float(args.timeout))
+                prev_pending: int | None = None
+                pass_idx = 0
+                while True:
+                    remaining = (
+                        float(args.timeout)
+                        if pass_idx == 0
+                        else max(0.0, deadline_mono - time.monotonic())
+                    )
+                    step_res = _drainer.drain_destination(
+                        dest,
+                        drain_cfg,
+                        once=True,
+                        ignore_backoff=True,
+                        deadline_s=remaining,
+                        pre_status=import_pre_status if pass_idx == 0 else None,
+                    )
+                    if drain_res is None:
+                        drain_res = dict(step_res)
+                    else:
+                        merged = dict(step_res)
+                        for key in additive_keys:
+                            if key in drain_res or key in step_res:
+                                merged[key] = int(drain_res.get(key) or 0) + int(
+                                    step_res.get(key) or 0
+                                )
+                        drain_res = merged
+                    step_pending = int(step_res.get("pending_remaining") or 0)
+                    made_progress = (
+                        any(int(step_res.get(k) or 0) > 0 for k in additive_keys if k != "files_retried")
+                        or (prev_pending is not None and step_pending < prev_pending)
+                    )
+                    prev_pending = step_pending
+                    pass_idx += 1
+                    if (
+                        step_res.get("outcome") != "deferred"
+                        or step_pending <= 0
+                        or not made_progress
+                        or deadline_mono - time.monotonic() <= 0.0
+                    ):
+                        break
 
     event_ids = [r.get("event_id") for r in all_rows if isinstance(r.get("event_id"), str)]
     drain_totals = _drainer.load_job_totals([drain_res] if drain_res is not None else [])
@@ -6341,7 +6386,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_import = subparsers.add_parser("import", help="Import historical transcript_full.jsonl files or brain directories.")
     _add_shared_flags(p_import, is_subparser=True)
     p_import.add_argument("path", help="Path to a transcript_full.jsonl file or directory containing transcripts.")
-    p_import.add_argument("--conversation-id", default=None, help="Override conversation_id when importing a single file.")
+    p_import.add_argument("--conversation-id", default=None, help="Override the conversation ID with a nonblank value for exactly one transcript.")
     p_import.add_argument("--dry-run", action="store_true", default=False, help="Parse and redact rows without writing to spool or BigQuery.")
     p_import.add_argument(
         "--flush",
