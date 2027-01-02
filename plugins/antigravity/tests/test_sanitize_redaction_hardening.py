@@ -150,7 +150,7 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
         """Checks masking, idempotency, JSON fields, and span parity on all surfaces.
 
         `quoted_json_key` tells that a secret is the value of a `"key": "value"` pair.
-        The standalone pass does not mask those (#321), so only the rest is checked
+        The standalone pass does not mask those (issue 321), so only the rest is checked
         there.
         """
         self.assertEqual(
@@ -4650,7 +4650,7 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 got = fn(colon_boundary)
                 self.assertIn('"token": ', got)
                 self.assertEqual(fn(got), got)
-                # The standalone pass does not mask `"key": "value"` pairs (#321).
+                # The standalone pass does not mask `"key": "value"` pairs (issue 321).
                 if surf != "ST":
                     self.assertNotIn(sec, got)
 
