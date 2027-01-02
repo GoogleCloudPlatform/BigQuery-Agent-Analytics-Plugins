@@ -20,6 +20,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import ast
 import importlib.util
 import json
 from pathlib import Path
@@ -137,6 +138,44 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 got = fn(text)
                 self.assertEqual(got, expected)
                 self.assertEqual(fn(got), got, f"Not idempotent on {label}")
+
+    def _assert_list_values_masked(
+        self,
+        payload: str,
+        secrets: tuple[str, ...],
+        keeps: tuple[str, ...] = (),
+        *,
+        quoted_json_key: bool = False,
+    ) -> None:
+        """Checks masking, idempotency, JSON fields, and span parity on all surfaces.
+
+        `quoted_json_key` tells that a secret is the value of a `"key": "value"` pair.
+        The standalone pass does not mask those (#321), so only the rest is checked
+        there.
+        """
+        self.assertEqual(
+            [(s, e) for s, e, *_ in sanitize._collect_list_flag_spans(payload, ())],
+            bigquery_rest._diag_list_flag_values(payload),
+        )
+        surfaces = self._surfaces() + (
+            ("SV", lambda text: sanitize.sanitize_value({"cmd": text})["cmd"]),
+        )
+        for label, fn in surfaces:
+            with self.subTest(surface=label, payload=payload):
+                got = fn(payload)
+                if not (quoted_json_key and label == "ST"):
+                    for secret in secrets:
+                        self.assertNotIn(secret, got)
+                for keep in keeps:
+                    self.assertIn(keep, got)
+                if payload.startswith("{"):
+                    self.assertEqual(list(json.loads(got)), list(json.loads(payload)))
+                self.assertEqual(fn(got), got, "Pass 2 changed the output of pass 1")
+
+    def _json_depths(self, payload: str) -> tuple[str, ...]:
+        """Returns `payload` as it is, and inside one and two levels of JSON."""
+        once = json.dumps({"cmd": payload, "safe": "KeepSafe88"})
+        return payload, once, json.dumps({"outer": once})
 
     def test_list_flag_repeated_flag_like_fragments_scale_linearly(self) -> None:
         builders: tuple[tuple[str, Callable[[int], str]], ...] = (
@@ -4576,19 +4615,215 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 self.assertNotIn(sec, got)
                 self.assertEqual(fn(got), got)
 
-        # stop=content_end boundary: trailing ':' outside quoted token stays in parity.
+        # A key before ':' is not the value of `-p`, so the key and its value stay paired.
         colon_boundary = f'["--cookie", "-p" "token": "{sec}"]'
         san_colon = [
             (s, e)
             for s, e, *_ in sanitize._collect_list_flag_spans(colon_boundary, ())
         ]
         diag_colon = bigquery_rest._diag_list_flag_values(colon_boundary)
-        self.assertEqual(san_colon, [(14, 16), (19, 24)])
-        self.assertEqual(san_colon, diag_colon)
+        self.assertEqual(san_colon, [])
+        self.assertEqual(diag_colon, [])
         for surf, fn in self._surfaces():
             with self.subTest(surface=surf, kind="stop_colon_boundary"):
                 got = fn(colon_boundary)
+                self.assertIn('"token": ', got)
                 self.assertEqual(fn(got), got)
+                # The standalone pass does not mask `"key": "value"` pairs (#321).
+                if surf != "ST":
+                    self.assertNotIn(sec, got)
+
+    def test_unclosed_list_chunk_stays_inside_its_json_string(self) -> None:
+        secret = "Xy9Zk3Pr319Sec77"
+        safe = "KeepSafeVal88"
+        for first in ('["--token", "-t" "x', '["--token", "-t"""x'):
+            for indent in (None, 2):
+                self._assert_list_values_masked(
+                    json.dumps(
+                        {"n1": first, "api_key": secret, "safe": safe}, indent=indent
+                    ),
+                    (secret,),
+                    (safe, '"n1"', '"api_key"'),
+                    quoted_json_key=True,
+                )
+                self._assert_list_values_masked(
+                    json.dumps(
+                        {"n1": first, "n2": f'["--password", "{secret}"]', "safe": safe},
+                        indent=indent,
+                    ),
+                    (secret,),
+                    (safe, '"n1"', '"n2"'),
+                )
+
+    def test_established_list_value_is_masked_across_adjacent_literals(self) -> None:
+        secret = "Kz7Sec00499Pq"
+        # What follows the value (a name, `*args`, an f-string, a keyword argument) must
+        # not decide whether the rest of the value is masked.
+        for sep in (" ", "\n "):
+            for value in (
+                f'"lang=en"{sep}"; sessionid={secret}"',
+                f'"lang=en"{sep}"; csrftoken=abc; sessionid={secret}"',
+                f'"lang=en"{sep}"; csrftoken=abc"{sep}"; sessionid={secret}"',
+                f"\"lang=en\"{sep}'; csrftoken=abc; sessionid={secret}'",
+                f"\"lang=en\"{sep}'; csrftoken=abc'{sep}\"; sessionid={secret}\"",
+                f"\"lang=en\"{sep}\"; csrftoken=abc\"{sep}'; sessionid={secret}'",
+                f'"lang=en"{sep}"; csrftoken="{sep}"{secret}"',
+            ):
+                for after in (
+                    "url]",
+                    "*args]",
+                    'f"{base}/x"]',
+                    "timeout=30)",
+                    '"--host", "KeepSafe88"]',
+                ):
+                    with self.subTest(sep=sep, value=value, after=after):
+                        self._assert_list_values_masked(
+                            f'["curl", "--cookie", {value}, {after}', (secret,), (after,)
+                        )
+
+        # An inner quote after `=` does not end the value either.
+        for payload in (
+            f'["curl", "--password", "lang=en"", sessionid="{secret}", '
+            'csrftoken=OtherVal22", "--host", "KeepSafe88"]',
+            f'["curl", "--cookie", "a=1"", b="{secret}", "--host", "KeepSafe88"]',
+        ):
+            for text in self._json_depths(payload):
+                self._assert_list_values_masked(text, (secret,), ("KeepSafe88",))
+
+    def test_glued_flag_after_short_flag_value_keeps_its_secret_masked(self) -> None:
+        secret = "Zz9RealSecret77"
+        keep = "BenignKeepToken55"
+        for payload, keeps in (
+            (f'["--password", "-p" "x"""--token "&{secret}"]', ()),
+            (f'["--password", "-p" "x" \'\'\'--token=\',{secret}\']', ()),
+            (f'["--password", "-p" "x" ""password=") {secret}"]', ()),
+            (f'["--password", "-p" "x"--token="|{secret}"]', ()),
+            (f'["--password", "-p" "x"\'\'x", [\'--token\', \'>{secret}\']]', ()),
+            (f'["--password", "-p" "x"\'\'x]; api_key=\'&{secret}\']', ()),
+            # Escaped line breaks between empty strings, also as a real line break.
+            (
+                f'["--cookie", "-p" "   ""\\n""--token "&{secret}, "--host", "{keep}"]',
+                (keep,),
+            ),
+            (
+                f'["--cookie", "-p" "   ""\n""--token "&{secret}, "--host", "{keep}"]',
+                (keep,),
+            ),
+            # Empty strings after a delimiter, and a delimiter before the glued flag.
+            (f'["--api-key", "-p"""x, ""--token "&{secret}"]', ()),
+            (f'["--api-key", "-p" "x, ""--token "&{secret}"]', ()),
+        ):
+            for text in self._json_depths(payload):
+                self._assert_list_values_masked(text, (secret,), keeps)
+
+    def test_short_flag_value_with_embedded_key_masks_both_secrets(self) -> None:
+        secret = "Zz9RealSecret77"
+        first = "Xy9Zk3Pr319Sec77"
+        for payload in (
+            # A leading space, or a key with an empty value.
+            f'["--password", "-p" " {first}; --token {secret}"]',
+            f'["--password", "-p" "{first}; --token \'\' {secret}"]',
+            # A key right after another key.
+            f'["--password", "-p" \'x; token=token="users\' {secret}"\']',
+            f'["--password", "-p" \'x; token="token="users\' {secret}"\']',
+            f'["--password", "-p" \'x; token="--token="users\' {secret}"\']',
+            f'["--password", "-p" \'x; token=""token="users\' {secret}"\']',
+            f'["--password", "-p" \'x; token= "--token="users\' {secret}"\']',
+            f'["--password", "-p" \'x; token= {{token="users\' {secret}"\']',
+            f'["--password", "-p" \'x; token=token={secret}',
+            # `--flag=` at the end of the string.
+            f'["--password", \'-p\'"a; tool --token="\t\' {secret}\'',
+        ):
+            for text in self._json_depths(payload):
+                self._assert_list_values_masked(text, (first, secret))
+        self._assert_list_values_masked(
+            json.dumps(
+                {
+                    "before": "it's ok",
+                    "cmd": '["--token", "-p"  "a; tool --token=" ", "--host", "KeepSafe88"]',
+                    "after": "KeepSafe88",
+                },
+                indent=2,
+            ),
+            (),
+            ("it's ok", "--host", '"after": "KeepSafe88"'),
+        )
+
+    def test_short_flag_marker_values_are_stable_on_pass_2(self) -> None:
+        keep = "KeepSafe88"
+        for payload in (
+            "['--cookie', '-p' 'token='|';Kz7Sec00026Pq', '--host', 'KeepSafe88']",
+            '["--cookie", "-p" "token="&&"\'Kz7Sec00098Pq", "--host", "KeepSafe88"]',
+        ):
+            self._assert_list_values_masked(payload, (), (keep, "-p"))
+        marker = '["--cookie", "-p" "token=[REDACTED]", "--host", "KeepSafe88"]'
+        self._assert_all_surfaces_exact(marker, marker)
+        # Pass 1 output, where a marker replaced `-p`.
+        for value in (
+            '"[REDACTED]; --token [REDACTED]"',
+            '"[REDACTED]; api_key=[REDACTED]"',
+        ):
+            cut = f'["--password", "[REDACTED]" {value}]'
+            self._assert_all_surfaces_exact(cut, cut)
+
+    def test_embedded_key_and_glued_chain_scans_scale_linearly(self) -> None:
+        class _CountingSliceStr(str):
+            """Counts the characters that slices of the text copy."""
+
+            copied = 0
+
+            def __getitem__(self, key: Any) -> Any:
+                out = super().__getitem__(key)
+                if isinstance(key, slice):
+                    self.copied += len(out)
+                return out
+
+        scans = (
+            ("sanitize", lambda text: sanitize._collect_list_flag_spans(text, ())),
+            ("bigquery_rest", bigquery_rest._diag_list_flag_values),
+        )
+        for kind, make in (
+            ("rejected_flags", lambda n: ' --token ;' * n),
+            ("rejected_keys", lambda n: "x" + "; token=    ;" * n),
+        ):
+            for module, scan in scans:
+                with self.subTest(kind=kind, module=module):
+                    small, large = (
+                        _CountingSliceStr(f'["--password", "-p" "{make(n)}"]')
+                        for n in (100, 800)
+                    )
+                    scan(small)
+                    scan(large)
+                    # 8x the text may copy about 8x the characters, and not 64x.
+                    self.assertLessEqual(large.copied, 12 * max(small.copied, 1000))
+
+        # Each string of a chain of glued flags is read a fixed number of times.
+        payload = '["--password", "-p" "x' + '"""--token ' * 400 + '"]'
+        for module, name, scan in (
+            (sanitize, "_string_end", scans[0][1]),
+            (bigquery_rest, "_diag_string_end", scans[1][1]),
+        ):
+            with self.subTest(calls=name), mock.patch.object(
+                module, name, side_effect=getattr(module, name)
+            ) as spy:
+                scan(payload)
+                self.assertGreater(spy.call_count, 0)
+                self.assertLess(spy.call_count, 8 * 400)
+
+    def test_redactor_modules_define_each_top_level_name_once(self) -> None:
+        # A second definition silently changes the functions that use the first one.
+        for name in ("sanitize.py", "bigquery_rest.py"):
+            tree = ast.parse((_SCRIPTS_DIR / name).read_text(encoding="utf-8"))
+            names: list[str] = []
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                    names.append(node.name)
+                elif isinstance(node, ast.Assign):
+                    names += [t.id for t in node.targets if isinstance(t, ast.Name)]
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    names.append(node.target.id)
+            with self.subTest(module=name):
+                self.assertEqual(sorted({n for n in names if names.count(n) > 1}), [])
 
 
 if __name__ == "__main__":
