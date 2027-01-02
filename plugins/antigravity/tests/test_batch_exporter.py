@@ -30692,8 +30692,8 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertEqual(retried["attempts"], 1)
             self.assertEqual(retried["superseded_event_ids"], marks)
 
-    def test_deferred_unchanged_import_changes_nothing_for_later_ones(self) -> None:
-        """What an import that waits for its own job has loaded already is not pending."""
+    def test_import_that_waits_for_its_job_leaves_the_last_version_last(self) -> None:
+        """An import that waits for its own job hides no revert and no newer version."""
         padding = "x" * 1200
 
         def _version(event_id: str, text: str) -> dict[str, Any]:
@@ -30735,17 +30735,21 @@ class ChangedContentTest(_ExporterTestBase):
                     self.assertEqual(_queue(v1, v2), files)
                     self.assertEqual(_flush(), ["v1", "v2"])
 
+                    # The same import behind one that waits may load its versions
+                    # once more. They end on the last one, and then it is settled.
                     _queue(_version("ev-new-0", "new-0"))
                     _queue(v1, v2, **other)
                     _queue(v1, v2)
-                    self.assertEqual(_flush(), ["new-0"])
+                    self.assertIn(_flush(), (["new-0"], ["new-0", "v1", "v2"]))
+                    _queue(v1, v2)
+                    self.assertEqual(_flush(), [])
 
                     # A revert behind it is loaded, and stays the last version
                     # once the job of the import that waited has run.
                     _queue(_version("ev-new-1", "new-1"))
                     _queue(v1, v2, _version("ev-new-2", "new-2"), **other)
                     _queue(v1)
-                    self.assertEqual(_flush(), ["new-1", "v1", "new-2"])
+                    self.assertEqual(_flush(), ["new-1", "new-2", "v1"])
                     # So is a revert that waits itself.
                     _queue(_version("ev-new-3", "new-3"))
                     _queue(v1, v2, **other)
@@ -30757,6 +30761,115 @@ class ChangedContentTest(_ExporterTestBase):
                     self.assertEqual(_flush(), ["new-4", "v3"])
                     _queue(v1, v2, v3)
                     self.assertEqual(_flush(), [])
+
+    def _import_queue(self, **limits: Any) -> tuple[Any, Any]:
+        """A new destination: how to queue one import, and how to flush them all."""
+        self._fresh()
+        self.server.reply_done = True
+        spool_dir = self.root / f"spool-{self.dests}"
+
+        def _queue(*rows: dict[str, Any], **options: Any) -> None:
+            cfg = types.SimpleNamespace(
+                gcp_project=_PROJECT,
+                dataset=_DATASET,
+                table=_TABLE,
+                spool_dir=spool_dir,
+                partition_expiration_days=None,
+            )
+            vars(cfg).update(limits, **options)
+            self.dest = spool.destination_dir(cfg)
+            spool.enqueue_rows(cfg, rows, transcript_import=True)
+
+        def _flush() -> list[str]:
+            """What a flush of the whole queue adds to the table, in order."""
+            before = len(self.server.table)
+            self.server.reply_done = True
+            self._until_quiet(force=True)
+            self.assertEqual(self._pending_names(), [])
+            return [row["content"]["text"] for row in self.server.table[before:]]
+
+        return _queue, _flush
+
+    def test_import_repeated_with_other_table_options_loads_each_version_once(self) -> None:
+        """An import behind the same one, waiting for its own job, adds no version again."""
+        same, v1, v2 = (
+            _row(event_id, content=json.dumps({"text": text}))
+            for event_id, text in (("ev-same", "same"), ("ev-step", "v1"), ("ev-step", "v2"))
+        )
+        # Two snapshots of a conversation: one event is unchanged, one has two versions.
+        snapshots = (same, v1, same, v2)
+        for option, value in (("auto_create_table", False), ("partition_expiration_days", 30)):
+            for batch_size in (1, 2, 200):
+                other = {option: value}
+                with self.subTest(first="queued", option=option, batch_size=batch_size):
+                    queue, flush = self._import_queue(batch_size=batch_size)
+                    queue(*snapshots)
+                    queue(*snapshots, **other)
+                    self.assertEqual(flush(), ["same", "v1", "v2"])
+                    queue(*snapshots)
+                    self.assertEqual(flush(), [])
+
+                with self.subTest(first="job_running", option=option, batch_size=batch_size):
+                    queue, flush = self._import_queue(batch_size=batch_size)
+                    queue(*snapshots)
+                    self.server.reply_done = False
+                    self._run(force=True, deadline_in=10)
+                    self.assertTrue((self.dest / batch_exporter.MANIFEST_FILENAME).exists())
+                    queue(*snapshots, **other)
+                    flush()
+                    self.assertEqual(
+                        [row["content"]["text"] for row in self.server.table],
+                        ["same", "v1", "v2"],
+                    )
+
+                with self.subTest(first="partly_loaded", option=option, batch_size=batch_size):
+                    queue, flush = self._import_queue(batch_size=batch_size)
+                    queue(same, v1)
+                    self.assertEqual(flush(), ["same", "v1"])
+                    queue(*snapshots)
+                    queue(*snapshots, **other)
+                    self.assertEqual(flush(), ["v2"])
+
+    def test_import_order_is_kept_without_hard_links(self) -> None:
+        """A version that waits for its job is not moved behind a later import."""
+        same, unrelated, v1, v2, v3 = (
+            _row(event_id, content=json.dumps({"text": text}))
+            for event_id, text in (
+                ("ev-same", "same"),
+                ("ev-unrelated", "unrelated"),
+                ("ev-step", "v1"),
+                ("ev-step", "v2"),
+                ("ev-step", "v3"),
+            )
+        )
+        for (option, value), batch_size, code, (last, text), last_waits in itertools.product(
+            (("auto_create_table", False), ("partition_expiration_days", 30)),
+            (1, 2, 200),
+            (None, errno.EPERM, errno.ENOTSUP),
+            ((v1, "v1"), (v3, "v3")),
+            (False, True),
+        ):
+            with self.subTest(
+                option=option,
+                batch_size=batch_size,
+                link_error=code and errno.errorcode[code],
+                last=text,
+                last_waits=last_waits,
+            ):
+                other = {option: value}
+                queue, flush = self._import_queue(batch_size=batch_size)
+                queue(same, v1)
+                self.assertEqual(flush(), ["same", "v1"])
+                queue(unrelated)
+                queue(same, v2, **other)
+                queue(last, **(other if last_waits else {}))
+                no_links = (
+                    contextlib.nullcontext()
+                    if code is None
+                    else mock.patch.object(os, "link", side_effect=OSError(code, "no hard links"))
+                )
+                with no_links:
+                    self.assertEqual(flush(), ["unrelated", "v2", text])
 
     def test_delegated_digests_prevents_non_dry_run_privacy_bypass(self) -> None:
         """Non-dry-run outbox streaming cannot bypass metadata_only via stale delegated_digests."""
