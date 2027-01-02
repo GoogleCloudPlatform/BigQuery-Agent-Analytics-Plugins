@@ -23245,10 +23245,12 @@ _GLUE_FLAG_AFTER_RE = re.compile(
     r"(?=\\*['\"\s,;\]}):=]|$)"
 )
 _GLUE_KEY_PREFIX_RE = re.compile(
-    r"\{?[ \t]*\\*['\"]?([A-Za-z0-9_.-]{1,64})(?:\\*['\"])?[ \t]*[:=]"
+    r"\{?[ \t]*(?:-[ \t]+)?\\*['\"]?([A-Za-z0-9_.-]{1,64})"
+    r"(?:\\*['\"])?[ \t]*[:=]"
 )
 _EMBEDDED_SENSITIVE_KEY_RE = re.compile(
-    r"(?:(?:&&|\|\||[,;(&|])[ \t]*|[ \t])"
+    r"(?:(?:&&|\|\||[,;(&|])[ \t]*|"
+    r"(?:(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![\w.-]))-[ \t]+|[ \t])"
     r"(?:--([A-Za-z0-9][A-Za-z0-9_-]{1,63})(?:[ \t]*[:=]|(?=\s|$))"
     r"|\\*(['\"]?)([A-Za-z0-9_.-]{1,64})(?:\\*\2)?[ \t]*[:=])"
 )
@@ -23260,7 +23262,7 @@ _STRAY_QUOTE_FLAG_RE = re.compile(r"(['\"])[ \t]*,[ \t]*\\*\1--[A-Za-z0-9]")
 _KEPT_GAP_RE = re.compile(r"(?:[\s'\"\\,;(&|\])}{]|(?<=\\)[rnt])*")
 _KEPT_KEY_RE = re.compile(
     r"--([A-Za-z0-9][A-Za-z0-9_-]{1,63})(?:[ \t]*[:=]|(?=[ \t]|\\*['\"]))"
-    r"|([A-Za-z0-9_.-]{1,64})(?:\\*['\"])?[ \t]*[:=]"
+    r"|(?:-[ \t]+)?([A-Za-z0-9_.-]{1,64})(?:\\*['\"])?[ \t]*[:=]"
 )
 # The marker for the value of that key, or the quote that ends the string with it.
 _KEPT_VALUE_RE = re.compile(
@@ -23967,16 +23969,17 @@ def _cut_list_value(
     spans: list[tuple[int, int, str, int, int]],
     first_span: int,
     key_at: int,
-    pos: int,
-) -> int:
+) -> None:
   """Takes what comes from ``key_at`` on out of the ``spans`` of a value, of which the
-  first is that of a flag. Returns where to look for the next flag, which is ``pos``
-  if no span holds the key. This is bigquery_rest._diag_cut_list_value."""
-  cut = None
+  first is that of a flag, keeping any range that holds a sensitive list flag so the
+  outer scan never moves backward. This is bigquery_rest._diag_cut_list_value."""
+  popped: list[tuple[int, int, str, int, int]] = []
   while len(spans) > first_span and spans[-1][1] > key_at:
-    cut = spans.pop()
-  if cut is None:
-    return pos
+    popped.append(spans.pop())
+  if not popped:
+    return
+  limit = popped[0][1]
+  cut = popped.pop()
   prefix_end = key_at
   while prefix_end > cut[0] and text[prefix_end - 1] in " \t\\'\"":
     prefix_end -= 1
@@ -23985,7 +23988,16 @@ def _cut_list_value(
   elif len(spans) == first_span + 1:
     # Nothing but the flag is left.
     spans.pop()
-  return key_at
+  flag_at = _next_sensitive_list_flag(
+      text, max(cut[0], key_at), limit, [-1, -1]
+  )
+  if flag_at < cut[1]:
+    spans.append((flag_at, cut[1], *cut[2:]))
+    spans.extend(reversed(popped))
+  elif flag_at < limit:
+    for span in reversed(popped):
+      if span[1] > flag_at:
+        spans.append(span)
 
 
 def _collect_list_flag_spans(
@@ -24434,18 +24446,41 @@ def _collect_list_flag_spans(
           prefix_start = next_quote_at + 1
           prefix_end = chunk_cut_at
           while prefix_end > prefix_start:
-            if text[prefix_end - 1] in " \t":
+            ch = text[prefix_end - 1]
+            if ch in " \t":
               prefix_end -= 1
-            elif (
+              continue
+            if ch != first and ch != next_q:
+              break
+            bs = _leading_backslashes(text, prefix_end - 1)
+            if (
                 prefix_end - (1 + first_run) >= prefix_start
-                and text[prefix_end - 1] == first
-                and _leading_backslashes(text, prefix_end - 1) == first_run
+                and ch == first
+                and (
+                    bs % (2 * (first_run + 1)) == first_run
+                    if first == '"'
+                    else (
+                        bs % 2 == 0
+                        if first_run == 0
+                        else bs >= first_run
+                        and (bs - first_run) % (4 * first_run) == 0
+                    )
+                )
             ):
               prefix_end -= 1 + first_run
             elif (
                 prefix_end - (1 + next_run) >= prefix_start
-                and text[prefix_end - 1] == next_q
-                and _leading_backslashes(text, prefix_end - 1) == next_run
+                and ch == next_q
+                and (
+                    bs % (2 * (next_run + 1)) == next_run
+                    if next_q == '"'
+                    else (
+                        bs % 2 == 0
+                        if next_run == 0
+                        else bs >= next_run
+                        and (bs - next_run) % (4 * next_run) == 0
+                    )
+                )
             ):
               prefix_end -= 1 + next_run
             else:
@@ -24518,7 +24553,7 @@ def _collect_list_flag_spans(
           ):
             # The value does not end with its item, so text after it may be the value
             # of a key in it. Leave all from that key on to what redacts such keys.
-            pos = _cut_list_value(text, spans, first_span, key_at, pos)
+            _cut_list_value(text, spans, first_span, key_at)
         break
       quote_at = next_quote_at
   return spans

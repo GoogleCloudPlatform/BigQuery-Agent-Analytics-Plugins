@@ -3789,10 +3789,12 @@ _DIAG_GLUE_FLAG_AFTER_RE = re.compile(
     r"(?=\\*['\"\s,;\]}):=]|$)"
 )
 _DIAG_GLUE_KEY_PREFIX_RE = re.compile(
-    r"\{?[ \t]*\\*['\"]?([A-Za-z0-9_.-]{1,64})(?:\\*['\"])?[ \t]*[:=]"
+    r"\{?[ \t]*(?:-[ \t]+)?\\*['\"]?([A-Za-z0-9_.-]{1,64})"
+    r"(?:\\*['\"])?[ \t]*[:=]"
 )
 _DIAG_EMBEDDED_SENSITIVE_KEY_RE = re.compile(
-    r"(?:(?:&&|\|\||[,;(&|])[ \t]*|[ \t])"
+    r"(?:(?:&&|\|\||[,;(&|])[ \t]*|"
+    r"(?:(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![\w.-]))-[ \t]+|[ \t])"
     r"(?:--([A-Za-z0-9][A-Za-z0-9_-]{1,63})(?:[ \t]*[:=]|(?=\s|$))"
     r"|\\*(['\"]?)([A-Za-z0-9_.-]{1,64})(?:\\*\2)?[ \t]*[:=])"
 )
@@ -3806,7 +3808,7 @@ _DIAG_STRAY_QUOTE_FLAG_RE = re.compile(
 _DIAG_KEPT_GAP_RE = re.compile(r"(?:[\s'\"\\,;(&|\])}{]|(?<=\\)[rnt])*")
 _DIAG_KEPT_KEY_RE = re.compile(
     r"--([A-Za-z0-9][A-Za-z0-9_-]{1,63})(?:[ \t]*[:=]|(?=[ \t]|\\*['\"]))"
-    r"|([A-Za-z0-9_.-]{1,64})(?:\\*['\"])?[ \t]*[:=]"
+    r"|(?:-[ \t]+)?([A-Za-z0-9_.-]{1,64})(?:\\*['\"])?[ \t]*[:=]"
 )
 # The marker for the value of that key, or the quote that ends the string with it.
 _DIAG_KEPT_VALUE_RE = re.compile(
@@ -4005,16 +4007,17 @@ def _diag_is_kept_key(
 
 
 def _diag_next_sensitive_list_flag(
-    text: str, start: int, state: list[int]
+    text: str, start: int, state: list[int], stop: int | None = None
 ) -> int:
-    """Returns the first sensitive `_DIAG_LIST_FLAG_RE` match index at or after
-    `start`, or `len(text)` if none exists, memoized monotonically in `state`.
-    This is sanitize._next_sensitive_list_flag."""
+    """Returns the first sensitive `_DIAG_LIST_FLAG_RE` match index in
+    `[start, stop)`, or `stop` (default `len(text)`) if none exists, memoized
+    monotonically in `state`. This is sanitize._next_sensitive_list_flag."""
     if state[0] != -1 and state[0] <= start <= state[1]:
         return state[1]
     pos = start
-    found = len(text)
-    while (m := _DIAG_LIST_FLAG_RE.search(text, pos)) is not None:
+    end = len(text) if stop is None else stop
+    found = end
+    while (m := _DIAG_LIST_FLAG_RE.search(text, pos, end)) is not None:
         f_q, f_run = m[2], len(m[1])
         if (
             f_run in ((0, 1, 3, 7) if f_q == '"' else (0, 1, 2, 4, 8))
@@ -4528,16 +4531,17 @@ def _diag_cut_list_value(
     found: list[tuple[int, int]],
     first_span: int,
     key_at: int,
-    pos: int,
-) -> int:
+) -> None:
     """Takes what comes from `key_at` on out of the spans in `found` of a value, of
-    which the first is that of a flag. Returns where to look for the next flag, which is
-    `pos` if no span holds the key. This is sanitize._cut_list_value."""
-    cut = None
+    which the first is that of a flag, keeping any range that holds a sensitive list
+    flag so the outer scan never moves backward. This is sanitize._cut_list_value."""
+    popped: list[tuple[int, int]] = []
     while len(found) > first_span and found[-1][1] > key_at:
-        cut = found.pop()
-    if cut is None:
-        return pos
+        popped.append(found.pop())
+    if not popped:
+        return
+    limit = popped[0][1]
+    cut = popped.pop()
     prefix_end = key_at
     while prefix_end > cut[0] and text[prefix_end - 1] in " \t\\'\"":
         prefix_end -= 1
@@ -4546,7 +4550,16 @@ def _diag_cut_list_value(
     elif len(found) == first_span + 1:
         # Nothing but the flag is left.
         found.pop()
-    return key_at
+    flag_at = _diag_next_sensitive_list_flag(
+        text, max(cut[0], key_at), [-1, -1], limit
+    )
+    if flag_at < cut[1]:
+        found.append((flag_at, cut[1]))
+        found.extend(reversed(popped))
+    elif flag_at < limit:
+        for span in reversed(popped):
+            if span[1] > flag_at:
+                found.append(span)
 
 
 def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
@@ -5034,20 +5047,41 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                     prefix_start = next_quote_at + 1
                     prefix_end = chunk_cut_at
                     while prefix_end > prefix_start:
-                        if text[prefix_end - 1] in " \t":
+                        ch = text[prefix_end - 1]
+                        if ch in " \t":
                             prefix_end -= 1
-                        elif (
+                            continue
+                        if ch != first and ch != next_q:
+                            break
+                        bs = _diag_leading_backslashes(text, prefix_end - 1)
+                        if (
                             prefix_end - (1 + first_run) >= prefix_start
-                            and text[prefix_end - 1] == first
-                            and _diag_leading_backslashes(text, prefix_end - 1)
-                            == first_run
+                            and ch == first
+                            and (
+                                bs % (2 * (first_run + 1)) == first_run
+                                if first == '"'
+                                else (
+                                    bs % 2 == 0
+                                    if first_run == 0
+                                    else bs >= first_run
+                                    and (bs - first_run) % (4 * first_run) == 0
+                                )
+                            )
                         ):
                             prefix_end -= 1 + first_run
                         elif (
                             prefix_end - (1 + next_run) >= prefix_start
-                            and text[prefix_end - 1] == next_q
-                            and _diag_leading_backslashes(text, prefix_end - 1)
-                            == next_run
+                            and ch == next_q
+                            and (
+                                bs % (2 * (next_run + 1)) == next_run
+                                if next_q == '"'
+                                else (
+                                    bs % 2 == 0
+                                    if next_run == 0
+                                    else bs >= next_run
+                                    and (bs - next_run) % (4 * next_run) == 0
+                                )
+                            )
                         ):
                             prefix_end -= 1 + next_run
                         else:
@@ -5133,7 +5167,7 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                         # The value does not end with its item, so text after it may be
                         # the value of a key in it. Leave all from that key on to what
                         # redacts such keys.
-                        pos = _diag_cut_list_value(text, found, first_span, key_at, pos)
+                        _diag_cut_list_value(text, found, first_span, key_at)
                 break
             quote_at = next_quote_at
     return found

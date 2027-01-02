@@ -5046,6 +5046,70 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             cut = f'["--password", "[REDACTED]" {value}]'
             self._assert_all_surfaces_exact(cut, cut)
 
+    def test_short_flag_dash_prefixed_key_and_cut_nested_flags(self) -> None:
+        secret = "DemoPass42"
+        other = "OtherSec99"
+        keep = "KeepSafe88"
+        # Dash-prefixed YAML-style keys after a short flag keep their leading `-`
+        # so the key-value redactor still masks the secret across all surfaces.
+        for payload in (
+            f'["--password", "-p" "- token: {secret}"]',
+            f'["--password", "-p" "  - token: {secret}"]',
+            f'["--password", "-p" "-\ttoken: {secret}"]',
+            f'["--password", "-p" "pre""- token: {secret}"]',
+            f'["--password", "-p" "pre""  - token: {secret}"]',
+            f'["--password", "-p" "a\\\\""- token: {secret}"]',
+            f'["--password", "-p" "pre\\n- token: {secret}"]',
+            json.dumps({"cmd": f'["--password", "-p""\t- api_key: {secret}"]'}),
+            f'["--password", "-p" "- password: {secret}"]',
+            f'["--password", "-p" "- api_key: {secret}"]',
+            f"['--password', '-p' '- token: {secret}']",
+            f"['--password', '-p' 'pre''- token: {secret}']",
+            f'["--password", "-p" "- token: {secret}", "--host", "{keep}"]',
+            f'["--password", "-p" "pre""- token: {secret}", "--host", "{keep}"]',
+            json.dumps({"cmd": f'["--password", "-p" "- token: {secret}"]'}),
+            json.dumps({"cmd": f'["--password", "-p" "pre""- token: {secret}"]'}),
+        ):
+            keeps = (keep,) if keep in payload else ()
+            self._assert_list_values_masked(payload, (secret,), keeps)
+            row = sanitize.sanitize_value({"cmd": payload})
+            self.assertNotIn(secret, row["cmd"])
+            for k in keeps:
+                self.assertIn(k, row["cmd"])
+        # Standalone bigquery_rest does not mask generic `secret:` pairs on main;
+        # sanitize surfaces must still mask `- secret:` after a short flag.
+        secret_key_payload = f'["--password", "-p" "- secret: {secret}"]'
+        for surf, fn in self._surfaces():
+            if surf == "ST":
+                continue
+            with self.subTest(surface=surf, payload=secret_key_payload):
+                got = fn(secret_key_payload)
+                self.assertNotIn(secret, got)
+                self.assertEqual(fn(got), got)
+        self.assertNotIn(secret, sanitize.sanitize_value({"cmd": secret_key_payload})["cmd"])
+        # Cutting an unclosed short-flag chain at an earlier key without rewinding
+        # must still mask nested sensitive list flags inside the scanned range.
+        for payload, check_pass2_exact in (
+            (f'["--password", "-p" "; --token={secret}" \'["--api-key", "{other}"]\' "]', True),
+            (f'["--password", "-p" "; token={secret}" "[\'--api-key\', \'{other}\']" "unclosed', True),
+            (f'["--password", "-p" "a" "; --token={secret} [\'--api-key\', \'{other}\']" "unclosed', False),
+            (f'["--password", "-p" "; --token={secret}" \'["--api-key",\' \' "{other}"]\' "unclosed', True),
+            (f'["--password", "-p" "; --token={secret}" "[\'--api-key\',"" \'{other}\']" "unclosed', True),
+            (f'\'["--token", "-p" "; --token={secret}"\' \'["--password", "{other}"]\' "]', True),
+        ):
+            for surf, fn in self._surfaces():
+                with self.subTest(surface=surf, nested=payload):
+                    got = fn(payload)
+                    self.assertNotIn(secret, got)
+                    self.assertNotIn(other, got)
+                    second = fn(got)
+                    self.assertNotIn(secret, second)
+                    self.assertNotIn(other, second)
+                    if check_pass2_exact:
+                        self.assertEqual(second, got)
+                    else:
+                        self.assertEqual(fn(second), second)
+
     def test_embedded_key_and_glued_chain_scans_scale_linearly(self) -> None:
         scans = (
             ("sanitize", lambda text: sanitize._collect_list_flag_spans(text, ())),
@@ -5095,6 +5159,10 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             ('["--password", "-p"', '" "', ' "--token=z"'),
             # Strings that are not closed, each on its own line.
             ("", '["--token", "-t" "x\n', ""),
+            # Unclosed lists repeated where the value is cut at a key.
+            ("", "'[\"--token\", \"-p\" \"; --token=x\"' ", '"]'),
+            ('{"a": "', '"[\'--token\', \'-p\' \'; --token=x\'" ', '"}'),
+            ("", '["--token", "-p" "; --token=x"', ""),
             # More strings after each key whose value is masked.
             ('["--token", "[REDACTED]"', ' "; token=[REDACTED]" "x"', "]"),
         ):
