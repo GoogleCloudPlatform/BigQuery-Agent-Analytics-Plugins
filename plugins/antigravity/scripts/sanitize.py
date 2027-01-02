@@ -23466,10 +23466,7 @@ def _list_chunk_state(
     unit: int,
     opened: int,
     stop: int,
-    cache: dict[
-        tuple[str, int, int, int, str, int, int, int, bool, bool],
-        tuple[int, int, bool, bool, bool, int],
-    ],
+    cache: dict[tuple[str | int, ...], tuple[int, ...]],
     first: str,
     first_run: int,
     list_opened: int,
@@ -23520,7 +23517,24 @@ def _list_chunk_state(
   glued_empty_key_at = -1
   is_whole_item = False
   item_end_re = _KEY_ITEM_END_RE if after_flag else _LIST_CHUNK_ITEM_END_RE
+  # A glued scan of an established value goes on the same way from any string of it
+  # that it comes to, so a scan that starts later takes over the result there.
+  scan_states: list[tuple[str | int, ...]] = []
+  known = None
   while closed:
+    if established and (unquoted_scan_from != -1 or quoted_scan_from != -1):
+      scan_state = (
+          *key,
+          end,
+          unquoted_scan_from,
+          quoted_scan_from,
+          quoted_delim_from,
+          quoted_glue_start == quoted_scan_from,
+      )
+      known = cache.get(scan_state)
+      if known is not None:
+        break
+      scan_states.append(scan_state)
     if quote == "'" and run:
       end, closed = _escaped_quote_end(text, end, run, unit, opened, stop)
       if not closed:
@@ -23743,8 +23757,10 @@ def _list_chunk_state(
         break
       continue
     break
+  if known is not None:
+    end, closed, collided, has_delimited_key, cut_at, unquoted_scan_from = known
   limit = end - 1 if closed else end
-  if cut_at == -1 and not has_delimited_key:
+  if known is None and cut_at == -1 and not has_delimited_key:
     # A key whose value is not in the chunk comes from code after a stray quote
     # (`"x"--token="|v"`), so the chunk ends before that key.
     if glued_key_from != -1:
@@ -23757,13 +23773,15 @@ def _list_chunk_state(
       ):
         cut_at = glued_key_from
     elif glued_empty_key_at != -1:
-      if established and (
-          _kept_key_kind(
-              text, glued_empty_key_at, first, first_run, stop, [-1, -1, 0]
-          )
-          == 2
-      ):
-        cut_at = quote_at + 1
+      if established:
+        kind = _kept_key_kind(
+            text, glued_empty_key_at, first, first_run, stop, [-1, -1, 0]
+        )
+        if kind == 2:
+          cut_at = quote_at + 1
+        else:
+          # The same holds from each empty string before the key.
+          limit = glued_empty_key_at - 1
     elif (
         closed
         and _AFTER_STRING_RE.match(text, end, stop) is not None
@@ -23785,7 +23803,8 @@ def _list_chunk_state(
         cut_at = key_cut_at
     has_delimited_key = cut_at != -1
   if (
-      not closed
+      known is None
+      and not closed
       and quote == "'"
       and run
       and unquoted_scan_from != -1
@@ -23794,7 +23813,12 @@ def _list_chunk_state(
       )
   ):
     collided = True
-  if not closed and not collided and quoted_scan_from != -1:
+  if (
+      known is None
+      and not closed
+      and not collided
+      and quoted_scan_from != -1
+  ):
     if quote == "'" and run:
       if _glue_delim_collides(
           text, quoted_delim_from, end, stop, next_key_cache
@@ -23812,16 +23836,28 @@ def _list_chunk_state(
           collided = True
           break
         rb = text.find("]", rb + 1, end)
+  for scan_state in scan_states:
+    cache[scan_state] = (
+        end,
+        closed,
+        collided,
+        has_delimited_key,
+        cut_at,
+        unquoted_scan_from,
+    )
   if not (has_delimited_key or collided):
     # A string that no quote closes ends with its line or the string around it, so
     # a key after ``end`` is not in it.
     scan_end = max(end, quote_at + 1)
-    red_at = text.find("[REDACTED]", quote_at + 1, scan_end)
+    red_at = (
+        -1
+        if established
+        else text.find("[REDACTED]", quote_at + 1, scan_end)
+    )
     while red_at != -1:
       key_info = _key_before_value(text, quote_at + 1, red_at)
       if (
           key_info is not None
-          and not established
           and text[key_info[0] - 1] in " \t,;(&|'\"["
           and is_sensitive_key(text[key_info[0] : key_info[1]])
       ):
@@ -23901,10 +23937,7 @@ def _collect_list_flag_spans(
   memo: dict[Any, Any] = {}
   pair_memo: dict[tuple[int, int, int, bool], bool] = {}
   end_cache: dict[tuple[str, int, int], tuple[int, int, int, bool]] = {}
-  chunk_close_cache: dict[
-      tuple[str, int, int, int, str, int, int, int, bool, bool],
-      tuple[int, int, bool, bool, bool, int],
-  ] = {}
+  chunk_close_cache: dict[tuple[str | int, ...], tuple[int, ...]] = {}
   empty_cache: dict[tuple[str, int], tuple[int, int, bool]] = {}
   esc_empty_cache: dict[int, tuple[int, int, bool]] = {}
   cont_cache: dict[int, tuple[int, int, bool]] = {}

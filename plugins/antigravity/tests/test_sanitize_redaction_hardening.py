@@ -172,6 +172,27 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                     self.assertEqual(list(json.loads(got)), list(json.loads(payload)))
                 self.assertEqual(fn(got), got, "Pass 2 changed the output of pass 1")
 
+    @staticmethod
+    def _sanitize_spans(text: str) -> list[tuple[int, int]]:
+        return [(s, e) for s, e, *_ in sanitize._collect_list_flag_spans(text, ())]
+
+    @staticmethod
+    def _count_calls(scan: Callable[[str], Any], text: str) -> int:
+        """Returns how many Python functions `scan(text)` calls."""
+        calls = 0
+
+        def _profile(frame: Any, event: str, arg: Any) -> None:
+            nonlocal calls
+            calls += event == "call"
+
+        saved = sys.getprofile()
+        sys.setprofile(_profile)
+        try:
+            scan(text)
+        finally:
+            sys.setprofile(saved)
+        return calls
+
     def _json_depths(self, payload: str) -> tuple[str, ...]:
         """Returns `payload` as it is, and inside one and two levels of JSON."""
         once = json.dumps({"cmd": payload, "safe": "KeepSafe88"})
@@ -4809,6 +4830,58 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 scan(payload)
                 self.assertGreater(spy.call_count, 0)
                 self.assertLess(spy.call_count, 8 * 400)
+
+        # Every string of an established value is scanned, but what comes after it is
+        # not read again each time, also when a key or flag at the end stops the scan.
+        for head, unit, tail in (
+            ('["--password", "', '"""x', ""),
+            ("['--password', '-p' '", "''['", ""),
+            ('{"cmd": "[\'--password\', \'', "''\\'\\'", '"}'),
+            ('{"cmd": "[\\"--password\\", \\"', '\\"\\"[|\\"', '"}'),
+            ('{"cmd": "[\\"--password\\", \\"', '\\"\\"\\"x', '"}'),
+            ('["--password", "', '"""x', '"; --token y'),
+            ('["--password", "', '"""x', '" token="v"]'),
+            ("['--password', 'a' ", "''''", "'--token '"),
+        ):
+            for module, scan in scans:
+                with self.subTest(head=head, unit=unit, tail=tail, module=module):
+                    small, large = (
+                        self._count_calls(scan, head + unit * n + tail)
+                        for n in (50, 400)
+                    )
+                    # 8x the text may take about 8x the calls, and not 64x.
+                    self.assertLessEqual(large, 10 * small)
+
+    def test_reused_chunk_scans_give_the_result_of_new_scans(self) -> None:
+        payloads = [
+            '["--password", "a" \'\'\\\'\\\'\'\'\\\'\\\'""", "--token", "y"]',
+            '[\'--password\', \'-p\' \'x\' \'\'\\\'\\\'\'\'\'\'\'\'\'\'api_key=" password="v"]',
+            '["--password", "-p" "x" \'[ \'\'\'token="&&], ',
+        ]
+        for unit in ('"""x', '"""[', '"" "x" ', '"""x, ', '"""--token ', '""'):
+            for tail in ('"]', '"; --token y', '" token="v"]', '"--token="v"]', ""):
+                payloads.append(f'["--password", "{unit * 5}{tail}')
+                payloads.append(f'["--password", "-p" "{unit * 5}{tail}')
+        # The index is that of the cache among the arguments.
+        for module, name, index, scan in (
+            (sanitize, "_list_chunk_state", 7, self._sanitize_spans),
+            (
+                bigquery_rest,
+                "_diag_list_chunk_state",
+                6,
+                bigquery_rest._diag_list_flag_values,
+            ),
+        ):
+            chunk_state = getattr(module, name)
+
+            def _without_cache(*args: Any) -> Any:
+                return chunk_state(*args[:index], {}, *args[index + 1 :])
+
+            for payload in payloads:
+                with self.subTest(module=module.__name__, payload=payload):
+                    got = scan(payload)
+                    with mock.patch.object(module, name, _without_cache):
+                        self.assertEqual(got, scan(payload))
 
     def test_redactor_modules_define_each_top_level_name_once(self) -> None:
         # A second definition silently changes the functions that use the first one.
