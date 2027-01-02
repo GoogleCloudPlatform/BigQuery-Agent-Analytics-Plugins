@@ -23543,7 +23543,10 @@ def _list_chunk_state(
       end, closed = _string_end(text, end, unit, opened, False, stop)
       if not closed:
         break
-      if _leading_backslashes(text, end - 1) > (unit - 1 if quote == '"' else run):
+      # Each escaped backslash before the quote leaves it a closing one (`"a\\"`).
+      if _leading_backslashes(text, end - 1) % (2 * unit) != (
+          unit - 1 if quote == '"' else 0
+      ):
         continue
     content_end = end - unit if quote == '"' else end - 1 - run
     if unquoted_scan_from != -1:
@@ -24003,7 +24006,7 @@ def _collect_list_flag_spans(
           pending_flag = None
         flag_first = False
       is_flag_first = flag_first
-      if val_end > start:
+      if val_end > start and not is_flag_first:
         is_redacted_before = _is_already_redacted_val(text[start:val_end])
       if not closed:
         has_continuation = False

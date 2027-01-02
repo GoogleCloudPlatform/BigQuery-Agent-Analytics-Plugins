@@ -77,6 +77,18 @@ class _CountingRegex:
         return getattr(self._pattern, name)
 
 
+class _CountingSliceStr(str):
+    """Counts the characters that slices of the text copy."""
+
+    copied = 0
+
+    def __getitem__(self, key: Any) -> Any:
+        out = super().__getitem__(key)
+        if isinstance(key, slice):
+            self.copied += len(out)
+        return out
+
+
 class TestSanitizeRedactionHardening(unittest.TestCase):
     """Verifies list-flag linear time, escaped-break bit math, and true standalone parity."""
 
@@ -293,6 +305,16 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                             4,
                             f"{case_name}/{label} {json_end_attr} calls not memoized: {per_calls[json_end_attr]}",
                         )
+
+            # A flag without a continuation is not copied for each candidate in it.
+            for module, scan in (
+                ("sanitize", self._sanitize_spans),
+                ("bigquery_rest", bigquery_rest._diag_list_flag_values),
+            ):
+                with self.subTest(case=case_name, copied=module):
+                    text = _CountingSliceStr(build(1600))
+                    scan(text)
+                    self.assertLessEqual(text.copied, 2 * len(text))
 
         # Adjacent empty double-quoted strings after a list flag must also scale
         # linearly across raw, JSON-escaped, and stray-open shapes without rescanning.
@@ -4711,6 +4733,33 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             for text in self._json_depths(payload):
                 self._assert_list_values_masked(text, (secret,), ("KeepSafe88",))
 
+    def test_literal_ending_in_escaped_backslash_keeps_the_rest_masked(self) -> None:
+        secret = "DemoPass42"
+        # The quote after an escaped backslash closes the literal, so the next literal is
+        # still a part of the value.
+        for value in (
+            r'"prefix""; \\" "DemoPass42"',
+            r'"prefix"", x\\" "DemoPass42"',
+            r'"prefix""; \\\\" "DemoPass42"',
+            r'"prefix" "; \\" "DemoPass42"',
+            r'"prefix""; \" \\" "DemoPass42"',
+            r"'prefix''; \\' 'DemoPass42'",
+            r""""prefix""; \\" 'DemoPass42'""",
+            r""""prefix"'; \\' 'DemoPass42'""",
+            r'"-p" "; \\" "DemoPass42"',
+            r"'-p' '; \\' 'DemoPass42'",
+        ):
+            payload = f'["--password", {value}, "--host", "KeepSafe88"]'
+            parsed = ast.literal_eval(payload)
+            self.assertEqual(len(parsed), 4)
+            self.assertTrue(parsed[1].endswith(secret))
+            for text in self._json_depths(payload):
+                self._assert_list_values_masked(text, (secret,), ("--host", "KeepSafe88"))
+        self._assert_all_surfaces_exact(
+            r'["--password", "prefix""; \\" "DemoPass42", "--host", "ok"]',
+            '["--password", "[REDACTED]""[REDACTED]" "[REDACTED]", "--host", "ok"]',
+        )
+
     def test_glued_flag_after_short_flag_value_keeps_its_secret_masked(self) -> None:
         secret = "Zz9RealSecret77"
         keep = "BenignKeepToken55"
@@ -4788,17 +4837,6 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             self._assert_all_surfaces_exact(cut, cut)
 
     def test_embedded_key_and_glued_chain_scans_scale_linearly(self) -> None:
-        class _CountingSliceStr(str):
-            """Counts the characters that slices of the text copy."""
-
-            copied = 0
-
-            def __getitem__(self, key: Any) -> Any:
-                out = super().__getitem__(key)
-                if isinstance(key, slice):
-                    self.copied += len(out)
-                return out
-
         scans = (
             ("sanitize", lambda text: sanitize._collect_list_flag_spans(text, ())),
             ("bigquery_rest", bigquery_rest._diag_list_flag_values),

@@ -4089,8 +4089,9 @@ def _diag_list_chunk_state(
             end, closed = _diag_string_end(text, end, unit, inner_opened, False)
             if not closed:
                 break
-            if _diag_leading_backslashes(text, end - 1) > (
-                unit - 1 if quote == '"' else run
+            # Each escaped backslash before the quote leaves it a closing one (`"a\\"`).
+            if _diag_leading_backslashes(text, end - 1) % (2 * unit) != (
+                unit - 1 if quote == '"' else 0
             ):
                 continue
         content_end = end - unit if quote == '"' else end - 1 - run
@@ -4546,7 +4547,7 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                     pending_flag = None
                 flag_first = False
             is_flag_first = flag_first
-            if val_end > start:
+            if val_end > start and not is_flag_first:
                 is_redacted_before = (
                     _DIAG_MARKER_RE.fullmatch(text, start, val_end) is not None
                 )
