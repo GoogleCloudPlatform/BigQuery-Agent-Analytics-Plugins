@@ -5192,6 +5192,149 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
         ):
             self._assert_all_surfaces_exact(preserved, preserved)
 
+    def test_kept_key_ambiguous_quotes_glued_yaml_and_cache_bounds(self) -> None:
+        secret = "Zx9FuzzSecVal77"
+        secret2 = "Qy8OtherSecVal99"
+        keep = "SafeHostMarker55"
+        # Non-closing punctuation, escaped quotes, and ambiguous quote runs
+        # around a kept key must not leak an adjacent secret literal.
+        for raw in (
+            f'["--password", "[REDACTED]" "; token=[REDACTED])" "{secret}", "--host", "{keep}"]',
+            f'["--password", "[REDACTED]" "; token=[REDACTED]]" "{secret}", "--host", "{keep}"]',
+            f'["--password", "[REDACTED]" "; token=[REDACTED]}}"' f' "{secret}", "--host", "{keep}"]',
+            f'["--password", "[REDACTED]" "; token=[REDACTED]--" "{secret}", "--host", "{keep}"]',
+            f'["--password", "[REDACTED]" "; token=\\"token=[REDACTED]\\"" "{secret}", "--host", "{keep}"]',
+            f'["--password", "[REDACTED]" "; token=[REDACTED]\\\'" "{secret}", "--host", "{keep}"]',
+            f'["--password", "[REDACTED]" """"token=[REDACTED]" "{secret}", "--host", "{keep}"]',
+            f'["--password", "[REDACTED]" """ \'; token=[REDACTED]\' "{secret}", "--host", "{keep}"]',
+            f'["--api-key", "[REDACTED]"", api_key=|] "{secret}"]',
+        ):
+            keeps = (keep,) if keep in raw else ()
+            for payload in (raw, json.dumps({"cmd": raw, "tail": "SafeTail42"})):
+                cur_keeps = keeps + (("SafeTail42",) if "SafeTail42" in payload else ())
+                self._assert_list_values_masked(payload, (secret,), cur_keeps)
+        # POSIX escaped single quote and indented JSON with escaped backslash before quote.
+        for payload, keeps in (
+            (
+                json.dumps(
+                    {
+                        "cmd": f'["--password", "[REDACTED]" \'\\\'\' "; token=[REDACTED]" "{secret}", "--host", "{keep}"]',
+                        "tail": "SafeTail42",
+                    }
+                ),
+                (keep, "SafeTail42"),
+            ),
+            (
+                json.dumps(
+                    {
+                        "note": "it's ok",
+                        "cmd": f'["--password", "[REDACTED]" \'; token=[REDACTED]\\\\\' "{secret}", "--host", "{keep}"]',
+                        "tail": "SafeTail42",
+                    },
+                    indent=2,
+                ),
+                (keep, "SafeTail42"),
+            ),
+        ):
+            self._assert_list_values_masked(payload, (secret,), keeps)
+        # Unclosed odd-quote runs, glued punctuation after marker, and bisected nested flags.
+        for payload, sec in (
+            (f'["--password", "[REDACTED]" \'\'\' "; token=[REDACTED]" "{secret}", "--host", "{keep}"]', secret),
+            (f'["--secret", "[REDACTED]" \'\'\'; --token=)] "{secret}", "--host", "{keep}"]', secret),
+            (f'["--password", "[REDACTED]" """\'\'\'secret="{secret}" ]', secret),
+            (f'["--cookie", "[REDACTED]" "\\\\"a\\\\"""secret=) \'["--api-key", "{secret2}"]\' "unclosed]', secret2),
+        ):
+            self.assertEqual(
+                self._sanitize_spans(payload),
+                bigquery_rest._diag_list_flag_values(payload),
+            )
+            for label, fn in self._surfaces() + (
+                ("SV", lambda text: sanitize.sanitize_value({"cmd": text})["cmd"]),
+            ):
+                with self.subTest(surface=label, payload=payload):
+                    got = fn(payload)
+                    self.assertNotIn(sec, got)
+                    self.assertNotIn(sec, fn(got))
+        # Newline-embedded key under triple quotes keeps RD/ST in parity.
+        nl_payload = f"['--auth-token', '[REDACTED]' \"\"\" '|| csrftoken=\n'{secret}']"
+        self.assertEqual(
+            self._sanitize_spans(nl_payload),
+            bigquery_rest._diag_list_flag_values(nl_payload),
+        )
+        rd_nl = sanitize.redact_diagnostic(nl_payload, 0)
+        st_nl = self._standalone(nl_payload)
+        self.assertNotIn(secret, rd_nl)
+        self.assertEqual(st_nl, rd_nl)
+        # Glued YAML dash-prefixed quoted key preserves the dash/newline boundary.
+        yaml_raw = f'["--password", "-p" "pre""pre\\n- "token": {secret}"]'
+        yaml_d1 = json.dumps({"cmd": f'["--password", "-p" "pre""pre\n- "token": {secret}"]', "tail": "SafeTail42"})
+        for payload in (yaml_raw, yaml_d1):
+            self.assertEqual(
+                self._sanitize_spans(payload),
+                bigquery_rest._diag_list_flag_values(payload),
+            )
+            for label, fn in (
+                ("RT", sanitize.redact_text),
+                ("RD", lambda text: sanitize.redact_diagnostic(text, 0)),
+                ("SV", lambda text: sanitize.sanitize_value({"cmd": text})["cmd"]),
+            ):
+                with self.subTest(surface=label, yaml=payload):
+                    got = fn(payload)
+                    self.assertNotIn(secret, got)
+                    self.assertNotIn(secret, fn(got))
+                    if payload.startswith("{"):
+                        self.assertEqual(list(json.loads(got)), list(json.loads(payload)))
+                        self.assertIn("SafeTail42", got)
+        # Clean comma-separated neighbors after kept-key punctuation stay intact.
+        for raw_ok, want_ok in (
+            (
+                f'["--password", "[REDACTED]" "; token=[REDACTED])", "--host", "{keep}"]',
+                f'["--password", "[REDACTED]" "; token=[REDACTED])", "--host", "{keep}"]',
+            ),
+            (
+                f'["--password", "[REDACTED]" "; token=[REDACTED]--", "--host", "{keep}"]',
+                f'["--password", "[REDACTED]" "; token=[REDACTED]", "--host", "{keep}"]',
+            ),
+            (
+                f'["--password", "[REDACTED]" "{{token: [REDACTED]}}", "--host", "{keep}"]',
+                f'["--password", "[REDACTED]" "{{token: [REDACTED]}}", "--host", "{keep}"]',
+            ),
+        ):
+            self._assert_all_surfaces_exact(raw_ok, want_ok)
+        # Helper caches stay exact when stop bisects a match or gap contains quotes.
+        flag_sample = '["--token", "A"] ["---"] ["--password", "B"]'
+        flag_pos = flag_sample.index('["--password"')
+        for label, fn in (
+            ("sanitize", lambda s, st, sp, c: sanitize._next_sensitive_list_flag(s, st, sp, c)),
+            ("bigquery_rest", lambda s, st, sp, c: bigquery_rest._diag_next_sensitive_list_flag(s, st, c, sp)),
+        ):
+            with self.subTest(bisect_stop_cache=label):
+                cache = [-1, -1]
+                self.assertEqual(fn(flag_sample, 10, len(flag_sample), cache), flag_pos)
+                self.assertEqual(fn(flag_sample, 12, flag_pos + 2, cache), flag_pos + 2)
+        kept_sample = f' "" "token=[REDACTED]" "{secret}"'
+        for label, fn, item_re in (
+            (
+                "sanitize",
+                lambda p, c: sanitize._is_kept_key(
+                    kept_sample, p, item_re, '"', 0, len(kept_sample), c, opening='"'
+                ),
+                sanitize._LIST_ITEM_END_RE,
+            ),
+            (
+                "bigquery_rest",
+                lambda p, c: bigquery_rest._diag_is_kept_key(
+                    kept_sample, p, item_re, '"', 0, c, opening='"'
+                ),
+                bigquery_rest._DIAG_LIST_ITEM_END_RE,
+            ),
+        ):
+            with self.subTest(kept_key_cache=label):
+                shared: dict[str, Any] = {}
+                self.assertEqual(fn(0, shared), fn(0, {}))
+                for pos2 in range(1, kept_sample.index("token") + 1):
+                    self.assertEqual(fn(pos2, shared), fn(pos2, {}))
+
     def test_key_item_end_does_not_leak_trailing_punctuation_values(self) -> None:
         cases = (
             ('["--password", "-p" "x" "password="), )Kz9PrSecVal77"]', "Kz9PrSecVal77", ()),
@@ -5284,6 +5427,7 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             ('["--token", "[REDACTED]"', ' "; token=[REDACTED]" "x"', "]"),
             # Alternating empty strings before a kept key.
             ('["--password", "[REDACTED]"', ' "" \'\'', ' \'; token=[REDACTED]\' "x"]'),
+            ('["--password", "[REDACTED]"', ' "" \'\'', ' "; token=[REDACTED])" "x"]'),
         ):
             for module, scan in scans:
                 with self.subTest(head=head, unit=unit, tail=tail, module=module):

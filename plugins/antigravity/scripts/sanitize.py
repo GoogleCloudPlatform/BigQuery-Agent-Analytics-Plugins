@@ -23440,7 +23440,7 @@ def _is_kept_key(
     first: str,
     first_run: int,
     stop: int,
-    state: dict[str, tuple[int, int, bool]],
+    state: dict[str, Any],
     opening: str = "",
     sq_unit: int = 1,
 ) -> bool:
@@ -23454,14 +23454,47 @@ def _is_kept_key(
   cached = state.get(opening)
   if cached is not None and cached[0] <= pos <= cached[1]:
     return cached[2]
-  gap_end = key_at = _KEPT_GAP_RE.match(text, pos, stop).end()
+  gap_key = (stop, sq_unit, first, first_run, item_end_re)
+  gap_memo = state.get("\x00")
+  if (
+      gap_memo is not None
+      and gap_memo[0] <= pos <= gap_memo[1]
+      and gap_memo[2] == gap_key
+      and (pos == gap_memo[0] or text[pos - 1] != "\\")
+  ):
+    gap_end = key_at = gap_memo[1]
+    quote_map: dict[tuple[str, str, int], bool] = gap_memo[3]
+  else:
+    gap_end = key_at = _KEPT_GAP_RE.match(text, pos, stop).end()
+    quote_map = {}
+    state["\x00"] = (pos, gap_end, gap_key, quote_map)
   cur_open = opening
+  alt_open = ""
+  safe_end = gap_end
+  visited_states: list[tuple[str, str, int]] = []
   for qm in _KEPT_QUOTE_RE.finditer(text, pos, gap_end):
+    q_start = qm.start()
+    if safe_end == gap_end:
+      safe_end = q_start
+    st_key = (cur_open, alt_open, q_start)
+    if st_key in quote_map:
+      is_kept = quote_map[st_key]
+      for prev_st in visited_states:
+        quote_map[prev_st] = is_kept
+      state[opening] = (pos, safe_end, is_kept)
+      return is_kept
+    visited_states.append(st_key)
     tok = qm.group()
     if not cur_open:
       cur_open = tok
+      alt_open = ""
     elif _closes_kept_quote(tok, cur_open, sq_unit):
       cur_open = ""
+      alt_open = ""
+    elif not alt_open and _fits_list_quote(
+        tok[-1], len(tok) - 1, first, first_run
+    ):
+      alt_open = tok
   key_end = -1
   # The value of a key may start with another key (`token=token=v`).
   for _ in range(4):
@@ -23475,17 +23508,55 @@ def _is_kept_key(
     # Its value is a marker, or comes after the quote that ends the string.
     if m.group(2) is not None:
       key_end_m = _KEPT_KEY_END_RE.match(text, m.end(), stop)
-      # Another string after the one that the quote ends is more of the value.
-      is_kept = key_end_m is not None and not (
-          _closes_kept_quote(key_end_m.group(1) or "", cur_open, sq_unit)
-          and "," not in m.group()
-          and _is_list_string_next(text, key_end_m.end(), first, first_run, stop)
-      )
+      if key_end_m is not None:
+        is_kept = True
+        # Another string after the one that the quote ends is more of the value.
+        if "," not in m.group():
+          line_end = stop
+          for nl_ch in ("\r", "\n"):
+            nl = text.find(nl_ch, m.end(), line_end)
+            if nl != -1:
+              line_end = nl
+          cur_closed = False
+          alt_next = False
+          for qm in _KEPT_QUOTE_RE.finditer(text, m.end(), line_end):
+            tok = qm.group()
+            if cur_open and _closes_kept_quote(tok, cur_open, sq_unit):
+              cur_closed = True
+              if (
+                  _AFTER_STRING_RE.match(text, qm.end(), stop) is None
+                  or _is_list_string_next(text, qm.end(), first, first_run, stop)
+              ):
+                is_kept = False
+              break
+            if (
+                _fits_list_quote(tok[-1], len(tok) - 1, first, first_run)
+                or alt_open
+                and _closes_kept_quote(tok, alt_open, sq_unit)
+            ) and (
+                _AFTER_STRING_RE.match(text, qm.end(), stop) is None
+                or _is_list_string_next(text, qm.end(), first, first_run, stop)
+            ):
+              alt_next = True
+              if not cur_open:
+                is_kept = False
+                break
+          if not cur_closed and alt_next:
+            is_kept = False
     else:
-      is_kept = not _ends_list_item(
-          text, m.end(), item_end_re, first, first_run, stop
+      q_end = m.end()
+      q_tok = text[q_end - 1 - _leading_backslashes(text, q_end - 1) : q_end]
+      is_kept = (
+          bool(cur_open)
+          and not alt_open
+          and _closes_kept_quote(q_tok, cur_open, sq_unit)
+          and not _ends_list_item(
+              text, q_end, item_end_re, first, first_run, stop
+          )
       )
-  state[opening] = (pos, gap_end, is_kept)
+  for prev_st in visited_states:
+    quote_map[prev_st] = is_kept
+  state[opening] = (pos, safe_end, is_kept)
   return is_kept
 
 
@@ -23498,11 +23569,15 @@ def _next_sensitive_list_flag(
   if (
       state[0] != -1
       and state[0] <= start <= state[1]
-      and (len(state) < 3 or state[2] >= stop)
+      and (len(state) < 4 or state[3] >= stop)
   ):
-    return min(state[1], stop)
+    if state[1] >= stop:
+      return stop
+    if len(state) >= 4 and state[2] <= stop:
+      return state[1]
   pos = start
   found = stop
+  found_end = stop
   while (m := _LIST_FLAG_RE.search(text, pos, stop)) is not None:
     f_q, f_run = m[2], len(m[1])
     if (
@@ -23511,10 +23586,11 @@ def _next_sensitive_list_flag(
         and is_sensitive_key(m[3])
     ):
       found = m.start()
+      found_end = m.end()
       break
     next_pos = text.rfind(",", m.end(3), m.start(4))
     pos = next_pos if next_pos > m.start() else m.end()
-  state[:] = start, found, stop
+  state[:] = start, found, found_end, stop
   return found
 
 
@@ -23818,7 +23894,24 @@ def _list_chunk_state(
           collided = True
           glued_empty_key_at = end
           break
-        glued_key_from = content_end
+        kf = content_end
+        while kf > quote_at + 1 and text[kf - 1] in " \t":
+          kf -= 1
+        if kf > quote_at + 1 and text[kf - 1] == "-":
+          dash_at = kf - 1
+          if dash_at == quote_at + 1 or text[dash_at - 1] in " \t\r\n'\"":
+            kf = dash_at
+            while kf > quote_at + 1 and text[kf - 1] in " \t":
+              kf -= 1
+            if kf > quote_at + 1 and text[kf - 1] in "\r\n":
+              kf -= 1
+          elif (esc_at := _escape_start_before(text, quote_at + 1, dash_at)) < dash_at:
+            kf = esc_at
+          else:
+            kf = content_end
+        else:
+          kf = content_end
+        glued_key_from = kf
       if content_end == quote_at + 1:
         if unquoted_scan_from == -1:
           unquoted_scan_from = end
@@ -23960,6 +24053,12 @@ def _list_chunk_state(
       flag_at = _next_sensitive_list_flag(
           text, quote_at + 1, stop, next_flag_cache
       )
+      bisected_flag = (
+          flag_at < scan_end
+          and len(next_flag_cache) >= 4
+          and next_flag_cache[1] == flag_at
+          and next_flag_cache[2] > scan_end
+      )
       hit_at = flag_at
       if (
           not (closed or established)
@@ -23973,14 +24072,17 @@ def _list_chunk_state(
           hit_at = min(hit_at, emb_start)
         if _starts_sensitive_flag_or_key(text, quote_at + 1, scan_end):
           hit_at = quote_at + 1
-      if hit_at < scan_end and not (
-          established
-          and closed
-          and _ends_list_item(text, end, item_end_re, first, first_run, stop)
+      if hit_at < scan_end and (
+          bisected_flag
+          or not (
+              established
+              and closed
+              and _ends_list_item(text, end, item_end_re, first, first_run, stop)
+          )
       ):
         has_delimited_key = True
-        if unquoted_scan_from == -1 and quoted_scan_from == -1:
-          cut_at = hit_at
+        if bisected_flag or (unquoted_scan_from == -1 and quoted_scan_from == -1):
+          cut_at = flag_at if bisected_flag else hit_at
         limit = min(limit, hit_at)
   if unquoted_scan_from != -1 or quoted_scan_from != -1:
     limit = min(limit, empty_prefix_end)
@@ -24056,7 +24158,7 @@ def _collect_list_flag_spans(
   cont_cache: dict[int, tuple[int, int, bool]] = {}
   next_flag_cache = [-1, -1]
   next_key_cache = [-1, -1, -1]
-  kept_key_cache: dict[str, tuple[int, int, bool]] = {}
+  kept_key_cache: dict[str, Any] = {}
   cache_stop = -1
   pos = 0
   while (m := _LIST_FLAG_RE.search(text, pos)) is not None:
@@ -24195,10 +24297,18 @@ def _collect_list_flag_spans(
           flag_at = _next_sensitive_list_flag(
               text, next_quote_at + 1, stop, next_flag_cache
           )
-          # No string holds another item of the list with its own kind of quote.
-          is_secret = flag_at >= next_end or not text.startswith(
-              "\\" * next_run + next_q,
-              _LINE_GAP_RE.match(text, flag_at + 1, stop).end(),
+          # No string holds another item of the list with its own kind of quote,
+          # nor bisects a nested sensitive list flag before its value begins.
+          is_secret = flag_at >= next_end or (
+              not text.startswith(
+                  "\\" * next_run + next_q,
+                  _LINE_GAP_RE.match(text, flag_at + 1, stop).end(),
+              )
+              and not (
+                  len(next_flag_cache) >= 4
+                  and next_flag_cache[1] == flag_at
+                  and next_flag_cache[2] > next_end
+              )
           )
         if is_secret:
           pass
@@ -24335,7 +24445,22 @@ def _collect_list_flag_spans(
                 esc_empty_cache[next_run] = (em_start, em_cur, esc_empty_stray)
             if chunk_closed and (
                 (is_flag_first and not chunk_clean)
-                or ((closed_punct_stray or raw_ends_json) and chunk_collided)
+                or (
+                    (
+                        (
+                            closed_punct_stray
+                            and (
+                                after_flag
+                                or _STRAY_QUOTE_FLAG_RE.match(
+                                    text, next_quote_at, stop
+                                )
+                                is not None
+                            )
+                        )
+                        or raw_ends_json
+                    )
+                    and chunk_collided
+                )
                 or esc_empty_stray
                 or (
                     is_flag_first
@@ -24548,13 +24673,27 @@ def _collect_list_flag_spans(
           pending_flag = (start, val_end)
       else:
         flag_first = False
+        bisected_at = -1
+        if val_end > start:
+          f_at = _next_sensitive_list_flag(text, start, stop, next_flag_cache)
+          if (
+              f_at < val_end
+              and len(next_flag_cache) >= 4
+              and next_flag_cache[1] == f_at
+              and next_flag_cache[2] > val_end
+          ):
+            bisected_at = f_at
+            val_end = f_at
+            has_continuation = False
         if (
             val_end > start
             and (is_plain or not is_blank)
             and not _is_already_redacted_val(text[start:val_end])
         ):
           spans.append((start, val_end, REDACTED, 1, 1))
-        if not closed:
+        if bisected_at != -1:
+          pos = bisected_at
+        elif not closed:
           sep = end
           while sep > start and text[sep - 1] in " \t\r":
             sep -= 1
