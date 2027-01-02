@@ -30959,6 +30959,80 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertEqual(flush(), ["unrelated", "v2", "v3"])
         self.assertEqual(replaced, [waiting])
 
+    def test_passed_over_import_concurrent_rewrite_stays_ahead_in_pass_two(self) -> None:
+        """A passed-over import rewritten concurrently stays ahead of later imports in pass 2."""
+        same, unrelated, other, v1, v2, v3 = (
+            _row(event_id, content=json.dumps({"text": text}))
+            for event_id, text in (
+                ("ev-same", "same"),
+                ("ev-unrelated", "unrelated"),
+                ("ev-other", "other"),
+                ("ev-step", "v1"),
+                ("ev-step", "v2"),
+                ("ev-step", "v3"),
+            )
+        )
+        cases = (
+            ("rewrite_adds_new_version", [same, other], [other, v2], "_rewrite_pending", ["other", "v2"]),
+            ("all_loaded_rewritten_to_v2", [v1], [v2], "_move_aside", ["v2"]),
+            ("unloaded_loaded_id_rewritten", [same, v2], [same, v2], "_rewrite_pending", ["v2"]),
+        )
+        for label, waiting_before, waiting_after, hook_name, expected_pass2 in cases:
+            with self.subTest(case=label):
+                queue, flush = self._import_queue()
+                queue(same, v1)
+                self.assertEqual(flush(), ["same", "v1"])
+                queue(unrelated)
+                first = self._pending_names()[-1]
+                queue(*waiting_before, auto_create_table=False)
+                waiting = self._pending_names()[-1]
+                queue(v3, auto_create_table=False)
+                later = self._pending_names()[-1]
+                old_mtime = self.clock.wall - self.cfg.load_job_interval_s - 10
+                os.utime(self.dest / first, (self.clock.wall, self.clock.wall))
+                os.utime(self.dest / waiting, (old_mtime, old_mtime))
+                os.utime(self.dest / later, (old_mtime, old_mtime))
+                orig_hook = getattr(batch_exporter, hook_name)
+                replaced: list[str] = []
+
+                def _replace_once(
+                    dest: Path,
+                    name: str,
+                    *args: Any,
+                    _orig: Any = orig_hook,
+                    _target: str = waiting,
+                    _rows: list[dict[str, Any]] = waiting_after,
+                    _replaced: list[str] = replaced,
+                    **kwargs: Any,
+                ) -> Any:
+                    if name == _target and not _replaced:
+                        _replaced.append(name)
+                        changed = spool.read_envelope(dest / name)
+                        changed["enqueued_at"] += 1
+                        changed["rows"] = list(_rows)
+                        spool.write_envelope_atomic(dest, changed, filename=name)
+                        os.utime(dest / name, (old_mtime, old_mtime))
+                    return _orig(dest, name, *args, **kwargs)
+
+                before_len = len(self.server.table)
+                with mock.patch.object(batch_exporter, hook_name, _replace_once):
+                    self._run(force=False)
+                self.assertEqual(replaced, [waiting])
+                pass2_texts = [row["content"]["text"] for row in self.server.table[before_len:]]
+                self.assertEqual(pass2_texts, expected_pass2)
+                self.assertIn(later, self._pending_names())
+                self.assertNotIn(waiting, self._pending_names())
+                self.assertNotIn(
+                    "projected_co_pending_ids", spool.read_envelope(self.dest / later)
+                )
+                self.assertEqual(flush(), ["unrelated", "v3"])
+                step_texts = [
+                    row["content"]["text"]
+                    for row in self.server.table
+                    if row["event_id"] == "ev-step"
+                ]
+                self.assertEqual(step_texts, ["v1", "v2", "v3"])
+
     def test_passed_over_import_leaves_an_uncertain_row_for_its_own_job(self) -> None:
         """A row for a copy in ``load-uncertain/`` does not go there while the file waits."""
         same, unrelated, late = (
@@ -31046,6 +31120,44 @@ class ChangedContentTest(_ExporterTestBase):
                     for r in copy["rows"]
                 ]
                 self.assertIn("unc-v2", parked_texts)
+
+    def test_passed_over_single_import_preserves_distinct_uncertain_row(self) -> None:
+        """A sole passed-over file keeps a distinct uncertain version after stripping loaded rows."""
+        unrelated = _row("ev-unrelated", content=json.dumps({"text": "unrelated"}))
+        loaded_row = _row("ev-a", content=json.dumps({"text": "a"}))
+        uncertain_v1 = _row("ev-unc", content=json.dumps({"text": "unc-v1"}))
+        uncertain_v2 = _row("ev-unc", content=json.dumps({"text": "unc-v2"}))
+        queue, flush = self._import_queue()
+        queue(loaded_row)
+        self.assertEqual(flush(), ["a"])
+        queue(uncertain_v1)
+        self.server.output_rows = 0
+        try:
+            flush()
+        finally:
+            self.server.output_rows = None
+        queue(unrelated)
+        queue(loaded_row, uncertain_v2, auto_create_table=False)
+        waiting = self.dest / self._pending_names()[-1]
+        self.server.reply_done = False
+        self._run(force=True, deadline_in=10)
+        self.assertTrue(waiting.exists())
+        after = spool.read_envelope(waiting)
+        self.assertEqual(after["rows"], [uncertain_v2])
+        self.assertNotIn("projected_co_pending_ids", after)
+        parked_before = [
+            json.loads(r["content"])["text"]
+            for copy in self._uncertain()
+            for r in copy["rows"]
+        ]
+        self.assertNotIn("unc-v2", parked_before)
+        self.assertEqual(flush(), ["unrelated"])
+        parked_after = [
+            json.loads(r["content"])["text"]
+            for copy in self._uncertain()
+            for r in copy["rows"]
+        ]
+        self.assertIn("unc-v2", parked_after)
 
     def test_superseded_retry_preserves_later_revert(self) -> None:
         """An older superseded retry does not shed a later intentional revert."""

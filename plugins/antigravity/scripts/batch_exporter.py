@@ -9493,14 +9493,8 @@ class _Run:
                     return _DeferredPath(kept[0])
                 if path.name in self.gone:
                     return None  # no row is left
-            unloaded = self._unloaded_row_ids(path, envelope, destination, taken=taken)
             if taken is not None:
-                taken.update(unloaded)
-            if envelope.get("transcript_import") is True:
-                # It changed meanwhile: the next call reads it again.
-                if deferred_ids is not None:
-                    deferred_ids.update(unloaded)
-                return None
+                taken.update(self._unloaded_row_ids(path, envelope, destination, taken=taken))
             return _DEFERRED
         kept = self._screen(
             path,
