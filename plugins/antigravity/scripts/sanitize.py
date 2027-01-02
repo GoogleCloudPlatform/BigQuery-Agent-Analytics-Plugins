@@ -23016,8 +23016,10 @@ _LIST_CHUNK_ITEM_END_RE = re.compile(r"(?:\s|\\+[rnt])*(?:[,)\]}]|\Z)")
 # separators is the value of that key instead (`"--token=", v"`, `"--token=") )v"`).
 _KEY_ITEM_END_RE = re.compile(
     r"(?:\s|\\+[rnt])*(?:,(?:\s|\\+[rnt])*(?:\\*['\"]|\Z)"
-    r"|(?:,(?:\s|\\+[rnt])*)?[)\]}](?:[ \t]*[)\]}])*[ \t]*"
-    r"(?:[:;|\r\n]|&&|\\+[rn]|\\*['\"]|,(?:\s|\\+[rnt])*(?:\\*['\"]|[)\]}]|\Z)|\Z)|\Z)"
+    r"|[)\]}][ \t]*(?:&&|\|\||[;|])(?:\s|\\+[rnt]|\Z)"
+    r"|(?:,(?:\s|\\+[rnt])*)?[)\]}](?:[ \t]*(?:,(?:\s|\\+[rnt])*)?[)\]}])*"
+    r"(?:[ \t]*\\*['\"](?:[ \t]*(?:\\*['\"]|[)\]}]))*)?[ \t]*"
+    r"(?:[\r\n]|\\+[rn]|,(?:\s|\\+[rnt])*(?:\\*['\"]|\Z)|\Z)|\Z)"
 )
 _LIST_CHUNK_CLOSE_SEP_RE = re.compile(
     r"(?:,[ \t]*(?:['\"\\\]})\r\n]|\Z)|[\]})](?:[\s\]}),;|&\\'\"]|\Z))"
@@ -23260,6 +23262,7 @@ _STRAY_QUOTE_FLAG_RE = re.compile(r"(['\"])[ \t]*,[ \t]*\\*\1--[A-Za-z0-9]")
 # What comes before a key that _is_kept_key looks for, and that key. Each character
 # of the former matches in one way only.
 _KEPT_GAP_RE = re.compile(r"(?:[\s'\"\\,;(&|\])}{]|(?<=\\)[rnt])*")
+_KEPT_QUOTE_RE = re.compile(r"\\*['\"]")
 _KEPT_KEY_RE = re.compile(
     r"--([A-Za-z0-9][A-Za-z0-9_-]{1,63})(?:[ \t]*[:=]|(?=[ \t]|\\*['\"]))"
     r"|(?:-[ \t]+)?([A-Za-z0-9_.-]{1,64})(?:\\*['\"])?[ \t]*[:=]"
@@ -23422,18 +23425,37 @@ def _is_kept_key(
     first: str,
     first_run: int,
     stop: int,
-    state: list[int],
+    state: dict[str, tuple[int, int, bool]],
     opening: str = "",
 ) -> bool:
   """Tells whether a secret key comes at ``pos``, or after quotes, spaces, and
   delimiters there, that an earlier pass kept when it cut a string before it (see
   _list_chunk_state), which it does not if the string that the key ends also ends the
-  item as ``item_end_re`` tells. ``state`` keeps the last answer, so that a long run of
-  empty strings is read once. ``opening`` is the quote that opens the string, if more
-  strings after it are of the same value. This is bigquery_rest._diag_is_kept_key."""
-  if state[0] <= pos <= state[1]:
-    return bool(state[2])
+  item as ``item_end_re`` tells. ``state`` keeps the last answer per opening quote, so
+  that a long run of empty strings is read once. ``opening`` is the quote that opens
+  the string, if more strings after it are of the same value. This is
+  bigquery_rest._diag_is_kept_key."""
+  cached = state.get(opening)
+  if cached is not None and cached[0] <= pos <= cached[1]:
+    return cached[2]
   gap_end = key_at = _KEPT_GAP_RE.match(text, pos, stop).end()
+  cur_open = opening
+  for qm in _KEPT_QUOTE_RE.finditer(text, pos, gap_end):
+    tok = qm.group()
+    if not cur_open:
+      cur_open = tok
+    elif tok[-1] == cur_open[-1]:
+      o_run, bs = len(cur_open) - 1, len(tok) - 1
+      if (
+          bs % (2 * (o_run + 1)) == o_run
+          if cur_open[-1] == '"'
+          else (
+              bs % 2 == 0
+              if o_run == 0
+              else bs >= o_run and (bs - o_run) % (4 * o_run) == 0
+          )
+      ):
+        cur_open = ""
   key_end = -1
   # The value of a key may start with another key (`token=token=v`).
   for _ in range(4):
@@ -23449,7 +23471,7 @@ def _is_kept_key(
       key_end_m = _KEPT_KEY_END_RE.match(text, m.end(), stop)
       # Another string after the one that the quote ends is more of the value.
       is_kept = key_end_m is not None and not (
-          key_end_m.group(1) == opening
+          key_end_m.group(1) == cur_open
           and "," not in m.group()
           and _is_list_string_next(text, key_end_m.end(), first, first_run, stop)
       )
@@ -23457,7 +23479,7 @@ def _is_kept_key(
       is_kept = not _ends_list_item(
           text, m.end(), item_end_re, first, first_run, stop
       )
-  state[:] = pos, gap_end, is_kept
+  state[opening] = (pos, gap_end, is_kept)
   return is_kept
 
 
@@ -23467,8 +23489,12 @@ def _next_sensitive_list_flag(
   """Returns the first sensitive ``_LIST_FLAG_RE`` match index in
   ``[start, stop)``, or ``stop`` if none exists, memoized monotonically in
   ``state``. This is bigquery_rest._diag_next_sensitive_list_flag."""
-  if state[0] != -1 and state[0] <= start <= state[1]:
-    return state[1]
+  if (
+      state[0] != -1
+      and state[0] <= start <= state[1]
+      and (len(state) < 3 or state[2] >= stop)
+  ):
+    return min(state[1], stop)
   pos = start
   found = stop
   while (m := _LIST_FLAG_RE.search(text, pos, stop)) is not None:
@@ -23482,8 +23508,7 @@ def _next_sensitive_list_flag(
       break
     next_pos = text.rfind(",", m.end(3), m.start(4))
     pos = next_pos if next_pos > m.start() else m.end()
-  state[0] = start
-  state[1] = found
+  state[:] = start, found, stop
   return found
 
 
@@ -23544,6 +23569,7 @@ def _list_chunk_state(
   quote_only_prefix = True
   glued_key_from = -1
   glued_empty_key_at = -1
+  glued_empty_opening = ""
   is_whole_item = False
   item_end_re = _KEY_ITEM_END_RE if after_flag else _LIST_CHUNK_ITEM_END_RE
   # A glued scan of an established value goes on the same way from any string of it
@@ -23755,6 +23781,7 @@ def _list_chunk_state(
         if established or quote_only_prefix:
           collided = True
           glued_empty_key_at = glued_at
+          glued_empty_opening = "" if is_unquoted_glue else "\\" * run + quote
           break
         glued_key_from = content_end
       if is_unquoted_glue:
@@ -23827,7 +23854,8 @@ def _list_chunk_state(
             first,
             first_run,
             stop,
-            [-1, -1, 0],
+            {},
+            glued_empty_opening,
         ):
           cut_at = quote_at + 1
         else:
@@ -24021,7 +24049,7 @@ def _collect_list_flag_spans(
   cont_cache: dict[int, tuple[int, int, bool]] = {}
   next_flag_cache = [-1, -1]
   next_key_cache = [-1, -1, -1]
-  kept_key_cache = [-1, -1, 0]
+  kept_key_cache: dict[str, tuple[int, int, bool]] = {}
   cache_stop = -1
   pos = 0
   while (m := _LIST_FLAG_RE.search(text, pos)) is not None:
@@ -24060,7 +24088,7 @@ def _collect_list_flag_spans(
     after_flag = False
     is_plain = False
     is_redacted_before = False
-    kept_key_cache[:] = (-1, -1, 0)
+    kept_key_cache.clear()
     pending_flag: tuple[int, int] | None = None
     first_span = len(spans)
     while True:

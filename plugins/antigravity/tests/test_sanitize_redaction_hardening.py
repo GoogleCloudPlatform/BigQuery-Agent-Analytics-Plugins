@@ -5110,6 +5110,85 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                     else:
                         self.assertEqual(fn(second), second)
 
+    def test_kept_key_quote_tracking_and_glued_empty_prefix(self) -> None:
+        secret = "Zx9AlphaSec731"
+        keep = "SafeHostMarker55"
+        for payload in (
+            f'["--password", "[REDACTED]" "" \'; token=[REDACTED]\' "{secret}", "--host", "{keep}"]',
+            f'["--password", "[REDACTED]" \'\' "; token=[REDACTED]" "{secret}", "--host", "{keep}"]',
+            f'["--password", "[REDACTED]" """token=[REDACTED]" "{secret}", "--host", "{keep}"]',
+            f"['--password', '[REDACTED]' '''token=[REDACTED]' '{secret}', '--host', '{keep}']",
+            f'["--password", "[REDACTED]" "" \'\' "" \'\' \'; token=[REDACTED]\' "{secret}", "--host", "{keep}"]',
+            f'["--password", "[REDACTED]" "" "\'\'" \'; token=[REDACTED]\' "{secret}", "--host", "{keep}"]',
+            f'["--password", "[REDACTED]" "\\\\" \'; token=[REDACTED]\' "{secret}", "--host", "{keep}"]',
+            json.dumps(
+                {
+                    "cmd": f'["--password", "[REDACTED]" "" \'; token=[REDACTED]\' "{secret}", "--host", "{keep}"]',
+                    "tail": "SafeTail42",
+                }
+            ),
+            json.dumps(
+                {
+                    "cmd": f'["--password", "[REDACTED]" """token=[REDACTED]" "{secret}", "--host", "{keep}"]',
+                    "tail": "SafeTail42",
+                }
+            ),
+        ):
+            keeps = (keep, "SafeTail42") if "SafeTail42" in payload else (keep,)
+            self._assert_list_values_masked(payload, (secret,), keeps)
+        # When no further string follows the kept key, the kept key stays intact.
+        preserved = f'["--password", "[REDACTED]" "" \'; token=[REDACTED]\', "--host", "{keep}"]'
+        self._assert_all_surfaces_exact(preserved, preserved)
+        # Reusing a flag-scan cache with a narrower or wider stop stays exact.
+        sample = '["--token", "A"] ["---"] ["--password", "B"]'
+        flag_pos = sample.index('["--password"')
+        for label, fn in (
+            ("sanitize", lambda s, st, sp, c: sanitize._next_sensitive_list_flag(s, st, sp, c)),
+            ("bigquery_rest", lambda s, st, sp, c: bigquery_rest._diag_next_sensitive_list_flag(s, st, c, sp)),
+        ):
+            with self.subTest(stop_cache=label):
+                cache = [-1, -1]
+                self.assertEqual(fn(sample, 10, len(sample), cache), flag_pos)
+                self.assertEqual(fn(sample, 12, flag_pos - 2, cache), flag_pos - 2)
+                cache2 = [-1, -1]
+                self.assertEqual(fn(sample, 10, flag_pos - 2, cache2), flag_pos - 2)
+                self.assertEqual(fn(sample, 12, len(sample), cache2), flag_pos)
+
+    def test_key_item_end_does_not_leak_trailing_punctuation_values(self) -> None:
+        cases = (
+            ('["--password", "-p" "x" "password="), )Kz9PrSecVal77"]', "Kz9PrSecVal77", ()),
+            ('["--password", "-p" "x" "password="), ) Kz9PrSecVal77"]', "Kz9PrSecVal77", ()),
+            ('{"cmd": "[\\"--password\\", \\"-p\\" \\"x\\" \\"--token=\\",):Zz9PrProbeSec42]"}', "Zz9PrProbeSec42", ()),
+            ('{"cmd": "[\\"--password\\", \\"-p\\" \\"x\\" \\"password=\\"):Zz9PrProbeSec42]"}', "Zz9PrProbeSec42", ()),
+            ('{"cmd": "[\\"--password\\", \\"-p\\" \\"x\\" \\"password=\\"): Zz9PrProbeSec42]"}', "Zz9PrProbeSec42", ()),
+            ('{"note": "it\'s ok", "cmd": "[\\"--token\\", \\"-p\\" \\"   \\" \\"a\\" \\"password=\\"}\'S1_6_Kz9Sec\\")]", "tail": "SafeTail42"}', "S1_6_Kz9Sec", ("SafeTail42",)),
+            ('{"note": "it\'s ok", "cmd": "[\\"--password\\", \\"-p\\" \\"x\\" \\"password=\\"}\'}Zz9PrProbeSec42\\"]", "tail": "SafeTail42"}', "Zz9PrProbeSec42", ("SafeTail42",)),
+            ('{"cmd": "[\\"--password\\", \\"-p\\" \\"x\\" \\"password=\\"), ) ;Zz9PrProbeSec42]"}', "Zz9PrProbeSec42", ()),
+            ('{"cmd": "[\\"--password\\", \\"-p\\" \\"x\\" \\"--token=\\"), ) |Zz9PrProbeSec42]"}', "Zz9PrProbeSec42", ()),
+        )
+        for payload, secret, keeps in cases:
+            for surf, fn in self._surfaces():
+                with self.subTest(surface=surf, payload=payload):
+                    got = fn(payload)
+                    self.assertNotIn(secret, got)
+                    for k in keeps:
+                        self.assertIn(k, got)
+                    second = fn(got)
+                    self.assertNotIn(secret, second)
+                    for k in keeps:
+                        self.assertIn(k, second)
+        # Clean list-item endings still preserve neighboring fields and flags.
+        for clean_payload, keep in (
+            ('["--password", "-p" "x" "password=", "--host", "SafeHostMarker55"]', "SafeHostMarker55"),
+            ('{"cmd": "[\\"--password\\", \\"-p\\" \\"x\\" \\"password=\\"]", "tail": "SafeTail42"}', "SafeTail42"),
+            ('{"cmd": "([\\"--password\\", \\"-p\\" \\"x\\" \\"password=\\"], )", "tail": "SafeTail42"}', "SafeTail42"),
+        ):
+            for surf, fn in self._surfaces():
+                with self.subTest(surface=surf, clean=clean_payload):
+                    got = fn(clean_payload)
+                    self.assertIn(keep, got)
+                    self.assertEqual(fn(got), got)
+
     def test_embedded_key_and_glued_chain_scans_scale_linearly(self) -> None:
         scans = (
             ("sanitize", lambda text: sanitize._collect_list_flag_spans(text, ())),
@@ -5165,6 +5244,8 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
             ("", '["--token", "-p" "; --token=x"', ""),
             # More strings after each key whose value is masked.
             ('["--token", "[REDACTED]"', ' "; token=[REDACTED]" "x"', "]"),
+            # Alternating empty strings before a kept key.
+            ('["--password", "[REDACTED]"', ' "" \'\'', ' \'; token=[REDACTED]\' "x"]'),
         ):
             for module, scan in scans:
                 with self.subTest(head=head, unit=unit, tail=tail, module=module):
