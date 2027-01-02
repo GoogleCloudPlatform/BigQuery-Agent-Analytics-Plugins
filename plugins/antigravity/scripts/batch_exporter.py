@@ -7044,6 +7044,20 @@ class _Run:
         published_path = path
         if keep or stays:
             rewritten_env = _with_filename_origin(envelope, path.name, left)
+            if overflow and envelope.get("transcript_import") is True:
+                existing_sup = envelope.get("superseded_event_ids")
+                superseded_ids = {
+                    ev
+                    for ev in (existing_sup if isinstance(existing_sup, list) else ())
+                    if isinstance(ev, str) and ev
+                }
+                for at in overflow:
+                    row = eff_rows[at]
+                    ev = row.get("event_id") if isinstance(row, Mapping) else None
+                    if isinstance(ev, str) and ev:
+                        superseded_ids.add(ev)
+                if superseded_ids:
+                    rewritten_env["superseded_event_ids"] = sorted(superseded_ids)
             kept_proj_ids = {
                 ids[at] for at in keep if ids[at] and ids[at] in co_pending_projected_ids
             }

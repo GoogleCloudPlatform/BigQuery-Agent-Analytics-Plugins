@@ -34432,6 +34432,163 @@ class ChangedContentTest(_ExporterTestBase):
                     self.assertEqual(snap.action, "hold", msg=f"{shape} fast={fast}")
                     self.assertIsNone(snap.envelope)
 
+    def test_screen_single_file_transcript_import_split_marks_parent_superseded_and_keeps_child_unsuperseded(
+        self,
+    ) -> None:
+        """Splitting a single-file transcript_import envelope marks overflow event_ids on parent only."""
+        big_a = _row("ev-split", content=json.dumps({"rev": "A", "pad": "a" * 50000}))
+        big_b = _row("ev-split", content=json.dumps({"rev": "B", "pad": "b" * 50000}))
+
+        def _revs() -> list[str]:
+            out: list[str] = []
+            for r in self.server.table:
+                c = r["content"]
+                parsed = json.loads(c) if isinstance(c, str) else c
+                out.append(str(parsed["rev"]))
+            return out
+
+        with self.subTest(case="single_file_split_and_stale_parent_dedup"):
+            self._fresh()
+            self.server.reply_done = True
+            self.cfg.load_job_max_bytes = 65536
+            parent_name = "17000000000000000001-123-00000001.json"
+            self._envelope(parent_name, [big_a, big_b], transcript_import=True)
+
+            captured_parent: list[dict[str, Any]] = []
+            captured_child: list[dict[str, Any]] = []
+            real_rw = batch_exporter._rewrite_pending
+
+            def spy_rw(
+                dest_dir: Path,
+                filename: str,
+                envelope: Mapping[str, Any],
+                seen: bytes,
+                *,
+                before_replace: Any = None,
+            ) -> Path | None:
+                captured_parent.append(dict(envelope))
+
+                def wrapped_before() -> tuple[Path, bool]:
+                    assert before_replace is not None
+                    split_path, created = before_replace()
+                    captured_child.append(spool.read_envelope(split_path))
+                    return split_path, created
+
+                return real_rw(
+                    dest_dir,
+                    filename,
+                    envelope,
+                    seen,
+                    before_replace=wrapped_before if before_replace is not None else None,
+                )
+
+            with mock.patch.object(batch_exporter, "_rewrite_pending", side_effect=spy_rw):
+                for _ in range(4):
+                    if not spool.list_pending_files(self.dest):
+                        break
+                    self._run(force=True)
+
+            self.assertEqual(len(captured_parent), 1)
+            self.assertEqual(len(captured_child), 1)
+            self.assertEqual(captured_parent[0].get("superseded_event_ids"), ["ev-split"])
+            self.assertNotIn("superseded_event_ids", captured_child[0])
+            self.assertEqual(_revs(), ["A", "B"])
+
+            # Re-submitting the split parent copy after both A and B loaded must be
+            # suppressed as superseded (never reloading stale A after B).
+            stale_parent = dict(captured_parent[0])
+            stale_parent["rows"] = [big_a]
+            spool.write_envelope_atomic(
+                self.dest, stale_parent, filename="17000000000000000001-123-00000001.r-0000000000000001.json"
+            )
+            self._run(force=True)
+            self.assertEqual(spool.list_pending_files(self.dest), [])
+            self.assertEqual(self._handled(), (1, 1))
+            self.assertEqual(_revs(), ["A", "B"])
+
+            # A genuinely later unsuperseded transcript_import reverting to A still loads.
+            self._envelope(
+                "17000000000000000002-123-00000002.json",
+                [big_a],
+                transcript_import=True,
+            )
+            self._run(force=True)
+            self.assertEqual(spool.list_pending_files(self.dest), [])
+            self.assertEqual(_revs(), ["A", "B", "A"])
+
+        with self.subTest(case="merges_existing_superseded_ids_without_mutating_split_child"):
+            self._fresh()
+            self.server.reply_done = True
+            self.cfg.load_job_max_bytes = 65536
+            self._envelope(
+                "17000000000000000001-123-00000001.json",
+                [big_a, big_b],
+                transcript_import=True,
+                superseded_event_ids=["ev-prior"],
+            )
+            captured_parent2: list[dict[str, Any]] = []
+            captured_child2: list[dict[str, Any]] = []
+            real_rw = batch_exporter._rewrite_pending
+
+            def spy_rw2(
+                dest_dir: Path,
+                filename: str,
+                envelope: Mapping[str, Any],
+                seen: bytes,
+                *,
+                before_replace: Any = None,
+            ) -> Path | None:
+                captured_parent2.append(dict(envelope))
+
+                def wrapped_before2() -> tuple[Path, bool]:
+                    assert before_replace is not None
+                    split_path, created = before_replace()
+                    captured_child2.append(spool.read_envelope(split_path))
+                    return split_path, created
+
+                return real_rw(
+                    dest_dir,
+                    filename,
+                    envelope,
+                    seen,
+                    before_replace=wrapped_before2 if before_replace is not None else None,
+                )
+
+            with mock.patch.object(batch_exporter, "_rewrite_pending", side_effect=spy_rw2):
+                self._run(force=True)
+            self.assertEqual(len(captured_parent2), 1)
+            self.assertEqual(len(captured_child2), 1)
+            self.assertEqual(
+                captured_parent2[0].get("superseded_event_ids"), ["ev-prior", "ev-split"]
+            )
+            self.assertEqual(captured_child2[0].get("superseded_event_ids"), ["ev-prior"])
+
+        with self.subTest(case="non_transcript_import_split_untouched"):
+            self._fresh()
+            self.server.reply_done = True
+            self.cfg.load_job_max_bytes = 65536
+            self._envelope("17000000000000000001-123-00000001.json", [big_a, big_b])
+            captured_non_imp: list[dict[str, Any]] = []
+            real_rw = batch_exporter._rewrite_pending
+
+            def spy_rw3(
+                dest_dir: Path,
+                filename: str,
+                envelope: Mapping[str, Any],
+                seen: bytes,
+                *,
+                before_replace: Any = None,
+            ) -> Path | None:
+                captured_non_imp.append(dict(envelope))
+                return real_rw(
+                    dest_dir, filename, envelope, seen, before_replace=before_replace
+                )
+
+            with mock.patch.object(batch_exporter, "_rewrite_pending", side_effect=spy_rw3):
+                self._run(force=True)
+            self.assertEqual(len(captured_non_imp), 1)
+            self.assertNotIn("superseded_event_ids", captured_non_imp[0])
+
 
 if __name__ == "__main__":
     unittest.main()
