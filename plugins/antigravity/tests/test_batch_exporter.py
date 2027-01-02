@@ -32,6 +32,7 @@ import errno
 import hashlib
 import http.server
 import inspect
+import itertools
 import json
 import os
 import re
@@ -11403,9 +11404,17 @@ class Issue297Step2Test(_ExporterTestBase):
             x = self._envelope("x.json", [_row("n-0")])
             batch = self._run(enabled=False)
             raw = x.read_bytes()
-            with mock.patch.object(
-                spool, "_open_regular_nofollow_read", side_effect=AssertionError("reopened!")
-            ):
+            real_read = spool._open_regular_nofollow_read
+            opened: list[str] = []
+
+            def _read_record_only(path: Path, *args: Any, **kwargs: Any) -> bytes:
+                # The record is read to see whether the full row may be sent.
+                if Path(path) != self.dest / batch_exporter.COMPLETED_FILENAME:
+                    raise AssertionError("reopened!")
+                opened.append(Path(path).name)
+                return real_read(path, *args, **kwargs)
+
+            with mock.patch.object(spool, "_open_regular_nofollow_read", _read_record_only):
                 snap = batch_exporter.screen_envelope_for_streaming(
                     x,
                     self.dest,
@@ -11419,6 +11428,7 @@ class Issue297Step2Test(_ExporterTestBase):
                 )
             self.assertEqual(snap.action, "send")
             self.assertEqual(snap.raw, raw)
+            self.assertEqual(opened, [batch_exporter.COMPLETED_FILENAME])
 
         # Subtest G: rewritten file introduces a row from a late uncertain batch -> joins copy!
         with self.subTest("rewritten late uncertain joins copy"):
@@ -31653,48 +31663,124 @@ class ChangedContentTest(_ExporterTestBase):
                 )
                 _assert_projects_without_skip(run, listed, pending_prefix=None, on_purpose=True)
 
+        other_row = _row("ev-other", status="OK")
+        other_batch = {
+            "job_id": "job-other-1",
+            "outcome": "loaded",
+            "completed_at": 120.0,
+            "files": [self._make_completed_entry("other.json", [other_row], privacy_mode="full")],
+        }
+        recorded_batch = {
+            "job_id": "job-rec-0",
+            "outcome": "loaded",
+            "completed_at": 100.0,
+            "files": [
+                self._make_completed_entry(fname, [meta_row], privacy_mode="metadata_only")
+            ],
+        }
+        recorded_prefixes = {
+            row_id: {prefix: {"at": 100.0, "consumed_structs": [meta_struct]}}
+        }
+
+        def _saved_record() -> dict[str, Any]:
+            found = batch_exporter._parse_object(
+                (self.dest / batch_exporter.COMPLETED_FILENAME).read_bytes()
+            )
+            assert found is not None
+            self.assertEqual(batch_exporter._completed_problem(found), "")
+            return found
+
+        def _assert_revert_is_sent_as_metadata_only() -> None:
+            p = self._envelope(fname, [full_row])
+            snap = batch_exporter.screen_envelope_for_streaming(
+                p,
+                self.dest,
+                self.cfg,
+                extract_destination=drainer._extract_destination,
+                stats={},
+                expected_digest=None,
+            )
+            self.assertEqual(snap.action, "send")
+            self.assertTrue(p.exists())
+            assert snap.envelope is not None
+            self.assertEqual(
+                [batch_exporter._row_privacy_mode(r) for r in snap.envelope["rows"]],
+                ["metadata_only"],
+            )
+            self.assertNotIn(secret, json.dumps(snap.envelope["rows"]))
+
         with self.subTest(case="recorded_meta_prefixes_surviving_and_pruned_batch"):
-            other_row = _row("ev-other", status="OK")
-            for pruned in (False, True):
-                self._fresh()
-                batches = (
-                    [
-                        {
-                            "job_id": "job-other-1",
-                            "outcome": "loaded",
-                            "completed_at": 120.0,
-                            "files": [
-                                self._make_completed_entry(
-                                    "other.json", [other_row], privacy_mode="full"
-                                )
-                            ],
-                        }
-                    ]
-                    if pruned
-                    else [
-                        {
-                            "job_id": "job-rec-0",
-                            "outcome": "loaded",
-                            "completed_at": 100.0,
-                            "files": [
-                                self._make_completed_entry(
-                                    fname, [meta_row], privacy_mode="metadata_only"
-                                )
-                            ],
-                        }
-                    ]
-                )
-                run, listed = _make_listed(
-                    {
-                        "batches": batches,
-                        "metadata_only_prefixes": {
-                            row_id: {prefix: {"at": 100.0, "consumed_structs": [meta_struct]}}
-                        },
-                    }
-                )
-                self.assertIn((row_id, prefix), listed.recorded_meta_prefixes)
-                self.assertEqual(listed.recorded_meta_prefixes[(row_id, prefix)], frozenset())
-                _assert_projects_without_skip(run, listed, pending_prefix=prefix, on_purpose=False)
+            for left in ("same_batch", "other_batch", "no_batch"):
+                with self.subTest(left=left):
+                    self._fresh()
+                    run, listed = _make_listed(
+                        {"batches": [recorded_batch], "metadata_only_prefixes": recorded_prefixes}
+                    )
+                    self.assertEqual(listed.streamed_after_seq.get(row_id), 0)
+                    if left != "same_batch":
+                        # The batch leaves the record after the revision was streamed.
+                        comp = _saved_record()
+                        self.assertEqual(
+                            comp["streamed_after"][row_id]["after_job_id"], "job-rec-0"
+                        )
+                        comp["batches"] = [other_batch] if left == "other_batch" else []
+                        run = self._make_indexed_run(comp)
+                        listed = run._listed_rows()
+                        self.assertEqual(listed.streamed_after_seq.get(row_id), -1)
+                    self.assertIn((row_id, prefix), listed.recorded_meta_prefixes)
+                    self.assertEqual(listed.recorded_meta_prefixes[(row_id, prefix)], frozenset())
+                    _assert_projects_without_skip(
+                        run, listed, pending_prefix=prefix, on_purpose=False
+                    )
+                    _assert_revert_is_sent_as_metadata_only()
+
+        with self.subTest(case="recorded_meta_prefixes_streamed_after_pruning"):
+            for batches in ([other_batch], []):
+                with self.subTest(batches=len(batches)):
+                    self._fresh()
+                    run, listed = _make_listed(
+                        {"batches": batches, "metadata_only_prefixes": recorded_prefixes}
+                    )
+                    self.assertEqual(
+                        _saved_record()["streamed_after"][row_id].get("after_job_id", ""),
+                        "job-other-1" if batches else "",
+                    )
+                    self.assertEqual(listed.recorded_meta_prefixes[(row_id, prefix)], frozenset())
+                    _assert_projects_without_skip(
+                        run, listed, pending_prefix=prefix, on_purpose=False
+                    )
+                    _assert_revert_is_sent_as_metadata_only()
+
+        with self.subTest(case="empty_batches_without_privacy_prefixes_records_nothing"):
+            self._fresh()
+            batch_exporter._save_completed(
+                self.dest, {"version": batch_exporter.COMPLETED_VERSION, "batches": []}
+            )
+            self.assertFalse(
+                batch_exporter.record_streamed_revisions(self.dest, dest_key, [streamed_row])
+            )
+            self.assertNotIn("streamed_after", _saved_record())
+
+        with self.subTest(case="pruned_after_job_keeps_surviving_loaded_batch"):
+            self._fresh()
+            run = self._make_indexed_run(
+                {
+                    "batches": [recorded_batch],
+                    "metadata_only_prefixes": recorded_prefixes,
+                    "streamed_after": {row_id: {"at": 90.0, "after_job_id": "job-gone"}},
+                }
+            )
+            listed = run._listed_rows()
+            self.assertNotIn(row_id, listed.streamed_after_seq)
+            self.assertEqual(
+                listed.recorded_meta_prefixes[(row_id, prefix)], frozenset({meta_struct})
+            )
+            self.assertEqual(
+                batch_exporter._Run._loaded_disposition(
+                    row_id, full_line, prefix, listed, row=full_row, filename=fname
+                ),
+                "loaded",
+            )
 
         with self.subTest(case="uncertain_privacy_prefix_with_and_without_struct"):
             for include_struct in (True, False):
@@ -32391,6 +32477,133 @@ class ChangedContentTest(_ExporterTestBase):
             assert comp_after is not None
             self.assertFalse(comp_after.get("metadata_only_prefixes"))
 
+        row_full_later = _row(
+            "ev-mix-1",
+            status="OK",
+            content=json.dumps({"text": "REAL_FULL_FILE"}),
+            attributes=json.dumps({"model": "m1", "privacy_mode": "full"}),
+        )
+        real_read = spool._open_regular_nofollow_read
+
+        def _seed_meta_loaded_elsewhere() -> None:
+            comp = {
+                "version": batch_exporter.COMPLETED_VERSION,
+                "batches": [
+                    {
+                        "job_id": "job-meta-elsewhere",
+                        "outcome": "loaded",
+                        "completed_at": 100.0,
+                        "files": [
+                            self._make_completed_entry(
+                                "batch0-b0-1111111111111111.json",
+                                [row_meta],
+                                privacy_mode="metadata_only",
+                            )
+                        ],
+                    }
+                ],
+            }
+            self.assertEqual(batch_exporter._completed_problem(comp), "")
+            batch_exporter._save_completed(self.dest, comp)
+
+        def _replace_on_disk(path: Path, change: str) -> None:
+            if change == "full":
+                self._envelope(outbox_file, [row_full_later], enqueued_at=201.0)
+            elif change == "dry_run":
+                self._envelope(outbox_file, [row_full_later], enqueued_at=201.0, dry_run=True)
+            else:
+                path.unlink()
+
+        def _screen(path: Path, **kwargs: Any) -> batch_exporter.StreamingSnapshot:
+            return batch_exporter.screen_envelope_for_streaming(
+                path,
+                self.dest,
+                self.cfg,
+                extract_destination=drainer._extract_destination,
+                stats={},
+                expected_digest=None,
+                **kwargs,
+            )
+
+        for (seed, seed_completed), rows_seen, change, flow in itertools.product(
+            (
+                ("no_completed", None),
+                ("other_completed", _seed_other_completed),
+                ("meta_loaded_elsewhere", _seed_meta_loaded_elsewhere),
+            ),
+            ([row_meta, row_full], [row_full, row_meta], [row_meta]),
+            ("full", "dry_run", "vanished"),
+            ("caller_raw", "own_read"),
+        ):
+            with self.subTest(
+                case="toctou_without_loaded_row",
+                seed=seed,
+                rows=[batch_exporter._row_privacy_mode(r) for r in rows_seen],
+                change=change,
+                flow=flow,
+            ):
+                self._fresh()
+                if seed_completed is not None:
+                    seed_completed()
+                comp_path = self.dest / batch_exporter.COMPLETED_FILENAME
+                comp_before = comp_path.read_bytes() if comp_path.exists() else None
+                p0 = self._envelope(outbox_file, rows_seen, enqueued_at=200.0)
+                if flow == "caller_raw":
+                    stale_raw = p0.read_bytes()
+                    _replace_on_disk(p0, change)
+                    snap = _screen(p0, raw=stale_raw)
+                else:
+                    replaced: list[bool] = []
+
+                    def _read_then_replace(path: Path, *args: Any, **kwargs: Any) -> bytes:
+                        data = real_read(path, *args, **kwargs)
+                        if Path(path) == p0 and not replaced:
+                            replaced.append(True)
+                            _replace_on_disk(p0, change)
+                        return data
+
+                    with mock.patch.object(
+                        batch_exporter._spool, "_open_regular_nofollow_read", _read_then_replace
+                    ):
+                        snap = _screen(p0)
+                    self.assertTrue(replaced)
+                self.assertEqual(snap.action, "hold")
+                self.assertIsNone(snap.envelope)
+                self.assertEqual(
+                    comp_path.read_bytes() if comp_path.exists() else None, comp_before
+                )
+                if change == "vanished":
+                    self.assertFalse(p0.exists())
+                    continue
+                on_disk = p0.read_bytes()
+                self.assertIn(b"REAL_FULL_FILE", on_disk)
+                if seed == "meta_loaded_elsewhere":
+                    continue
+                later = _screen(p0)
+                self.assertEqual(later.action, "send")
+                assert later.envelope is not None
+                self.assertEqual(later.envelope["rows"], [row_full_later])
+                self.assertEqual(p0.read_bytes(), on_disk)
+
+        with self.subTest(case="unchanged_file_persists_privacy_prefix_before_send"):
+            for seed_completed in (None, _seed_other_completed):
+                for rows_seen in ([row_meta, row_full], [row_meta]):
+                    self._fresh()
+                    if seed_completed is not None:
+                        seed_completed()
+                    p0 = self._envelope(outbox_file, rows_seen, enqueued_at=200.0)
+                    snap = _screen(p0)
+                    self.assertEqual(snap.action, "send")
+                    self.assertEqual(snap.raw, p0.read_bytes())
+                    comp_after = batch_exporter._parse_object(
+                        (self.dest / batch_exporter.COMPLETED_FILENAME).read_bytes()
+                    )
+                    assert comp_after is not None
+                    self.assertEqual(
+                        [list(v) for v in comp_after["metadata_only_prefixes"].values()],
+                        [["batch1"]],
+                    )
+
     def test_fast_path_privacy_safe_blocks_pre_upgrade_v2_and_symlink_completed(self) -> None:
         secret = "TOP_SECRET_PRE_UPGRADE_V2"
         outbox_file = "batch1-b0-0123456789abcdef.json"
@@ -32529,6 +32742,71 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertEqual(snap.action, "send")
             self.assertFalse(snap.did_work)
 
+        plain_file = "1700000000000000000-123-abcdef01.json"
+        self.assertIsNone(batch_exporter._outbox_batch_prefix(plain_file))
+        entry_v1 = self._make_completed_entry(
+            "batch0-b0-1111111111111111.json",
+            [row_meta],
+            include_privacy=False,
+            include_meta_digests=False,
+            include_row_digests=False,
+        )
+        self.assertNotIn("row_digests", entry_v1)
+        v1_batches = [
+            {
+                "job_id": "job-pre-v1",
+                "outcome": "loaded",
+                "completed_at": 100.0,
+                "files": [entry_v1],
+            }
+        ]
+        entry_v2_replay = dict(entry_v2_pre, name="replay-0001.json")
+        v2_replayed_batches = [
+            {
+                "job_id": "job-pre-v2-dead",
+                "outcome": "dead_letter",
+                "completed_at": 90.0,
+                "files": [entry_v2_pre],
+            },
+            {
+                "job_id": "job-pre-v2-replay",
+                "outcome": "loaded",
+                "completed_at": 100.0,
+                "files": [entry_v2_replay],
+            },
+        ]
+        replay_extra = {"replayed_from": "dl-0001.json"}
+        for label, batches, fname, extra in (
+            ("v1_unprefixed_replay", v1_batches, "replay-0001.json", replay_extra),
+            ("v1_cross_prefix_outbox", v1_batches, outbox_file, {}),
+            ("v1_unprefixed_plain", v1_batches, plain_file, {}),
+            ("v2_outbox_loaded_as_replay", v2_replayed_batches, outbox_file, {}),
+        ):
+            for content, row in (("same", row_full_same), ("changed", row_full_changed)):
+                with self.subTest(case="pre_upgrade_entry", shape=label, content=content):
+                    comp = {"version": batch_exporter.COMPLETED_VERSION, "batches": batches}
+                    self.assertEqual(batch_exporter._completed_problem(comp), "")
+                    actions = {}
+                    for fast in (True, False):
+                        self._fresh()
+                        batch_exporter._save_completed(self.dest, comp)
+                        p = self._envelope(fname, [row], **extra)
+                        raw = p.read_bytes()
+                        snap = batch_exporter.screen_envelope_for_streaming(
+                            p,
+                            self.dest,
+                            self.cfg,
+                            extract_destination=drainer._extract_destination,
+                            stats={},
+                            raw=raw,
+                            expected_digest=hashlib.sha256(raw).hexdigest() if fast else None,
+                        )
+                        self.assertNotIn(
+                            secret, json.dumps(snap.envelope["rows"] if snap.envelope else [])
+                        )
+                        actions[fast] = snap.action
+                    self.assertEqual(actions, {True: "skip", False: "skip"})
+
         with self.subTest(case="symlink_completed_holds_on_fast_and_slow_path"):
             target = self.root / "external_completed.json"
             target.write_bytes(json.dumps(comp_v2_pre).encode("utf-8"))
@@ -32536,6 +32814,7 @@ class ChangedContentTest(_ExporterTestBase):
                 ("normal_outbox", outbox_file, {}),
                 ("quarantined_at_outbox", outbox_file, {"quarantined_at": 50.0}),
                 ("unprefixed_replay", "replay-0001.json", {"replayed_from": "dl-1.json"}),
+                ("unprefixed_plain", plain_file, {}),
             ):
                 self._fresh()
                 try:

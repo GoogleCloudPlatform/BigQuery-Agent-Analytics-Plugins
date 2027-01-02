@@ -3195,7 +3195,9 @@ def screen_envelope_for_streaming(
       otherwise ``path`` is read once without following symlinks.
     * When ``expected_digest`` is provided and equals ``sha256(raw)``, the
       exact bytes match what :func:`process_pending` already screened and
-      :class:`StreamingSnapshot` ``("send", ...)`` is returned immediately.
+      :class:`StreamingSnapshot` ``("send", ...)`` is returned immediately,
+      unless ``.load_completed.json`` may say that a full row of the file was
+      already handled as ``metadata_only``: then it is rescreened as below.
     * When the file changed in between (for example, outbox recovery rewrote
       it with rows a load job already accepted) or ``expected_digest`` is
       omitted, those exact bytes are rescreened against ``.load_completed.json``,
@@ -3271,7 +3273,7 @@ def record_streamed_revisions(
         record = _parse_object(_spool._open_regular_nofollow_read(comp_path))
     except OSError:
         return False
-    if record is None or _completed_problem(record) or not record["batches"]:
+    if record is None or _completed_problem(record):
         return False
     batches = record["batches"]
     loaded_latest_digests: dict[str, set[str]] = {}
@@ -3298,7 +3300,7 @@ def record_streamed_revisions(
         return False
     lines = _lines(rows)
     ids = _row_ids(checked_dest, rows, lines)
-    latest_jid = batches[-1]["job_id"]
+    latest_jid = batches[-1]["job_id"] if batches else ""
     now_f = float(now())
     updated = {k: dict(v) for k, v in (record.get("streamed_after") or {}).items()}
     keep_ids: list[str] = []
@@ -3505,6 +3507,9 @@ class _Run:
         # The record of ended batches, oldest first, and what it is searched by.
         self.ended: list[dict[str, Any]] = []
         self.privacy_prefixes: dict[str, dict[str, dict[str, Any]]] = {}
+        # (row id, outbox batch prefix) of metadata_only rows that count as listed
+        # in privacy_prefixes but are not saved yet: see screen_for_streaming.
+        self._unsaved_prefixes: frozenset[tuple[str, str]] = frozenset()
         self.streamed_after: dict[str, dict[str, Any]] = {}
         self._unscreened_outbox_prefixes: set[str] = set()
         self._dry_run_pending: bool | None = None
@@ -3779,7 +3784,30 @@ class _Run:
     def screen_for_streaming(
         self, path: Path, *, raw: bytes | None, expected_digest: str | None
     ) -> StreamingSnapshot:
-        """Verify or rescreen one delegated file's exact snapshot for ``insertAll``."""
+        """Verify or rescreen one delegated file's exact snapshot for ``insertAll``.
+
+        The ``metadata_only`` rows of an outbox file go into the record before
+        they are sent, so that no full row of the same batch is sent after
+        them. The record is saved only while the file still holds the bytes
+        that were screened: a decision about bytes that are gone would take
+        the content out of the file that replaced them.
+        """
+
+        def _unkept_snapshot(target: Path) -> StreamingSnapshot:
+            if target.name in self.gone:
+                return StreamingSnapshot(
+                    "skip",
+                    did_work=self.did_work,
+                    rows_already_loaded=self.rows_already_loaded,
+                )
+            return StreamingSnapshot(
+                "hold",
+                wake_at=self.wake_at if self.wake_at is not None else self.monotonic(),
+                did_work=self.did_work,
+                rows_already_loaded=self.rows_already_loaded,
+                path=target,
+            )
+
         try:
             if os.path.lexists(self.dest):
                 _spool.ensure_secure_dir(self.dest, root_boundary=self.dest)
@@ -3816,11 +3844,6 @@ class _Run:
                 if (
                     env is not None
                     and not env.get("dry_run")
-                    and (
-                        pending_prefix is not None
-                        or "replayed_from" in env
-                        or "quarantined_at" in env
-                    )
                     and isinstance(env.get("rows"), list)
                     and any(_row_privacy_mode(r) != "metadata_only" for r in env["rows"])
                     and os.path.lexists(self.dest / COMPLETED_FILENAME)
@@ -3876,6 +3899,8 @@ class _Run:
                     in_flight.update(_split_ids(entry["row_ids"]))
             if not self.ended and not self.privacy_prefixes and not in_flight:
                 env = _parse_object(raw)
+                new_prefixes: list[tuple[str, str, str | None, bool]] = []
+                mixed = False
                 if (
                     env is not None
                     and isinstance(env.get("rows"), list)
@@ -3889,15 +3914,18 @@ class _Run:
                     destination = self._destination(env)
                     if destination is not None:
                         rows = env["rows"]
-                        self._record_streamed_metadata_only(
+                        new_prefixes = self._new_metadata_only_prefixes(
                             path, env, rows, _row_ids(destination, rows, _lines(rows))
                         )
-                if not (
-                    self.privacy_prefixes
-                    and env is not None
-                    and isinstance(env.get("rows"), list)
-                    and any(_row_privacy_mode(r) != "metadata_only" for r in env["rows"])
-                ):
+                        mixed = any(_row_privacy_mode(r) != "metadata_only" for r in rows)
+                if new_prefixes and mixed:
+                    self._set_unsaved_prefixes(new_prefixes)
+                else:
+                    if new_prefixes:
+                        if not self._still_holds(path, raw):
+                            self._changed()
+                            return _unkept_snapshot(path)
+                        self._record_metadata_only_prefixes(new_prefixes)
                     if (
                         env is not None
                         and isinstance(env.get("rows"), list)
@@ -3927,23 +3955,10 @@ class _Run:
                     "send", raw=raw, envelope=envelope, did_work=self.did_work, path=path
                 )
             co_pending: set[str] = set(in_flight)
-            if (self.ended or self.privacy_prefixes) and os.path.lexists(self.dest):
+            if (
+                self.ended or self.privacy_prefixes or self._unsaved_prefixes
+            ) and os.path.lexists(self.dest):
                 co_pending.update(self._earlier_pending_row_ids(path, destination))
-            def _unkept_snapshot(target: Path) -> StreamingSnapshot:
-                if target.name in self.gone:
-                    return StreamingSnapshot(
-                        "skip",
-                        did_work=self.did_work,
-                        rows_already_loaded=self.rows_already_loaded,
-                    )
-                return StreamingSnapshot(
-                    "hold",
-                    wake_at=self.wake_at if self.wake_at is not None else self.monotonic(),
-                    did_work=self.did_work,
-                    rows_already_loaded=self.rows_already_loaded,
-                    path=target,
-                )
-
             before_privacy = self.privacy_prefixes
             kept = self._screen(path, raw, envelope, destination, taken=co_pending or None)
             if kept is None:
@@ -3958,27 +3973,36 @@ class _Run:
                     rows_already_loaded=self.rows_already_loaded,
                     path=actual_path,
                 )
-            self._record_streamed_metadata_only(path, envelope, kept_rows, kept_ids)
+            on_disk = _envelope_bytes(screened_env) if screened_env is not None else raw
+            new_prefixes = self._new_metadata_only_prefixes(path, envelope, kept_rows, kept_ids)
+            self._set_unsaved_prefixes(new_prefixes)
+            known_prefixes = self._known_privacy_prefixes()
             actual_prefix = _outbox_batch_prefix(actual_path.name)
             if (
-                self.privacy_prefixes is not before_privacy
+                (new_prefixes or self.privacy_prefixes is not before_privacy)
                 and actual_prefix is not None
                 and any(
                     rid
-                    and actual_prefix in self.privacy_prefixes.get(rid, ())
+                    and actual_prefix in known_prefixes.get(rid, ())
                     and _row_privacy_mode(r) != "metadata_only"
                     for r, rid in zip(kept_rows, kept_ids)
                 )
             ):
                 rescreen_env = screened_env if screened_env is not None else envelope
-                rescreen_raw = _envelope_bytes(screened_env) if screened_env is not None else raw
                 kept = self._screen(
-                    actual_path, rescreen_raw, rescreen_env, destination, taken=co_pending or None
+                    actual_path, on_disk, rescreen_env, destination, taken=co_pending or None
                 )
                 if kept is None:
                     return _unkept_snapshot(actual_path)
                 actual_path, kept_rows, kept_lines, kept_ids = kept
                 screened_env = self._last_screened_env
+                if screened_env is not None:
+                    on_disk = _envelope_bytes(screened_env)
+            if new_prefixes:
+                if not self._still_holds(actual_path, on_disk):
+                    self._changed()
+                    return _unkept_snapshot(actual_path)
+                self._record_metadata_only_prefixes(new_prefixes)
             if screened_env is not None:
                 return StreamingSnapshot(
                     "send",
@@ -4278,7 +4302,13 @@ class _Run:
     def _fast_path_privacy_safe(
         self, env: Mapping[str, Any], pending_prefix: str | None
     ) -> bool:
-        """Whether a full outbox or replay envelope can safely take the streaming fast path."""
+        """Whether an envelope with full rows can safely take the streaming fast path.
+
+        An entry of an older version does not say which of its rows were
+        ``metadata_only``. Without ``row_digests`` it covers its rows in any
+        file; with them, in any outbox file, since the record may know its
+        outbox batch from another entry (see ``_listed_rows``).
+        """
         try:
             comp_raw = _spool._open_regular_nofollow_read(self.dest / COMPLETED_FILENAME)
         except FileNotFoundError:
@@ -4312,11 +4342,8 @@ class _Run:
                     or (
                         (
                             is_uncertain
-                            or (
-                                pending_prefix is not None
-                                and ("row_digests" not in entry or "metadata_only_ids" not in entry)
-                                and _outbox_batch_prefix(entry["name"]) == pending_prefix
-                            )
+                            or "row_digests" not in entry
+                            or (pending_prefix is not None and "metadata_only_ids" not in entry)
                         )
                         and non_meta_ids & set(_split_ids(entry["row_ids"]))
                     )
@@ -4964,22 +4991,23 @@ class _Run:
             }
             for row_id, founds in list(aside.items()):
                 aside[row_id] = [found for found in founds if not is_over(row_id, found)]
+            privacy_prefixes = self._known_privacy_prefixes()
             streamed_after_seq: dict[str, int] = {}
             stale_latest_ids: set[str] = set()
             stale_meta_ids: set[str] = set()
             stale_non_meta_ids: set[str] = set()
             stale_unc_ids: set[str] = set()
             for row_id, sa_entry in (getattr(self, "streamed_after", None) or {}).items():
+                # -1: the batch has left the record, or none was listed. A loaded
+                # batch that still lists the row is then newer than the streamed
+                # revision, and stands; a recorded prefix without one does not.
                 after_jid = sa_entry.get("after_job_id", "")
                 after_seq = ended_job_seq.get(after_jid, -1) if after_jid else -1
-                if after_seq < 0:
-                    continue
                 max_loaded_seq = max(
                     loaded_latest_seq.get(row_id, -1), loaded_any_max_seq.get(row_id, -1)
                 )
                 if (
-                    max_loaded_seq < 0
-                    and row_id not in getattr(self, "privacy_prefixes", {})
+                    max_loaded_seq < 0 and row_id not in privacy_prefixes
                 ) or after_seq < max_loaded_seq:
                     continue
                 if row_id in loaded_latest_seq:
@@ -5032,7 +5060,7 @@ class _Run:
                         prefix_without.discard(key)
                         prefix_map[key] = set()
             recorded_meta_prefixes: dict[tuple[str, str], frozenset[str]] = {}
-            for row_id, by_prefix in getattr(self, "privacy_prefixes", {}).items():
+            for row_id, by_prefix in privacy_prefixes.items():
                 for prefix, entry in by_prefix.items():
                     if row_id in streamed_after_seq:
                         recorded_meta_prefixes[(row_id, prefix)] = frozenset()
@@ -6383,6 +6411,7 @@ class _Run:
         if (
             not self.ended
             and not self.privacy_prefixes
+            and not self._unsaved_prefixes
             and not sealing
             and not needs_origin
             and not delegated_texts
@@ -6915,6 +6944,8 @@ class _Run:
         else:
             proj_after_job_id = prior_after_job
         if record_meta_consumed:
+            if not self._still_holds(path, raw):
+                return self._changed()
             self._record_metadata_only_prefixes(record_meta_consumed)
         followed = 0
         if follow:
@@ -7597,6 +7628,16 @@ class _Run:
         self.resent = None
         self._wait(self.monotonic(), waiting=True)
 
+    def _still_holds(self, path: Path, raw: bytes) -> bool:
+        """Whether the pending file is there with the bytes ``raw``; raises ``OSError``
+        when that cannot be read now."""
+        try:
+            return _spool._open_regular_nofollow_read(path) == raw
+        except OSError as exc:
+            if _read_failure(exc) == "unreadable":
+                raise
+            return False
+
     def _for_insert_all(
         self, manifest: Mapping[str, Any] | None, held: frozenset[str], paths: Sequence[Path]
     ) -> tuple[tuple[Path, ...], frozenset[str]]:
@@ -7975,23 +8016,43 @@ class _Run:
             self._dry_run_pending = found
         return self._dry_run_pending
 
-    def _record_streamed_metadata_only(
+    def _set_unsaved_prefixes(
+        self, entries: Sequence[tuple[str, str, str | None, bool]]
+    ) -> None:
+        """Screen with ``entries`` as if the record listed them, without saving them."""
+        unsaved = frozenset((row_id, prefix) for row_id, prefix, _, _ in entries)
+        if unsaved != self._unsaved_prefixes:
+            self._unsaved_prefixes = unsaved
+            self.ended_rows = None
+
+    def _known_privacy_prefixes(self) -> Mapping[str, Mapping[str, Mapping[str, Any]]]:
+        """``privacy_prefixes`` with the entries that are not saved yet."""
+        saved: Mapping[str, Mapping[str, Mapping[str, Any]]] = getattr(
+            self, "privacy_prefixes", {}
+        )
+        unsaved = getattr(self, "_unsaved_prefixes", None)
+        if not unsaved:
+            return saved
+        known: dict[str, dict[str, Mapping[str, Any]]] = {
+            row_id: dict(by_prefix) for row_id, by_prefix in saved.items()
+        }
+        for row_id, prefix in unsaved:
+            known.setdefault(row_id, {}).setdefault(prefix, {})
+        return known
+
+    def _new_metadata_only_prefixes(
         self,
         path: Path,
         envelope: Mapping[str, Any],
         rows: Sequence[Any],
         ids: Sequence[str],
-    ) -> bool:
-        """Record ``metadata_only`` outbox prefixes before delegating them to streaming.
-
-        Returns ``False`` when persistence is deferred because a ``dry_run``
-        envelope is pending in this pass, else ``True``.
-        """
+    ) -> list[tuple[str, str, str | None, bool]]:
+        """The ``metadata_only`` outbox prefixes of ``rows`` to record before streaming them."""
         if "replayed_from" in envelope or "quarantined_at" in envelope:
-            return True
+            return []
         pending_prefix = _outbox_batch_prefix(path.name)
         if pending_prefix is None:
-            return True
+            return []
         listed = self._listed_rows() if (self.ended or self.privacy_prefixes) else None
         to_record: list[tuple[str, str, str | None, bool]] = []
         for row, row_id in zip(rows, ids):
@@ -8008,6 +8069,21 @@ class _Run:
                 )
             ):
                 to_record.append((row_id, pending_prefix, None, False))
+        return to_record
+
+    def _record_streamed_metadata_only(
+        self,
+        path: Path,
+        envelope: Mapping[str, Any],
+        rows: Sequence[Any],
+        ids: Sequence[str],
+    ) -> bool:
+        """Record ``metadata_only`` outbox prefixes before delegating them to streaming.
+
+        Returns ``False`` when persistence is deferred because a ``dry_run``
+        envelope is pending in this pass, else ``True``.
+        """
+        to_record = self._new_metadata_only_prefixes(path, envelope, rows, ids)
         if not to_record:
             return True
         if self.saw_dry_run or self._has_dry_run_pending():
