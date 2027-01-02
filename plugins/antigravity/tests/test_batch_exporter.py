@@ -30682,6 +30682,72 @@ class ChangedContentTest(_ExporterTestBase):
             self.assertEqual(retried["attempts"], 1)
             self.assertEqual(retried["superseded_event_ids"], marks)
 
+    def test_deferred_unchanged_import_changes_nothing_for_later_ones(self) -> None:
+        """What an import that waits for its own job has loaded already is not pending."""
+        padding = "x" * 1200
+
+        def _version(event_id: str, text: str) -> dict[str, Any]:
+            return _row(event_id, content=json.dumps({"text": text, "padding": padding}))
+
+        v1, v2, v3 = (_version("ev-deferred", text) for text in ("v1", "v2", "v3"))
+        for option, value in (("auto_create_table", False), ("partition_expiration_days", 30)):
+            for split, limits, files in (
+                ("row_count", {"batch_size": 1}, 2),
+                ("bytes", {"max_batch_bytes": 2048}, 2),
+                ("one_file", {}, 1),
+            ):
+                # One job has one set of table options: behind a file with the
+                # usual ones, an import with others waits for the next job.
+                other = {option: value}
+
+                def _queue(*rows: dict[str, Any], **options: Any) -> int:
+                    cfg = types.SimpleNamespace(
+                        gcp_project=_PROJECT,
+                        dataset=_DATASET,
+                        table=_TABLE,
+                        spool_dir=self.root / f"spool-{self.dests}",
+                        partition_expiration_days=None,
+                    )
+                    vars(cfg).update(limits, **options)
+                    self.dest = spool.destination_dir(cfg)
+                    return len(spool.enqueue_rows(cfg, rows, transcript_import=True))
+
+                def _flush() -> list[str]:
+                    """The versions a flush of the whole queue adds to the table."""
+                    before = len(self.server.table)
+                    self._until_quiet(force=True)
+                    self.assertEqual(self._pending_names(), [])
+                    return [row["content"]["text"] for row in self.server.table[before:]]
+
+                with self.subTest(option=option, split=split):
+                    self._fresh()
+                    self.server.reply_done = True
+                    self.assertEqual(_queue(v1, v2), files)
+                    self.assertEqual(_flush(), ["v1", "v2"])
+
+                    _queue(_version("ev-new-0", "new-0"))
+                    _queue(v1, v2, **other)
+                    _queue(v1, v2)
+                    self.assertEqual(_flush(), ["new-0"])
+
+                    # A revert behind it is loaded, and stays the last version
+                    # once the job of the import that waited has run.
+                    _queue(_version("ev-new-1", "new-1"))
+                    _queue(v1, v2, _version("ev-new-2", "new-2"), **other)
+                    _queue(v1)
+                    self.assertEqual(_flush(), ["new-1", "v1", "new-2"])
+                    # So is a revert that waits itself.
+                    _queue(_version("ev-new-3", "new-3"))
+                    _queue(v1, v2, **other)
+                    self.assertEqual(_flush(), ["new-3", "v2"])
+                    # And a new version is not replaced by the one that waited.
+                    _queue(_version("ev-new-4", "new-4"))
+                    _queue(v1, v2, **other)
+                    _queue(v3)
+                    self.assertEqual(_flush(), ["new-4", "v3"])
+                    _queue(v1, v2, v3)
+                    self.assertEqual(_flush(), [])
+
     def test_delegated_digests_prevents_non_dry_run_privacy_bypass(self) -> None:
         """Non-dry-run outbox streaming cannot bypass metadata_only via stale delegated_digests."""
         secret = "TOP_SECRET_STREAM_PRIVACY_GUARD"

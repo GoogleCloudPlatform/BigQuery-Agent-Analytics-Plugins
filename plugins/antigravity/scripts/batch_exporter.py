@@ -1104,6 +1104,26 @@ def _row_ids(
     return ids
 
 
+def _superseded_rows(
+    envelope: Mapping[str, Any], destination: Sequence[Any], ids: Sequence[str]
+) -> list[bool]:
+    """Whether each row, by its id in ``ids``, is an older version of its event.
+
+    It is when a later row of the same file has its id, or when a later file of
+    the same import holds the event again (see ``spool.enqueue_rows``).
+    """
+    later_ids = envelope.get("superseded_event_ids")
+    later_events = (
+        [{"event_id": event_id} for event_id in later_ids] if isinstance(later_ids, list) else []
+    )
+    in_later_file = set(_row_ids(destination, later_events, [None] * len(later_events)))
+    last_at = {row_id: at for at, row_id in enumerate(ids)}
+    return [
+        bool(row_id) and (at < last_at[row_id] or row_id in in_later_file)
+        for at, row_id in enumerate(ids)
+    ]
+
+
 def _split_ids(joined: str) -> list[str]:
     """The row ids of a listed file, as a manifest and the record keep them."""
     return [joined[at : at + ROW_ID_HEX] for at in range(0, len(joined), ROW_ID_HEX)]
@@ -6411,18 +6431,7 @@ class _Run:
             ):
                 record_meta_consumed.append((rid, pending_prefix, None, False))
 
-        last_index_by_id: dict[str, int] = {}
-        for at, row_id in enumerate(ids):
-            if row_id:
-                last_index_by_id[row_id] = at
-        # The events a later file of the same import holds again (see spool.enqueue_rows).
-        later_ids = envelope.get("superseded_event_ids")
-        later_events = (
-            [{"event_id": event_id} for event_id in later_ids]
-            if isinstance(later_ids, list)
-            else []
-        )
-        in_later_file = set(_row_ids(destination, later_events, [None] * len(later_events)))
+        superseded = _superseded_rows(envelope, destination, ids)
         for at, row_id in enumerate(ids):
             orig_row = rows[at]
             orig_line = lines[at]
@@ -6441,10 +6450,7 @@ class _Run:
                 origin_seq=origin_seq,
                 filename=path.name,
                 co_pending=row_co_pending,
-                superseded_in_envelope=bool(
-                    row_id
-                    and (at < last_index_by_id.get(row_id, -1) or row_id in in_later_file)
-                ),
+                superseded_in_envelope=superseded[at],
             )
             if disp == "loaded":
                 if (
@@ -9102,7 +9108,8 @@ class _Run:
         )
         unloaded: list[str] = []
         seen_co_pending: set[str] = set()
-        for row, line, row_id in zip(rows, lines, row_ids):
+        superseded = _superseded_rows(envelope, destination, row_ids)
+        for row, line, row_id, older in zip(rows, lines, row_ids, superseded):
             if not row_id:
                 continue
             row_co_pending = bool((taken and row_id in taken) or row_id in seen_co_pending)
@@ -9118,6 +9125,7 @@ class _Run:
                 origin_seq=origin_seq,
                 filename=path.name,
                 co_pending=row_co_pending,
+                superseded_in_envelope=older,
             )
             if disp == "loaded":
                 continue
@@ -9354,9 +9362,25 @@ class _Run:
             self._delegate(path, non_empty_ids, live_texts)
             return None
         if expected_destination is not None and destination != expected_destination:
+            unloaded = self._unloaded_row_ids(path, envelope, destination, taken=taken)
+            waits: Any = _DEFERRED
+            if len(unloaded) < sum(map(bool, _row_ids(destination, rows, _lines(rows)))):
+                # The rows that are loaded go now, as out of any file. By the time
+                # this one has its job, a file behind it may have loaded another
+                # version, and they would look like a return to this one.
+                kept = self._screen(path, raw, envelope, destination, sealing=False, taken=taken)
+                if kept is not None:
+                    unloaded = tuple(row_id for row_id in kept[3] if row_id)
+                    waits = _DeferredPath(kept[0])
+                else:
+                    waits = None  # no row is left, or the next call reads the file again
+                    if path.name in self.gone:
+                        unloaded = ()
+                    elif deferred_ids is not None:
+                        deferred_ids.update(unloaded)
             if taken is not None:
-                taken.update(self._unloaded_row_ids(path, envelope, destination, taken=taken))
-            return _DEFERRED
+                taken.update(unloaded)
+            return waits
         kept = self._screen(
             path,
             raw,
