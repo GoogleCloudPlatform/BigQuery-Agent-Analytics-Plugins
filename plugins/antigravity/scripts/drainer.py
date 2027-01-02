@@ -2078,6 +2078,8 @@ _RETRY_SHED_AUTH_KEYS: tuple[str, ...] = (
     "replayed_job_ids",
     "quarantined_at",
     "job_id",
+    "transcript_import",
+    "superseded_event_ids",
 )
 
 
@@ -2719,18 +2721,17 @@ def _process_envelope_file(
         else []
     )
     last_accepted_pos: dict[str, int] = {}
-    last_retry_pos: dict[str, int] = {}
+    retry_entries: list[tuple[int, dict[str, Any]]] = []
+    had_partial_retry = False
     row_offset = 0
 
-    def _record_retry_tail(
-        start_offset: int, batches: Sequence[Sequence[Mapping[str, Any]]]
+    def _append_retry_tail(
+        start_offset: int, batches: Sequence[Sequence[dict[str, Any]]]
     ) -> None:
         pos = start_offset
         for tail_batch in batches:
             for tail_row in tail_batch:
-                event_id = tail_row.get("event_id") if isinstance(tail_row, Mapping) else None
-                if isinstance(event_id, str) and event_id:
-                    last_retry_pos[event_id] = pos
+                retry_entries.append((pos, tail_row))
                 pos += 1
 
     for batch_idx, sub_rows in enumerate(sub_batches):
@@ -2773,9 +2774,7 @@ def _process_envelope_file(
                     rejected_errs[len(rejected_list)] = outcome.rejected_rows[idx]
                     rejected_list.append(row)
                 elif idx in outcome.retry_rows:
-                    remaining_for_retry.append(row)
-                    if valid_id is not None:
-                        last_retry_pos[valid_id] = batch_offset + idx
+                    retry_entries.append((batch_offset + idx, row))
                 else:
                     stats["rows_sent"] += 1
                     accepted_rows.append(row)
@@ -2804,16 +2803,14 @@ def _process_envelope_file(
                         "row_errors": {str(k): v for k, v in rejected_errs.items()},
                         "rows": rejected_list,
                     })
-                    _record_retry_tail(row_offset, sub_batches[batch_idx + 1 :])
-                    for later_batch in sub_batches[batch_idx + 1 :]:
-                        remaining_for_retry.extend(later_batch)
+                    _append_retry_tail(row_offset, sub_batches[batch_idx + 1 :])
                     batch_error = f"dead_letter_write_error: {exc}"
                     break
                 stats["rows_dead_lettered"] += len(rejected_list)
                 stats["files_dead_lettered"] += 1
                 batch_error = next(iter(rejected_errs.values()), "partial_insert_errors")
             if outcome.retry_rows:
-                batch_error = batch_error or "partial_retryable_insert_errors"
+                had_partial_retry = True
             continue
 
         if outcome.kind == "rejected":
@@ -2826,9 +2823,7 @@ def _process_envelope_file(
                     "row_errors": {},
                     "rows": list(sub_rows),
                 })
-                _record_retry_tail(row_offset, sub_batches[batch_idx + 1 :])
-                for later_batch in sub_batches[batch_idx + 1 :]:
-                    remaining_for_retry.extend(later_batch)
+                _append_retry_tail(row_offset, sub_batches[batch_idx + 1 :])
                 batch_error = f"dead_letter_write_error: {exc}"
                 break
             stats["rows_dead_lettered"] += len(sub_rows)
@@ -2839,12 +2834,25 @@ def _process_envelope_file(
         # Retryable failure (network, timeout, 408, 429, 5xx, 403 rateLimit,
         # 2xx malformed/HTML, or second 401): keep this sub-batch and any
         # subsequent sub-batches in spool for backoff retry.
-        _record_retry_tail(batch_offset, sub_batches[batch_idx:])
-        remaining_for_retry.extend(sub_rows)
-        for later_batch in sub_batches[batch_idx + 1 :]:
-            remaining_for_retry.extend(later_batch)
+        _append_retry_tail(batch_offset, sub_batches[batch_idx:])
         batch_error = outcome.message or "retryable_error"
         break
+
+    if retry_entries:
+        if envelope.get("transcript_import") is True and last_accepted_pos:
+            for pos, retry_row in retry_entries:
+                event_id = retry_row.get("event_id") if isinstance(retry_row, Mapping) else None
+                if (
+                    isinstance(event_id, str)
+                    and event_id
+                    and last_accepted_pos.get(event_id, -1) > pos
+                ):
+                    continue
+                remaining_for_retry.append(retry_row)
+        else:
+            remaining_for_retry.extend(retry_row for _, retry_row in retry_entries)
+    if had_partial_retry and remaining_for_retry:
+        batch_error = batch_error or "partial_retryable_insert_errors"
 
     if batch_error:
         stats["last_error"] = _bq_rest.redact_diagnostic(batch_error, 1000)
@@ -2859,20 +2867,6 @@ def _process_envelope_file(
         updated["next_attempt_at"] = retry_at_wall
         updated["last_error"] = _bq_rest.redact_diagnostic(batch_error or "retry", 1000)
         updated["rows"] = remaining_for_retry
-        if remaining_for_retry and envelope.get("transcript_import") is True:
-            newly_superseded = {
-                event_id
-                for event_id, retry_pos in last_retry_pos.items()
-                if last_accepted_pos.get(event_id, -1) > retry_pos
-            }
-            if newly_superseded:
-                prior = envelope.get("superseded_event_ids")
-                merged = {
-                    event_id
-                    for event_id in (prior if isinstance(prior, list) else ())
-                    if isinstance(event_id, str) and event_id
-                } | newly_superseded
-                updated["superseded_event_ids"] = sorted(merged)
         if remaining_dead_letters:
             updated["pending_dead_letters"] = remaining_dead_letters
         else:

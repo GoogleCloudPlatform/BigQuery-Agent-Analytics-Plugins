@@ -255,6 +255,7 @@ import random
 import re
 import secrets
 import stat
+import threading
 import time
 import types
 from pathlib import Path
@@ -437,8 +438,16 @@ _LEFT_ALONE = object()
 _UNREADABLE = object()  # a listed file could not be read, for a reason that may pass
 _DELEGATED = object()  # a batch was not sealed: its files were left to insertAll
 _DEFERRED = object()  # a file belongs to another destination or shares an id: wait for its batch
-_CHANGED_DEFERRED = object()  # a passed-over file changed on disk: stop this batch before later files
 _BATCH_FULL = object()  # a file exceeds max_bytes for the current batch: close batch and wait
+_REWRITE_RESTORED = threading.local()
+
+
+def _record_rewrite_restored(path: Path | None) -> None:
+    if path is None:
+        return
+    sink = getattr(_REWRITE_RESTORED, "paths", None)
+    if sink is not None:
+        sink.append(path)
 
 # ``spool.replay_dead_letters`` names the pending file of a replay like this.
 _REPLAY_PREFIX = "replay-"
@@ -557,6 +566,13 @@ class _BatchFullPath:
     """Batch-full file whose on-disk content or path changed during screening."""
 
     path: Path
+
+
+@dataclasses.dataclass(frozen=True)
+class _ChangedDeferred:
+    """File changed or relocated during screening: stop this batch before later files."""
+
+    paths: tuple[Path, ...]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3143,12 +3159,12 @@ def _rewrite_pending(
         try:
             claimed_raw = _spool._open_regular_nofollow_read(claim)
         except OSError as exc:
-            _try_give_back(claim, filename)
+            _record_rewrite_restored(_try_give_back(claim, filename))
             if _read_failure(exc) == "unreadable":
                 raise
             return None
         if claimed_raw != seen or _taken_again(claim, final):
-            _give_back(claim, filename)
+            _record_rewrite_restored(_give_back(claim, filename))
             return None
         split_created: Path | None = None
         if before_replace is not None:
@@ -3161,7 +3177,7 @@ def _rewrite_pending(
                         filename, split_path.name, content, dest_dir
                     )
             except BaseException:
-                _try_give_back(claim, filename)
+                _record_rewrite_restored(_try_give_back(claim, filename))
                 raise
         assert staged is not None
         try:
@@ -3172,7 +3188,7 @@ def _rewrite_pending(
                     _unlink(split_created)
                 except OSError:
                     pass
-            _try_give_back(claim, filename)
+            _record_rewrite_restored(_try_give_back(claim, filename))
             raise
         staged = None
     finally:
@@ -3184,8 +3200,10 @@ def _rewrite_pending(
     published = _give_back(claim, publish_name)
     try:
         if _spool._open_regular_nofollow_read(published) != content:
+            _record_rewrite_restored(published)
             return None
     except OSError as exc:
+        _record_rewrite_restored(published)
         if _read_failure(exc) == "unreadable":
             raise
         return None
@@ -3538,6 +3556,7 @@ class _Run:
         self._unscreened_outbox_prefixes: set[str] = set()
         self._dry_run_pending: bool | None = None
         self._last_screened_env: dict[str, Any] | None = None
+        self._last_changed_paths: tuple[Path, ...] = ()
         # File name: the digest of its rows, and {row_ids: is_loaded} (see _drop_ended).
         # One digest can have the ids of more than one table.
         self.ended_files: dict[str, dict[str, dict[str, bool]]] = {}
@@ -3818,18 +3837,19 @@ class _Run:
         """
 
         def _unkept_snapshot(target: Path) -> StreamingSnapshot:
-            if target.name in self.gone:
+            if not self._last_changed_paths and target.name in self.gone:
                 return StreamingSnapshot(
                     "skip",
                     did_work=self.did_work,
                     rows_already_loaded=self.rows_already_loaded,
                 )
+            held_path = self._last_changed_paths[0] if self._last_changed_paths else target
             return StreamingSnapshot(
                 "hold",
                 wake_at=self.wake_at if self.wake_at is not None else self.monotonic(),
                 did_work=self.did_work,
                 rows_already_loaded=self.rows_already_loaded,
-                path=target,
+                path=held_path,
             )
 
         try:
@@ -5791,7 +5811,6 @@ class _Run:
                         is_transcript_import
                         and superseded_in_envelope
                         and row_digest in listed.loaded_digests.get(row_id, ())
-                        and d_seq > listed.streamed_after_seq.get(row_id, -1)
                     )
                 ) and (
                     superseded_in_envelope
@@ -6437,6 +6456,7 @@ class _Run:
         rows = envelope["rows"]
         lines = _lines(rows)
         self._last_screened_env = None
+        self._last_changed_paths = ()
         ids = _row_ids(destination, rows, lines)
         needs_origin = not sealing and _needs_filename_origin(envelope, path.name)
         if (
@@ -6987,7 +7007,7 @@ class _Run:
             proj_after_job_id = prior_after_job
         if record_meta_consumed:
             if not self._still_holds(path, raw):
-                return self._changed()
+                return self._changed_paths(path)
             self._record_metadata_only_prefixes(record_meta_consumed)
         followed = 0
         if follow:
@@ -6998,7 +7018,7 @@ class _Run:
             try:
                 src_st = os.lstat(path)
             except FileNotFoundError:
-                return self._changed()
+                return self._changed_paths(path)
             except OSError:
                 src_st = None
             overflow_rows = [eff_rows[at] for at in overflow]
@@ -7033,16 +7053,27 @@ class _Run:
             else:
                 rewritten_env.pop("projected_co_pending_ids", None)
                 rewritten_env.pop("projected_after_job_id", None)
-            if create_split is not None:
-                published = _rewrite_pending(
-                    self.dest,
-                    path.name,
-                    rewritten_env,
-                    raw,
-                    before_replace=create_split,
-                )
-            else:
-                published = _rewrite_pending(self.dest, path.name, rewritten_env, raw)
+            restored_paths: list[Path] = []
+            prev_sink = getattr(_REWRITE_RESTORED, "paths", None)
+            _REWRITE_RESTORED.paths = restored_paths
+            try:
+                if create_split is not None:
+                    published = _rewrite_pending(
+                        self.dest,
+                        path.name,
+                        rewritten_env,
+                        raw,
+                        before_replace=create_split,
+                    )
+                else:
+                    published = _rewrite_pending(self.dest, path.name, rewritten_env, raw)
+            except OSError:
+                for restored in restored_paths:
+                    if os.path.lexists(restored):
+                        self._note_restored(restored)
+                raise
+            finally:
+                _REWRITE_RESTORED.paths = prev_sink
             if split_written:
                 self._note_restored(split_written[0])
                 if deferred_ids is not None:
@@ -7050,7 +7081,7 @@ class _Run:
                 if deferred_after_batch_ids is not None:
                     deferred_after_batch_ids.update(ids[at] for at in overflow if ids[at])
             if published is None:
-                return self._changed()
+                return self._changed_paths(path, (*restored_paths, *split_written))
             self._last_screened_env = rewritten_env
             published_path = published
             if published_path != path:
@@ -7070,27 +7101,30 @@ class _Run:
                 claim = _move_aside(self.dest, path.name)
             except OSError as exc:
                 if _read_failure(exc) == "changed":
-                    return self._changed()
+                    return self._changed_paths(path)
                 raise
             if claim is None:
-                return self._changed()
+                return self._changed_paths(path)
             try:
                 claimed_raw = _spool._open_regular_nofollow_read(claim)
             except OSError as exc:
-                _try_give_back(claim, path.name)
+                restored = _try_give_back(claim, path.name)
                 if _read_failure(exc) == "unreadable":
+                    if restored is not None and os.path.lexists(restored):
+                        self._note_restored(restored)
                     raise
-                return self._changed()
+                return self._changed_paths(path, (restored,) if restored is not None else ())
             if claimed_raw != raw:
                 restored = _give_back(claim, path.name)
-                self._note_restored(restored)
-                return self._changed()
+                return self._changed_paths(path, (restored,))
             try:
                 _unlink(claim)
             except FileNotFoundError:
                 pass
             except OSError:
-                _try_give_back(claim, path.name)
+                restored = _try_give_back(claim, path.name)
+                if restored is not None and os.path.lexists(restored):
+                    self._note_restored(restored)
                 raise
             _spool._fsync_dir(self.dest)
             self.gone.add(path.name)
@@ -7670,6 +7704,34 @@ class _Run:
         self.resent = None
         self._wait(self.monotonic(), waiting=True)
 
+    def _changed_paths(self, path: Path, restored: Sequence[Path] = ()) -> None:
+        """Record concurrent change or relocation of ``path`` so callers keep replacements ahead."""
+        self._changed()
+        origin = self.relocated_from.get(path.name, path.name)
+        kept: list[Path] = []
+        seen_names: set[str] = set()
+        path_exists = os.path.lexists(path)
+        if path_exists:
+            self._note_restored(path)
+            self.visited.discard(path.name)
+            kept.append(path)
+            seen_names.add(path.name)
+        for cand in restored:
+            if cand.name in seen_names:
+                continue
+            if os.path.lexists(cand):
+                self._note_restored(cand)
+                self.visited.discard(cand.name)
+                if cand != path:
+                    self.relocated_from[cand.name] = origin
+                kept.append(cand)
+                seen_names.add(cand.name)
+        if not path_exists and kept:
+            self.gone.add(path.name)
+        kept.sort(key=lambda p: p.name)
+        self._last_changed_paths = tuple(kept)
+        return None
+
     def _still_holds(self, path: Path, raw: bytes) -> bool:
         """Whether the pending file is there with the bytes ``raw``; raises ``OSError``
         when that cannot be read now."""
@@ -7803,7 +7865,7 @@ class _Run:
             taken=co_pending if co_pending else None,
         )
         if kept is None:
-            if path.name in self.gone:
+            if not self._last_changed_paths and path.name in self.gone:
                 return None, None
             unloaded = self._unloaded_row_ids(
                 path, envelope, destination, taken=co_pending if co_pending else None
@@ -7811,7 +7873,10 @@ class _Run:
             in_flight.update(unloaded)
             if co_pending is not None:
                 co_pending.update(unloaded)
-            return None, path.name
+            wait_name = (
+                self._last_changed_paths[0].name if self._last_changed_paths else path.name
+            )
+            return None, wait_name
         actual_path, kept_rows, kept_lines, kept_ids = kept
         screened_env = self._last_screened_env
         non_empty_kept = [row_id for row_id in kept_ids if row_id]
@@ -8727,8 +8792,13 @@ class _Run:
             if item is _DEFERRED:
                 rest.append(path)
                 continue
-            if item is _CHANGED_DEFERRED:
-                return batch, False, rest + [path] + todo[index + 1 :], pending_delegates
+            if isinstance(item, _ChangedDeferred):
+                return (
+                    batch,
+                    False,
+                    rest + list(item.paths) + todo[index + 1 :],
+                    pending_delegates,
+                )
             if isinstance(item, _DeferredPath):
                 rest.append(item.path)
                 continue
@@ -9060,7 +9130,10 @@ class _Run:
                 )
                 if kept is None:
                     self.delegated_digests.pop(name, None)
-                    if name not in self.gone:
+                    if self._last_changed_paths:
+                        updated_waits.update(p.name for p in self._last_changed_paths)
+                        _discard_released(dest_table, ids)
+                    elif name not in self.gone:
                         updated_waits.add(name)
                         _discard_released(dest_table, ids)
                     continue
@@ -9178,10 +9251,14 @@ class _Run:
             )
             if kept is not None:
                 _discard_released(dest_table, kept[3])
-            elif name not in self.gone:
+            elif self._last_changed_paths or name not in self.gone:
                 _discard_released(dest_table, ids)
             if name in updated_waits:
-                if kept is None and name in self.gone:
+                if kept is None and self._last_changed_paths:
+                    if name in self.gone:
+                        updated_waits.discard(name)
+                    updated_waits.update(p.name for p in self._last_changed_paths)
+                elif kept is None and name in self.gone:
                     updated_waits.discard(name)
                 elif kept is not None and kept[0].name != name:
                     updated_waits.discard(name)
@@ -9391,14 +9468,10 @@ class _Run:
                         delegated_texts=active_delegated,
                     )
                     if kept is None:
+                        if self._last_changed_paths:
+                            return _ChangedDeferred(self._last_changed_paths)
                         if path.name not in self.gone:
-                            unloaded = self._unloaded_row_ids(
-                                path, envelope, destination, taken=taken
-                            )
-                            if taken is not None:
-                                taken.update(unloaded)
-                            if deferred_ids is not None:
-                                deferred_ids.update(unloaded)
+                            return _ChangedDeferred((path,))
                         return None
                     orig_name = path.name
                     path, rows, _kept_lines, _kept_ids = kept
@@ -9420,11 +9493,10 @@ class _Run:
                         path, raw, envelope, destination, sealing=False, taken=taken
                     )
                     if kept is None:
+                        if self._last_changed_paths:
+                            return _ChangedDeferred(self._last_changed_paths)
                         if path.name not in self.gone:
-                            if taken is not None:
-                                taken.update(all_non_empty_ids)
-                            if deferred_ids is not None:
-                                deferred_ids.update(all_non_empty_ids)
+                            return _ChangedDeferred((path,))
                         return None
                     orig_name = path.name
                     path, rows, _kept_lines, kept_ids = kept
@@ -9498,9 +9570,11 @@ class _Run:
                     if taken is not None:
                         taken.update(row_id for row_id in kept[3] if row_id)
                     return _DeferredPath(kept[0])
+                if self._last_changed_paths:
+                    return _ChangedDeferred(self._last_changed_paths)
                 if path.name in self.gone:
                     return None  # no row is left
-                return _CHANGED_DEFERRED
+                return _ChangedDeferred((path,))
             if taken is not None:
                 taken.update(self._unloaded_row_ids(path, envelope, destination, taken=taken))
             return _DEFERRED
@@ -9542,12 +9616,10 @@ class _Run:
                         )
             return kept
         if kept is None:
+            if self._last_changed_paths:
+                return _ChangedDeferred(self._last_changed_paths)
             if path.name not in self.gone:
-                unloaded = self._unloaded_row_ids(path, envelope, destination, taken=taken)
-                if taken is not None:
-                    taken.update(unloaded)
-                if deferred_ids is not None:
-                    deferred_ids.update(unloaded)
+                return _ChangedDeferred((path,))
             return None  # no row is left to send, or the next call reads the file again
         actual_path, rows, lines, ids = kept
         if not _loadable(lines):

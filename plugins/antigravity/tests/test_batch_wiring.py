@@ -7529,8 +7529,16 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
         }
         unauth_raw = json.dumps(base_env).encode("utf-8")
 
-        # 1. Every replay/quarantine authorization key (including quarantined_at=None vs absent)
-        #    must prevent _shed_already_published_rows from dropping the authorized envelope.
+        # 0. _RETRY_SHED_AUTH_KEYS must stay in parity with batch_exporter._SENT_ALIKE_KEYS
+        #    (minus "destination", which is compared via _envelope_dest_key).
+        with self.subTest(auth_key="parity_with_sent_alike_keys"):
+            self.assertEqual(
+                set(drainer._RETRY_SHED_AUTH_KEYS),
+                set(batch_exporter._SENT_ALIKE_KEYS) - {"destination"},
+            )
+
+        # 1. Every replay/quarantine/import authorization key (including quarantined_at=None vs
+        #    absent) must prevent _shed_already_published_rows from dropping the authorized envelope.
         auth_cases = (
             ("replayed_from", {"replayed_from": "dl-deadbeef.json"}),
             ("replayed_origins", {"replayed_origins": ["dl-deadbeef.json"]}),
@@ -7538,6 +7546,8 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
             ("quarantined_at_ts", {"quarantined_at": 1000.0}),
             ("quarantined_at_none", {"quarantined_at": None}),
             ("job_id", {"job_id": "bqaa_agy_job1"}),
+            ("transcript_import", {"transcript_import": True}),
+            ("superseded_event_ids", {"superseded_event_ids": [rows[0]["event_id"]]}),
         )
         for label, extra in auth_cases:
             with self.subTest(auth_key=label):
@@ -7553,13 +7563,29 @@ class ReviewR4RegressionTest(exporter_tests._ExporterTestBase):
                     )
                 )
 
-        # Same provenance key present in both envelopes with different values must NOT shed.
+        # Same provenance key present in both envelopes with different values must NOT shed,
+        # and an un-superseded transcript_import revert must NOT shed into a superseded copy.
         for label, ours_extra, theirs_extra in (
             ("job_id_diff", {"job_id": "bqaa_agy_job1"}, {"job_id": "bqaa_agy_job2"}),
             (
                 "replayed_from_diff",
                 {"replayed_from": "dl-deadbeef.json"},
                 {"replayed_from": "dl-cafebabe.json"},
+            ),
+            (
+                "revert_vs_superseded_import",
+                {"transcript_import": True},
+                {"transcript_import": True, "superseded_event_ids": [rows[0]["event_id"]]},
+            ),
+            (
+                "non_import_vs_superseded_import",
+                {},
+                {"transcript_import": True, "superseded_event_ids": [rows[0]["event_id"]]},
+            ),
+            (
+                "superseded_event_ids_diff",
+                {"transcript_import": True, "superseded_event_ids": [rows[0]["event_id"]]},
+                {"transcript_import": True, "superseded_event_ids": ["other-ev"]},
             ),
         ):
             with self.subTest(diff_value=label):
