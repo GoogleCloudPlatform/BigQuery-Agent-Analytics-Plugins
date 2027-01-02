@@ -6803,15 +6803,14 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
         ]
         self.assertEqual([r["span_id"] for r in leftovers], ["sp-2"])
 
-    def test_row_builder_persists_planner_slots_and_step_sigs_across_polls(
+    def test_row_builder_persists_planner_tool_calls_across_polls(
         self,
     ) -> None:
-        """Incremental _RowBuilder keeps planner slot consumption and step sigs across polls."""
+        """Incremental _RowBuilder keeps planner_tool_calls and emitted_tool_steps across polls."""
         import trace_inspector as ti
 
         cfg = _FixtureCfg(self.spool_dir, dry_run=True)
         builder = ti._RowBuilder(cfg, "conv-tail-slots")
-        # Poll 1: planner declares [run_command/c1, read_file/c2], and read_file finishes first.
         steps: list[dict[str, Any]] = [
             {
                 "step_index": 0,
@@ -6830,133 +6829,34 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
             },
             {
                 "step_index": 2,
-                "type": "VIEW_FILE",
+                "type": "GENERIC",
                 "status": "DONE",
-                "tool_name": "read_file",
-                "tool_call_id": "c2",
-                "content": "file body",
+                "exit_code": 1,
+                "content": "boom",
             },
         ]
         rows1 = builder.extend(steps, len(steps))
         tc1 = [r for r in rows1 if r["event_type"] == "TOOL_COMPLETED"]
         self.assertEqual(len(tc1), 1)
-        self.assertEqual(
-            json.loads(str(tc1[0]["attributes"])).get("tool_call_id"), "c2"
-        )
-        # Poll 2: failed ID-less run_command arrives -> must get c1 (not c2!).
+        attrs1 = json.loads(str(tc1[0]["attributes"]))
+        self.assertEqual(attrs1.get("tool_name"), "run_command")
+        self.assertEqual(attrs1.get("tool_call_id"), "c1")
+
+        # Poll 2: next step in same turn resolves the second planner slot.
         steps.append(
             {
                 "step_index": 3,
                 "type": "GENERIC",
                 "status": "DONE",
-                "exit_code": 1,
-                "content": "boom",
+                "content": "file body",
             }
         )
         rows2 = builder.extend(steps, len(steps))
         tc2 = [r for r in rows2 if r["event_type"] == "TOOL_COMPLETED"]
         self.assertEqual(len(tc2), 2)
         attrs2 = json.loads(str(tc2[1]["attributes"]))
-        self.assertEqual(attrs2.get("tool_name"), "run_command")
-        self.assertEqual(attrs2.get("tool_call_id"), "c1")
-
-        # Poll 3: reused step_index=3 with different output is NOT dropped thanks to emitted_tool_sigs.
-        steps.append(
-            {
-                "step_index": 3,
-                "type": "GENERIC",
-                "status": "DONE",
-                "exit_code": 2,
-                "content": "second boom",
-            }
-        )
-        rows3 = builder.extend(steps, len(steps))
-        tc3 = [r for r in rows3 if r["event_type"] == "TOOL_COMPLETED"]
-        self.assertEqual(len(tc3), 3)
-        self.assertNotEqual(tc3[1]["event_id"], tc3[2]["event_id"])
-        self.assertNotEqual(tc3[1]["span_id"], tc3[2]["span_id"])
-
-        # Same-tool [run_command(c1), run_command(c2)] out-of-order:
-        # explicit c2 first leaves c1 unambiguous for the subsequent ID-less step;
-        # without explicit consumption first, an ID-less step must not steal c1's ID.
-        ooo_builder = ti._RowBuilder(cfg, "conv-builder-ooo")
-        ooo_steps: list[dict[str, Any]] = [
-            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "ooo"},
-            {
-                "step_index": 1,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "tool_calls": [
-                    {"id": "c1", "name": "run_command"},
-                    {"id": "c2", "name": "run_command"},
-                ],
-            },
-            {
-                "step_index": 2,
-                "type": "RUN_COMMAND",
-                "status": "DONE",
-                "tool_call_id": "c2",
-                "exit_code": 0,
-                "content": "second first",
-            },
-        ]
-        ooo_rows1 = ooo_builder.extend(ooo_steps, len(ooo_steps))
-        ooo_tc1 = [r for r in ooo_rows1 if r["event_type"] == "TOOL_COMPLETED"]
-        self.assertEqual(len(ooo_tc1), 1)
-        self.assertEqual(json.loads(str(ooo_tc1[0]["attributes"])).get("tool_call_id"), "c2")
-        ooo_steps.append(
-            {
-                "step_index": 3,
-                "type": "RUN_COMMAND",
-                "status": "DONE",
-                "exit_code": 0,
-                "content": "first second",
-            }
-        )
-        ooo_rows2 = ooo_builder.extend(ooo_steps, len(ooo_steps))
-        ooo_tc2 = [r for r in ooo_rows2 if r["event_type"] == "TOOL_COMPLETED"]
-        self.assertEqual(len(ooo_tc2), 2)
-        self.assertEqual(json.loads(str(ooo_tc2[1]["attributes"])).get("tool_call_id"), "c1")
-
-        ambig_builder = ti._RowBuilder(cfg, "conv-builder-ooo-ambig")
-        ambig_steps = [
-            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "ambig"},
-            {
-                "step_index": 1,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "tool_calls": [
-                    {"id": "c1", "name": "run_command"},
-                    {"id": "c2", "name": "run_command"},
-                ],
-            },
-            {
-                "step_index": 2,
-                "type": "RUN_COMMAND",
-                "status": "DONE",
-                "exit_code": 0,
-                "content": "idless first",
-            },
-        ]
-        ambig_rows = ambig_builder.extend(ambig_steps, len(ambig_steps))
-        ambig_tc = [r for r in ambig_rows if r["event_type"] == "TOOL_COMPLETED"]
-        self.assertEqual(len(ambig_tc), 1)
-        self.assertEqual(
-            json.loads(str(ambig_tc[0]["attributes"])).get("tool_call_id") or "", ""
-        )
-
-        # Turn reset clears planner slot maps cleanly.
-        steps.append(
-            {
-                "step_index": 4,
-                "type": "USER_INPUT",
-                "status": "DONE",
-                "content": "turn 2",
-            }
-        )
-        builder.extend(steps, len(steps))
-        self.assertEqual(builder._used_planner_slots, {})
-        self.assertEqual(builder._explicit_used_planner_slots, {})
+        self.assertEqual(attrs2.get("tool_name"), "read_file")
+        self.assertEqual(attrs2.get("tool_call_id"), "c2")
 
     def test_failure_override_1to1_matching_and_zero_exit_clearing(self) -> None:
         """Overrides match 1-to-1 by span/step/tool, consume duplicates, and clear exit_code=0."""

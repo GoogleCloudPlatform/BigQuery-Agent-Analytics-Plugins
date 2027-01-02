@@ -782,10 +782,7 @@ class _RowBuilder:
         self._turn = 0
         self._queue: list[str] = []
         self._planner_calls: dict[str, list[dict[str, str]]] = {}
-        self._used_planner_slots: dict[str, list[int]] = {}
-        self._explicit_used_planner_slots: dict[str, list[int]] = {}
         self._emitted_tools: set[int] = set()
-        self._emitted_tool_sigs: dict[str, str] = {}
         self._fn, self._kwargs, self._is_tool = _converter()
         try:
             fn_params = inspect.signature(self._fn).parameters
@@ -794,9 +791,6 @@ class _RowBuilder:
         self._takes_planner_state = (
             "planner_tool_calls" in fn_params and "emitted_tool_steps" in fn_params
         )
-        self._takes_used_slots = "used_planner_slots" in fn_params
-        self._takes_explicit_used_slots = "explicit_used_planner_slots" in fn_params
-        self._takes_emitted_tool_sigs = "emitted_tool_sigs" in fn_params
         self._incremental = self._is_tool is not None
 
     def extend(self, steps: list[dict[str, Any]], end: int) -> list[dict[str, Any]]:
@@ -877,14 +871,6 @@ class _RowBuilder:
                 if self._takes_planner_state:
                     extra_state["planner_tool_calls"] = self._planner_calls
                     extra_state["emitted_tool_steps"] = self._emitted_tools
-                    if self._takes_used_slots:
-                        extra_state["used_planner_slots"] = self._used_planner_slots
-                    if self._takes_explicit_used_slots:
-                        extra_state["explicit_used_planner_slots"] = (
-                            self._explicit_used_planner_slots
-                        )
-                    if self._takes_emitted_tool_sigs:
-                        extra_state["emitted_tool_sigs"] = self._emitted_tool_sigs
                 rows = self._fn(
                     group,
                     self.cfg,

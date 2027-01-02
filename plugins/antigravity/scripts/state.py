@@ -47,12 +47,10 @@ _MAX_OPEN_TOOL_SPANS = 256
 _MAX_COMPLETED_TOOL_SPANS = 256
 _MAX_PENDING_LLM_CALLS = 64
 _MAX_PLANNER_STEPS = 64
-_MAX_STEP_TOOL_META = 256
-_MAX_STEP_TOOL_META_QUEUE_PER_STEP = 16
-_MAX_PRIOR_ENDED_BY_TOOL = 32
+_MAX_STEP_TOOL_META = 64
 _MAX_PLANNER_TOOL_NAMES = 64
 _MAX_PLANNER_TOOL_CALLS = 64
-_MAX_EMITTED_TOOL_STEPS = _MAX_EMITTED_STEPS
+_MAX_EMITTED_TOOL_STEPS = 256
 _MAX_RECENT_FALLBACKS = 16
 _MAX_COMPLETED_EXEC_CALLS = 32
 _MAX_STOP_RETRY_REPLIES = 8
@@ -87,7 +85,6 @@ _MIN_INT64 = -(1 << 63)
 _MAX_INT64 = (1 << 63) - 1
 _MAX_ERROR_ECHOES = 4
 _MAX_LLM_REPORTS = 16
-_MAX_PRIOR_STOPPED_TURNS = 8
 _CALL_TRACKING_SCHEMA_KEYS = (
     "pending_llm_call_indices",
     "llm_call_bounds",
@@ -1942,8 +1939,6 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "completed_exec_calls": [],
       "last_turn_completed_calls": [],
       "last_stopped_turn": {},
-      "prior_stopped_turns": [],
-      "turn_completed_tools": [],
       "deferred_turns": [],
       "stop_retry_replies": {},
       "stop_retry_destinations": {},
@@ -1954,11 +1949,8 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "open_tool_spans": {},
       "completed_tool_spans": {},
       "step_tool_meta": {},
-      "step_tool_meta_queue": {},
       "pending_planner_tool_names": [],
       "planner_tool_calls": {},
-      "used_planner_slots": {},
-      "explicit_used_planner_slots": {},
       "transcript_offset": 0,
       "transcript_inode": 0,
       "transcript_prefix_digest": "",
@@ -1972,9 +1964,6 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "emitted_steps": [],
       "emitted_tool_steps": [],
       "emitted_tool_spans": [],
-      "reconciled_tool_spans": [],
-      "unhooked_tool_steps": {},
-      "emitted_tool_sigs": {},
       "emitted_planner_steps": [],
       "awaiting_emitted_steps": [],
       "pending_hook_user_hashes": [],
@@ -2062,53 +2051,6 @@ def _restore_stop_retry_key(key: str, conversation_id: str) -> str:
   ):
     return f"{conversation_id}:{key}"
   return key
-
-
-def _sanitize_completed_tool_entries(
-    raw: Any, *, privacy_mode: str | None = None
-) -> list[dict[str, Any]]:
-  if not isinstance(raw, list):
-    return []
-  out: list[dict[str, Any]] = []
-  for item in raw[-32:]:
-    if not isinstance(item, Mapping):
-      continue
-    entry: dict[str, Any] = {}
-    st_val = item.get("st")
-    if isinstance(st_val, int) and not isinstance(st_val, bool) and st_val >= 0:
-      entry["st"] = st_val
-    cid_val = item.get("id")
-    if isinstance(cid_val, str) and cid_val:
-      entry["id"] = cid_val[:128]
-    sp_val = item.get("sp")
-    if isinstance(sp_val, str) and sp_val:
-      entry["sp"] = sp_val[:64]
-    name_val = item.get("n")
-    if isinstance(name_val, str) and name_val:
-      entry["n"] = name_val[:128]
-    if item.get("f") is True:
-      entry["f"] = True
-    if item.get("h") is True:
-      entry["h"] = True
-    ec_val = item.get("ec")
-    if (
-        isinstance(ec_val, int)
-        and not isinstance(ec_val, bool)
-        and _MIN_INT64 <= ec_val <= _MAX_INT64
-    ):
-      entry["ec"] = ec_val
-    for eh_key in ("eh", "eh2"):
-      eh_val = item.get(eh_key)
-      if (
-          privacy_mode != "metadata_only"
-          and isinstance(eh_val, str)
-          and len(eh_val) == 16
-          and _is_hex_hash(eh_val)
-      ):
-        entry[eh_key] = eh_val
-    if "sp" in entry or "id" in entry or "st" in entry:
-      out.append(entry)
-  return out
 
 
 def _sanitize_last_stopped_turn(
@@ -2225,34 +2167,7 @@ def _sanitize_last_stopped_turn(
   raw_et = raw.get("et")
   if isinstance(raw_et, int) and not isinstance(raw_et, bool) and raw_et > 0:
     clean_lst["et"] = raw_et
-  clean_tl = _sanitize_completed_tool_entries(
-      raw.get("tl"), privacy_mode=privacy_mode
-  )
-  if clean_tl:
-    clean_lst["tl"] = clean_tl
   return clean_lst
-
-
-def _sanitize_prior_stopped_turns(
-    raw: Any, *, privacy_mode: str | None = None, conversation_id: str = ""
-) -> list[dict[str, Any]]:
-  if not isinstance(raw, list):
-    return []
-  dedup: dict[tuple[str, str], dict[str, Any]] = {}
-  for item in raw:
-    if not isinstance(item, Mapping):
-      continue
-    cand = item
-    if conversation_id and not cand.get("i"):
-      inv_n = cand.get("inv_n")
-      if isinstance(inv_n, int) and not isinstance(inv_n, bool) and inv_n > 0:
-        cand = {**cand, "i": f"{conversation_id}:inv-{inv_n}"}
-    clean = _sanitize_last_stopped_turn(cand, privacy_mode=privacy_mode)
-    if clean:
-      key = (str(clean.get("t") or ""), str(clean.get("i") or ""))
-      dedup.pop(key, None)
-      dedup[key] = clean
-  return list(dedup.values())[-_MAX_PRIOR_STOPPED_TURNS:]
 
 
 def _deferred_text(value: Any, privacy_mode: str | None) -> str:
@@ -2494,15 +2409,12 @@ def _sanitize_open_tool_spans(raw: Any) -> dict[str, dict[str, Any]]:
         "name": str(name)[:128] if isinstance(name, str) else "unknown",
         "step_idx": clean_step,
     }
-    for id_key, max_len in (
-        ("tool_call_id", 128),
-        ("trace_id", 64),
-        ("invocation_id", 128),
-        ("parent_span_id", 64),
-    ):
-      val = v.get(id_key)
-      if isinstance(val, str) and val:
-        entry[id_key] = val[:max_len]
+    tc_id = v.get("tool_call_id")
+    if isinstance(tc_id, str) and tc_id:
+      entry["tool_call_id"] = tc_id[:128]
+    tr_id = v.get("trace_id")
+    if isinstance(tr_id, str) and tr_id:
+      entry["trace_id"] = tr_id[:64]
     turn_ms = v.get("turn_ms")
     if (
         isinstance(turn_ms, int)
@@ -2510,13 +2422,6 @@ def _sanitize_open_tool_spans(raw: Any) -> dict[str, dict[str, Any]]:
         and 0 <= turn_ms <= _MAX_TIME_MS
     ):
       entry["turn_ms"] = turn_ms
-    exec_fp = v.get("exec_fp")
-    if (
-        isinstance(exec_fp, str)
-        and len(exec_fp) == 24
-        and _is_hex_hash(exec_fp)
-    ):
-      entry["exec_fp"] = exec_fp
     out[k[:128]] = entry
   return out
 
@@ -2769,112 +2674,7 @@ def _sanitize_llm_call_bounds(raw: Any) -> dict[str, dict[str, int]]:
   return out
 
 
-def _sanitize_step_tool_meta_entry(
-    v: Any, *, privacy_mode: str | None = None
-) -> dict[str, Any] | None:
-  if not isinstance(v, dict):
-    return None
-  entry: dict[str, Any] = {}
-  if isinstance(v.get("tool_name"), str) and v["tool_name"]:
-    entry["tool_name"] = v["tool_name"][:128]
-  if isinstance(v.get("tool_call_id"), str) and v["tool_call_id"]:
-    entry["tool_call_id"] = v["tool_call_id"][:128]
-  if isinstance(v.get("span_id"), str) and v["span_id"]:
-    entry["span_id"] = v["span_id"][:64]
-  if isinstance(v.get("trace_id"), str) and v["trace_id"]:
-    entry["trace_id"] = v["trace_id"][:64]
-  inv_n = v.get("inv_n")
-  if isinstance(inv_n, int) and not isinstance(inv_n, bool) and inv_n > 0:
-    entry["inv_n"] = inv_n
-  if _is_hex_hash(v.get("parent_span_id")):
-    entry["parent_span_id"] = v["parent_span_id"]
-  efp = v.get("exec_fp")
-  if isinstance(efp, str) and len(efp) == 24 and _is_hex_hash(efp):
-    entry["exec_fp"] = efp
-  lat = v.get("latency_ms")
-  if isinstance(lat, dict):
-    clean_lat = {
-        str(lk)[:32]: int(lv)
-        for lk, lv in lat.items()
-        if isinstance(lv, int)
-        and not isinstance(lv, bool)
-        and 0 <= lv <= _MAX_INT64
-    }
-    if clean_lat:
-      entry["latency_ms"] = clean_lat
-  ec = v.get("exit_code")
-  if (
-      isinstance(ec, int)
-      and not isinstance(ec, bool)
-      and _MIN_INT64 <= ec <= _MAX_INT64
-  ):
-    entry["exit_code"] = ec
-  if isinstance(v.get("failed"), bool):
-    entry["failed"] = v["failed"]
-  raw_hook_err = v.get("hook_error")
-  if (
-      isinstance(raw_hook_err, str)
-      and raw_hook_err
-      and privacy_mode != "metadata_only"
-  ):
-    entry["hook_error"] = sanitize_mod.redact_text(raw_hook_err)[:256]
-  for eh_key in ("eh", "eh2"):
-    eh_val = v.get(eh_key)
-    if (
-        privacy_mode != "metadata_only"
-        and isinstance(eh_val, str)
-        and len(eh_val) == 16
-        and _is_hex_hash(eh_val)
-    ):
-      entry[eh_key] = eh_val
-  for bkey in (
-      "stale",
-      "unnumbered_bleed",
-      "reconciled",
-      "reused_step",
-      "reconciled_failed",
-      "unsure_failed_line",
-      "opened",
-      "prior_tx_caught_up",
-  ):
-    if v.get(bkey) is True:
-      entry[bkey] = True
-  for tkey in (
-      "turn_ms",
-      "after_ms",
-      "same_id_after_ms",
-      "ended_ms",
-      "stopped_ms",
-      "stale_ms",
-  ):
-    tval = v.get(tkey)
-    if (
-        isinstance(tval, int)
-        and not isinstance(tval, bool)
-        and 0 <= tval <= _MAX_TIME_MS
-    ):
-      entry[tkey] = tval
-  raw_prior = v.get("prior_ended_by_tool")
-  if isinstance(raw_prior, dict):
-    clean_prior: dict[str, int] = {}
-    for pk, pv in list(raw_prior.items())[-_MAX_PRIOR_ENDED_BY_TOOL:]:
-      if (
-          isinstance(pk, str)
-          and pk
-          and len(pk) <= 260
-          and isinstance(pv, int)
-          and not isinstance(pv, bool)
-          and 0 < pv <= _MAX_TIME_MS
-      ):
-        clean_prior[pk] = pv
-    if clean_prior:
-      entry["prior_ended_by_tool"] = clean_prior
-  return entry or None
-
-
-def _sanitize_step_tool_meta(
-    raw: Any, *, privacy_mode: str | None = None
-) -> dict[str, dict[str, Any]]:
+def _sanitize_step_tool_meta(raw: Any) -> dict[str, dict[str, Any]]:
   if not isinstance(raw, dict):
     return {}
   out: dict[str, dict[str, Any]] = {}
@@ -2891,46 +2691,48 @@ def _sanitize_step_tool_meta(
     step_num = int(k)
     if step_num > _MAX_INT64:
       continue
-    entry = _sanitize_step_tool_meta_entry(v, privacy_mode=privacy_mode)
+    entry: dict[str, Any] = {}
+    if isinstance(v.get("tool_name"), str) and v["tool_name"]:
+      entry["tool_name"] = v["tool_name"][:128]
+    if isinstance(v.get("tool_call_id"), str) and v["tool_call_id"]:
+      entry["tool_call_id"] = v["tool_call_id"][:128]
+    if isinstance(v.get("span_id"), str) and v["span_id"]:
+      entry["span_id"] = v["span_id"][:64]
+    if isinstance(v.get("trace_id"), str) and v["trace_id"]:
+      entry["trace_id"] = v["trace_id"][:64]
+    lat = v.get("latency_ms")
+    if isinstance(lat, dict):
+      clean_lat = {
+          str(lk)[:32]: int(lv)
+          for lk, lv in lat.items()
+          if isinstance(lv, int)
+          and not isinstance(lv, bool)
+          and 0 <= lv <= _MAX_INT64
+      }
+      if clean_lat:
+        entry["latency_ms"] = clean_lat
+    ec = v.get("exit_code")
+    if (
+        isinstance(ec, int)
+        and not isinstance(ec, bool)
+        and _MIN_INT64 <= ec <= _MAX_INT64
+    ):
+      entry["exit_code"] = ec
+    if isinstance(v.get("failed"), bool):
+      entry["failed"] = v["failed"]
+    for bkey in ("stale", "unnumbered_bleed"):
+      if v.get(bkey) is True:
+        entry[bkey] = True
+    for tkey in ("turn_ms", "after_ms", "ended_ms", "stale_ms"):
+      tval = v.get(tkey)
+      if (
+          isinstance(tval, int)
+          and not isinstance(tval, bool)
+          and 0 <= tval <= _MAX_TIME_MS
+      ):
+        entry[tkey] = tval
     if entry:
       out[str(step_num)] = entry
-  return out
-
-
-def _sanitize_step_tool_meta_queue(
-    raw: Any, *, privacy_mode: str | None = None
-) -> dict[str, list[dict[str, Any]]]:
-  if not isinstance(raw, Mapping):
-    return {}
-  out: dict[str, list[dict[str, Any]]] = {}
-  items = list(raw.items())[-_MAX_STEP_TOOL_META:]
-  for k, v in items:
-    if not (
-        isinstance(k, str)
-        and k.isascii()
-        and k.isdigit()
-        and len(k) <= 19
-        and isinstance(v, list)
-    ):
-      continue
-    step_num = int(k)
-    if step_num > _MAX_INT64:
-      continue
-    clean_list: list[dict[str, Any]] = []
-    span_pos: dict[str, int] = {}
-    for item in v:
-      entry = _sanitize_step_tool_meta_entry(item, privacy_mode=privacy_mode)
-      if not entry:
-        continue
-      s_id = str(entry.get("span_id") or "")
-      if s_id and s_id in span_pos:
-        clean_list[span_pos[s_id]] = entry
-      else:
-        if s_id:
-          span_pos[s_id] = len(clean_list)
-        clean_list.append(entry)
-    if clean_list:
-      out[str(step_num)] = clean_list[-_MAX_STEP_TOOL_META_QUEUE_PER_STEP:]
   return out
 
 
@@ -2972,45 +2774,6 @@ def _sanitize_planner_tool_calls(
   }
 
 
-def _sanitize_used_planner_slots(
-    raw: Any,
-    *,
-    planner_tool_calls: Mapping[str, Sequence[Any]] | None = None,
-) -> dict[str, list[int]]:
-  if not isinstance(raw, Mapping):
-    return {}
-  parsed_items: dict[int, list[int]] = {}
-  for k, v in raw.items():
-    if not (
-        isinstance(k, str)
-        and k.isascii()
-        and k.isdigit()
-        and len(k) <= 19
-        and isinstance(v, list)
-    ):
-      continue
-    step_i = int(k)
-    if step_i > _MAX_INT64:
-      continue
-    slot_cap = _MAX_PLANNER_TOOL_NAMES
-    if isinstance(planner_tool_calls, Mapping):
-      slots = planner_tool_calls.get(str(step_i))
-      if not isinstance(slots, Sequence):
-        continue
-      slot_cap = min(slot_cap, len(slots))
-    clean_slots = sorted({
-        int(x)
-        for x in v
-        if isinstance(x, int) and not isinstance(x, bool) and 0 <= x < slot_cap
-    })
-    if clean_slots:
-      parsed_items[step_i] = clean_slots
-  return {
-      str(step_i): parsed_items[step_i]
-      for step_i in sorted(parsed_items)[-_MAX_PLANNER_TOOL_CALLS:]
-  }
-
-
 def _sanitize_emitted_tool_steps(raw: Any) -> list[int]:
   if not isinstance(raw, list):
     return []
@@ -3025,78 +2788,10 @@ def _sanitize_emitted_tool_spans(raw: Any) -> list[str]:
   if not isinstance(raw, list):
     return []
   out: list[str] = []
-  seen: set[str] = set()
   for item in raw[-_MAX_EMITTED_TOOL_STEPS:]:
-    if isinstance(item, str) and 0 < len(item) <= 64 and item not in seen:
-      seen.add(item)
+    if isinstance(item, str) and 0 < len(item) <= 64 and item not in out:
       out.append(item)
   return out
-
-
-def _sanitize_unhooked_tool_steps(raw: Any) -> dict[str, str]:
-  if not isinstance(raw, Mapping):
-    return {}
-  parsed_items: dict[int, str] = {}
-  for k, v in raw.items():
-    if not (isinstance(k, str) and k.isascii() and k.isdigit() and len(k) <= 19):
-      continue
-    step_i = int(k)
-    if not (0 <= step_i <= _MAX_INT64):
-      continue
-    if isinstance(v, str) and 0 < len(v) <= 128:
-      parsed_items[step_i] = v
-  return {
-      str(step_i): parsed_items[step_i]
-      for step_i in sorted(parsed_items)[-_MAX_STEP_TOOL_META:]
-  }
-
-
-_EMITTED_TOOL_SIG_META_RE = re.compile(r"^m:[0-9a-f]{16}$")
-_EMITTED_TOOL_SIG_FULL_DUAL_RE = re.compile(
-    r"^f:[0-9a-f]{16}:([0-9a-f]{16})$"
-)
-_EMITTED_TOOL_SIG_FULL_LEGACY_RE = re.compile(r"^f:[0-9a-f]{16}$")
-
-
-def _sanitize_emitted_tool_sigs(
-    raw: Any, *, privacy_mode: str | None = None
-) -> dict[str, str]:
-  if not isinstance(raw, Mapping):
-    return {}
-  cleaned: dict[str, str] = {}
-  for k, v in raw.items():
-    if not (isinstance(k, str) and k.isascii() and k.isdigit() and len(k) <= 19):
-      continue
-    step_i = int(k)
-    if not (0 <= step_i <= _MAX_INT64):
-      continue
-    if not isinstance(v, str):
-      continue
-    norm_sig: str | None = None
-    if _EMITTED_TOOL_SIG_META_RE.match(v):
-      norm_sig = v
-    else:
-      dual_match = _EMITTED_TOOL_SIG_FULL_DUAL_RE.match(v)
-      if dual_match is not None:
-        norm_sig = (
-            f"m:{dual_match.group(1)}"
-            if privacy_mode == "metadata_only"
-            else v
-        )
-      elif (
-          privacy_mode != "metadata_only"
-          and _EMITTED_TOOL_SIG_FULL_LEGACY_RE.match(v)
-      ):
-        norm_sig = v
-    if norm_sig is None:
-      continue
-    s_key = str(step_i)
-    cleaned.pop(s_key, None)
-    cleaned[s_key] = norm_sig
-  if len(cleaned) > _MAX_EMITTED_TOOL_STEPS:
-    keep = list(cleaned.keys())[-_MAX_EMITTED_TOOL_STEPS:]
-    cleaned = {k: cleaned[k] for k in keep}
-  return cleaned
 
 
 def _sanitize_pending_hook_turns(raw: Any) -> list[dict[str, Any]]:
@@ -3837,9 +3532,6 @@ def _read_replay_file(
       raw_lst,
       privacy_mode=effective_replay_pm,
   )
-  merged["prior_stopped_turns"] = _sanitize_prior_stopped_turns(
-      parsed.get("prior_stopped_turns"), privacy_mode=effective_replay_pm, conversation_id=conversation_id
-  )
   if effective_replay_pm == "metadata_only":
     _drop_text_for_privacy_mode(merged, "metadata_only", env=env)
   emitted = parsed.get("emitted_steps")
@@ -3873,25 +3565,9 @@ def _read_replay_file(
       merged["transcript_emitted_user_hashes"] = [
           x for x in t_hashes if _is_hex_hash(x)
       ][-_MAX_USER_INPUT_HASHES:]
-  raw_ots = parsed.get("open_tool_spans")
-  if isinstance(raw_ots, Mapping):
-    expanded_ots: dict[str, Any] = {}
-    for k, v in raw_ots.items():
-      if isinstance(v, Mapping) and not v.get("invocation_id"):
-        raw_inv_n = v.get("inv_n")
-        if (
-            isinstance(raw_inv_n, int)
-            and not isinstance(raw_inv_n, bool)
-            and raw_inv_n > 0
-        ):
-          v_copy = dict(v)
-          v_copy["invocation_id"] = f"{conversation_id}:inv-{raw_inv_n}"
-          expanded_ots[k] = v_copy
-          continue
-      expanded_ots[k] = v
-    merged["open_tool_spans"] = _sanitize_open_tool_spans(expanded_ots)
-  else:
-    merged["open_tool_spans"] = {}
+  merged["open_tool_spans"] = _sanitize_open_tool_spans(
+      parsed.get("open_tool_spans")
+  )
   raw_cts = parsed.get("completed_tool_spans")
   if isinstance(raw_cts, Mapping):
     expanded_cts: dict[str, Any] = {}
@@ -3914,10 +3590,7 @@ def _read_replay_file(
   else:
     merged["completed_tool_spans"] = {}
   merged["step_tool_meta"] = _sanitize_step_tool_meta(
-      parsed.get("step_tool_meta"), privacy_mode=effective_replay_pm
-  )
-  merged["step_tool_meta_queue"] = _sanitize_step_tool_meta_queue(
-      parsed.get("step_tool_meta_queue"), privacy_mode=effective_replay_pm
+      parsed.get("step_tool_meta")
   )
   merged["pending_planner_tool_names"] = _sanitize_planner_tool_names(
       parsed.get("pending_planner_tool_names")
@@ -3925,87 +3598,13 @@ def _read_replay_file(
   merged["planner_tool_calls"] = _sanitize_planner_tool_calls(
       parsed.get("planner_tool_calls")
   )
-  merged["used_planner_slots"] = _sanitize_used_planner_slots(
-      parsed.get("used_planner_slots"),
-      planner_tool_calls=merged["planner_tool_calls"],
-  )
-  merged["explicit_used_planner_slots"] = _sanitize_used_planner_slots(
-      parsed.get("explicit_used_planner_slots"),
-      planner_tool_calls=merged["planner_tool_calls"],
-  )
   merged["emitted_tool_steps"] = _sanitize_emitted_tool_steps(
       parsed.get("emitted_tool_steps")
   )
   merged["emitted_tool_spans"] = _sanitize_emitted_tool_spans(
       parsed.get("emitted_tool_spans")
   )
-  merged["reconciled_tool_spans"] = _sanitize_emitted_tool_spans(
-      parsed.get("reconciled_tool_spans")
-  )
-  merged["unhooked_tool_steps"] = _sanitize_unhooked_tool_steps(
-      parsed.get("unhooked_tool_steps")
-  )
-  merged["emitted_tool_sigs"] = _sanitize_emitted_tool_sigs(
-      parsed.get("emitted_tool_sigs"), privacy_mode=effective_replay_pm
-  )
-  merged["turn_completed_tools"] = _sanitize_completed_tool_entries(
-      parsed.get("turn_completed_tools"), privacy_mode=effective_replay_pm
-  )
-  _migrate_legacy_reconciled_tool_spans(merged, parsed)
   return merged
-
-
-def _migrate_legacy_reconciled_tool_spans(
-    merged: dict[str, Any], parsed: Mapping[str, Any]
-) -> None:
-  """Seeds reconciled and emitted tool spans when loading legacy state."""
-  if "reconciled_tool_spans" in parsed:
-    return
-  emitted_steps = {
-      x
-      for x in merged.get("emitted_steps", [])
-      if isinstance(x, int) and not isinstance(x, bool)
-  }
-  if not emitted_steps:
-    return
-  open_spans = merged.get("open_tool_spans")
-  open_span_ids: set[str] = set()
-  open_step_keys: set[str] = set()
-  if isinstance(open_spans, Mapping):
-    for key, entry in open_spans.items():
-      if isinstance(key, str) and key.startswith("step:"):
-        open_step_keys.add(key[5:])
-      if isinstance(entry, Mapping):
-        sp = entry.get("span_id")
-        if isinstance(sp, str) and sp:
-          open_span_ids.add(sp)
-  step_meta = merged.get("step_tool_meta")
-  if not isinstance(step_meta, Mapping):
-    return
-  rec_spans = merged.setdefault("reconciled_tool_spans", [])
-  emit_spans = merged.setdefault("emitted_tool_spans", [])
-  for s_key, entry in step_meta.items():
-    if not isinstance(s_key, str) or not isinstance(entry, Mapping):
-      continue
-    try:
-      s_idx = int(s_key)
-    except ValueError:
-      continue
-    if s_idx not in emitted_steps:
-      continue
-    span_id = entry.get("span_id")
-    if not isinstance(span_id, str) or not span_id:
-      continue
-    if span_id in open_span_ids or s_key in open_step_keys:
-      continue
-    if span_id not in rec_spans:
-      rec_spans.append(span_id)
-    if span_id not in emit_spans:
-      emit_spans.append(span_id)
-  if len(rec_spans) > _MAX_EMITTED_TOOL_STEPS:
-    del rec_spans[:-_MAX_EMITTED_TOOL_STEPS]
-  if len(emit_spans) > _MAX_EMITTED_TOOL_STEPS:
-    del emit_spans[:-_MAX_EMITTED_TOOL_STEPS]
 
 
 def _read_state_file(
@@ -4102,10 +3701,6 @@ def _read_state_file(
       merged.get("last_stopped_turn"),
       privacy_mode=merged.get("privacy_mode") or None,
   )
-  merged["prior_stopped_turns"] = _sanitize_prior_stopped_turns(
-      merged.get("prior_stopped_turns"),
-      privacy_mode="metadata_only" if privacy_mode == "metadata_only" else (merged.get("privacy_mode") or None),
-  )
   merged["oversized_line_warn"] = _sanitize_oversized_line_warn(
       merged.get("oversized_line_warn")
   )
@@ -4127,18 +3722,13 @@ def _read_state_file(
   merged["completed_tool_spans"] = _sanitize_completed_tool_spans(
       merged.get("completed_tool_spans")
   )
+  merged["step_tool_meta"] = _sanitize_step_tool_meta(
+      merged.get("step_tool_meta")
+  )
   if not isinstance(merged.get("pending_planner_tool_names"), list):
     merged["pending_planner_tool_names"] = []
   merged["planner_tool_calls"] = _sanitize_planner_tool_calls(
       merged.get("planner_tool_calls")
-  )
-  merged["used_planner_slots"] = _sanitize_used_planner_slots(
-      merged.get("used_planner_slots"),
-      planner_tool_calls=merged["planner_tool_calls"],
-  )
-  merged["explicit_used_planner_slots"] = _sanitize_used_planner_slots(
-      merged.get("explicit_used_planner_slots"),
-      planner_tool_calls=merged["planner_tool_calls"],
   )
   if not isinstance(merged.get("emitted_steps"), list):
     merged["emitted_steps"] = []
@@ -4147,16 +3737,6 @@ def _read_state_file(
   )
   merged["emitted_tool_spans"] = _sanitize_emitted_tool_spans(
       merged.get("emitted_tool_spans")
-  )
-  merged["reconciled_tool_spans"] = _sanitize_emitted_tool_spans(
-      merged.get("reconciled_tool_spans")
-  )
-  merged["unhooked_tool_steps"] = _sanitize_unhooked_tool_steps(
-      merged.get("unhooked_tool_steps")
-  )
-  merged["turn_completed_tools"] = _sanitize_completed_tool_entries(
-      merged.get("turn_completed_tools"),
-      privacy_mode=merged.get("privacy_mode") or None,
   )
   raw_p_steps = merged.get("emitted_planner_steps")
   merged["emitted_planner_steps"] = (
@@ -4201,16 +3781,6 @@ def _read_state_file(
           or merged.get("privacy_mode") == "metadata_only"
       )
       else (privacy_mode or merged.get("privacy_mode") or None)
-  )
-  merged["step_tool_meta"] = _sanitize_step_tool_meta(
-      merged.get("step_tool_meta"), privacy_mode=eff_pm_load
-  )
-  merged["step_tool_meta_queue"] = _sanitize_step_tool_meta_queue(
-      merged.get("step_tool_meta_queue"), privacy_mode=eff_pm_load
-  )
-  _migrate_legacy_reconciled_tool_spans(merged, parsed)
-  merged["emitted_tool_sigs"] = _sanitize_emitted_tool_sigs(
-      merged.get("emitted_tool_sigs"), privacy_mode=eff_pm_load
   )
   merged["emitted_planner_step_records"] = _sanitize_planner_step_records(
       merged.get("emitted_planner_step_records"),
@@ -4442,8 +4012,6 @@ def _drop_text_for_privacy_mode(
       state["last_stopped_turn"] = _sanitize_last_stopped_turn(
           state.get("last_stopped_turn"), privacy_mode="metadata_only"
       )
-    if state.get("prior_stopped_turns"):
-      state["prior_stopped_turns"] = _sanitize_prior_stopped_turns(state.get("prior_stopped_turns"), privacy_mode="metadata_only")
     if state.get("deferred_turns"):
       state["deferred_turns"] = _sanitize_deferred_turns(
           state.get("deferred_turns"), privacy_mode="metadata_only"
@@ -4452,26 +4020,6 @@ def _drop_text_for_privacy_mode(
     if isinstance(step_recs_drop, dict):
       state["emitted_planner_step_records"] = _sanitize_planner_step_records(
           step_recs_drop, privacy_mode="metadata_only"
-      )
-    tool_meta_drop = state.get("step_tool_meta")
-    if isinstance(tool_meta_drop, dict):
-      state["step_tool_meta"] = _sanitize_step_tool_meta(
-          tool_meta_drop, privacy_mode="metadata_only"
-      )
-    tool_meta_queue_drop = state.get("step_tool_meta_queue")
-    if isinstance(tool_meta_queue_drop, dict):
-      state["step_tool_meta_queue"] = _sanitize_step_tool_meta_queue(
-          tool_meta_queue_drop, privacy_mode="metadata_only"
-      )
-    tool_sigs_drop = state.get("emitted_tool_sigs")
-    if isinstance(tool_sigs_drop, dict):
-      state["emitted_tool_sigs"] = _sanitize_emitted_tool_sigs(
-          tool_sigs_drop, privacy_mode="metadata_only"
-      )
-    turn_tools_drop = state.get("turn_completed_tools")
-    if isinstance(turn_tools_drop, list):
-      state["turn_completed_tools"] = _sanitize_completed_tool_entries(
-          turn_tools_drop, privacy_mode="metadata_only"
       )
     _drop_reply_signatures(state)
     _drop_reply_text(state)
@@ -4755,33 +4303,11 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
 
   if "step_tool_meta" in state:
     state["step_tool_meta"] = _sanitize_step_tool_meta(
-        state.get("step_tool_meta"), privacy_mode=save_pm_records
-    )
-  if "step_tool_meta_queue" in state:
-    state["step_tool_meta_queue"] = _sanitize_step_tool_meta_queue(
-        state.get("step_tool_meta_queue"), privacy_mode=save_pm_records
+        state.get("step_tool_meta")
     )
   if "planner_tool_calls" in state:
     state["planner_tool_calls"] = _sanitize_planner_tool_calls(
         state.get("planner_tool_calls")
-    )
-  if "used_planner_slots" in state:
-    state["used_planner_slots"] = _sanitize_used_planner_slots(
-        state.get("used_planner_slots"),
-        planner_tool_calls=(
-            state.get("planner_tool_calls")
-            if isinstance(state.get("planner_tool_calls"), Mapping)
-            else None
-        ),
-    )
-  if "explicit_used_planner_slots" in state:
-    state["explicit_used_planner_slots"] = _sanitize_used_planner_slots(
-        state.get("explicit_used_planner_slots"),
-        planner_tool_calls=(
-            state.get("planner_tool_calls")
-            if isinstance(state.get("planner_tool_calls"), Mapping)
-            else None
-        ),
     )
   if "emitted_tool_steps" in state:
     state["emitted_tool_steps"] = _sanitize_emitted_tool_steps(
@@ -4790,28 +4316,6 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   if "emitted_tool_spans" in state:
     state["emitted_tool_spans"] = _sanitize_emitted_tool_spans(
         state.get("emitted_tool_spans")
-    )
-  if "reconciled_tool_spans" in state:
-    state["reconciled_tool_spans"] = _sanitize_emitted_tool_spans(
-        state.get("reconciled_tool_spans")
-    )
-  if "turn_completed_tools" in state:
-    state["turn_completed_tools"] = _sanitize_completed_tool_entries(
-        state.get("turn_completed_tools"), privacy_mode=save_pm_records
-    )
-  if save_pm_records == "metadata_only" and state.get("last_stopped_turn"):
-    state["last_stopped_turn"] = _sanitize_last_stopped_turn(
-        state.get("last_stopped_turn"), privacy_mode="metadata_only"
-    )
-  if "prior_stopped_turns" in state:
-    state["prior_stopped_turns"] = _sanitize_prior_stopped_turns(state.get("prior_stopped_turns"), privacy_mode=save_pm_records)
-  if "unhooked_tool_steps" in state:
-    state["unhooked_tool_steps"] = _sanitize_unhooked_tool_steps(
-        state.get("unhooked_tool_steps")
-    )
-  if "emitted_tool_sigs" in state:
-    state["emitted_tool_sigs"] = _sanitize_emitted_tool_sigs(
-        state.get("emitted_tool_sigs"), privacy_mode=save_pm_records
     )
 
   planner_tools = state.get("pending_planner_tool_names")
@@ -8655,55 +8159,25 @@ def _build_replay_checkpoint(
       if turn_preseeded and isinstance(t_emitted_raw, list)
       else []
   )
-  open_spans = {
-      k: _scrub_inv_field_for_checkpoint(v, key="invocation_id")
-      for k, v in _sanitize_open_tool_spans(
-          raw_state.get("open_tool_spans")
-      ).items()
-  }
+  open_spans = _sanitize_open_tool_spans(raw_state.get("open_tool_spans"))
   completed_spans = {
       k: _scrub_inv_field_for_checkpoint(v, key="invocation_id")
       for k, v in _sanitize_completed_tool_spans(
           raw_state.get("completed_tool_spans")
       ).items()
   }
-  tool_meta = _sanitize_step_tool_meta(
-      raw_state.get("step_tool_meta"), privacy_mode=effective_privacy_mode
-  )
-  tool_meta_queue = _sanitize_step_tool_meta_queue(
-      raw_state.get("step_tool_meta_queue"), privacy_mode=effective_privacy_mode
-  )
+  tool_meta = _sanitize_step_tool_meta(raw_state.get("step_tool_meta"))
   planner_tool_names = _sanitize_planner_tool_names(
       raw_state.get("pending_planner_tool_names")
   )
   planner_tool_calls = _sanitize_planner_tool_calls(
       raw_state.get("planner_tool_calls")
   )
-  used_planner_slots = _sanitize_used_planner_slots(
-      raw_state.get("used_planner_slots"),
-      planner_tool_calls=planner_tool_calls,
-  )
-  explicit_used_planner_slots = _sanitize_used_planner_slots(
-      raw_state.get("explicit_used_planner_slots"),
-      planner_tool_calls=planner_tool_calls,
-  )
   emitted_tool_steps = _sanitize_emitted_tool_steps(
       raw_state.get("emitted_tool_steps")
   )
   emitted_tool_spans = _sanitize_emitted_tool_spans(
       raw_state.get("emitted_tool_spans")
-  )
-  reconciled_tool_spans = _sanitize_emitted_tool_spans(
-      raw_state.get("reconciled_tool_spans")
-  )
-  unhooked_tool_steps = _sanitize_unhooked_tool_steps(
-      raw_state.get("unhooked_tool_steps")
-  )
-  emitted_tool_sigs = _sanitize_emitted_tool_sigs(
-      raw_state.get("emitted_tool_sigs"), privacy_mode=effective_privacy_mode
-  )
-  turn_completed_tools = _sanitize_completed_tool_entries(
-      raw_state.get("turn_completed_tools"), privacy_mode=effective_privacy_mode
   )
   turn_had_post_inv = bool(raw_state.get("turn_had_post_inv") is True)
   turn_had_tx_planner = bool(raw_state.get("turn_had_tx_planner") is True)
@@ -8724,12 +8198,6 @@ def _build_replay_checkpoint(
           privacy_mode=effective_privacy_mode,
       )
   )
-  prior_stopped_turns = [
-      s for s in (
-          _scrub_stopped_turn_for_checkpoint(x)
-          for x in _sanitize_prior_stopped_turns(raw_state.get("prior_stopped_turns"), privacy_mode=effective_privacy_mode)
-      ) if s
-  ]
   if live_dry_run and (
       raw_state.get("dry_run") is not True or held_steps or child_dry_run
   ):
@@ -8790,7 +8258,6 @@ def _build_replay_checkpoint(
       and turn_emitted_tx_count == 0
       and not turn_transcript_rotated
       and not last_stopped_turn
-      and not prior_stopped_turns
       and reply_bytes == 0
       and not replay_reply_text
       and not last_model
@@ -8817,16 +8284,9 @@ def _build_replay_checkpoint(
       and not open_spans
       and not completed_spans
       and not tool_meta
-      and not tool_meta_queue
       and not planner_tool_calls
-      and not used_planner_slots
-      and not explicit_used_planner_slots
       and not emitted_tool_steps
       and not emitted_tool_spans
-      and not reconciled_tool_spans
-      and not unhooked_tool_steps
-      and not emitted_tool_sigs
-      and not turn_completed_tools
       and not child_roots
       and not held_steps
       and not held_keys
@@ -8888,32 +8348,14 @@ def _build_replay_checkpoint(
       "step_tool_meta": tool_meta,
       "pending_planner_tool_names": planner_tool_names,
   }
-  if tool_meta_queue:
-    ckpt["step_tool_meta_queue"] = tool_meta_queue
   if turn_started_ms:
     ckpt["turn_started_ms"] = turn_started_ms
   if planner_tool_calls:
     ckpt["planner_tool_calls"] = planner_tool_calls
-  if used_planner_slots:
-    ckpt["used_planner_slots"] = used_planner_slots
-  if explicit_used_planner_slots:
-    ckpt["explicit_used_planner_slots"] = explicit_used_planner_slots
-  if turn_completed_tools:
-    ckpt["turn_completed_tools"] = turn_completed_tools
-  if prior_stopped_turns:
-    ckpt["prior_stopped_turns"] = prior_stopped_turns
   if emitted_tool_steps:
     ckpt["emitted_tool_steps"] = emitted_tool_steps
   if emitted_tool_spans:
     ckpt["emitted_tool_spans"] = emitted_tool_spans
-  if reconciled_tool_spans or "reconciled_tool_spans" in raw_state:
-    # Kept even when empty, so replay recovery does not mistake an active
-    # state with unreconciled provisional spans for a legacy state file.
-    ckpt["reconciled_tool_spans"] = reconciled_tool_spans
-  if unhooked_tool_steps:
-    ckpt["unhooked_tool_steps"] = unhooked_tool_steps
-  if emitted_tool_sigs:
-    ckpt["emitted_tool_sigs"] = emitted_tool_sigs
   if replay_reply_text:
     ckpt["last_assistant_text"] = replay_reply_text
   ckpt_pm = (
