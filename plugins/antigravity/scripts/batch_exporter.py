@@ -6400,7 +6400,7 @@ class _Run:
         are loaded are taken out. The ones that are left are not marked as
         pending next to an earlier file (``projected_co_pending_ids``), since a
         marked row is not compared with what is loaded by the time it is sent.
-        A file with a row for a copy is left as it is until it has its job.
+        A row for a copy stays in the file until it has its job.
 
         Raises ``OSError`` when the file cannot be read again, written or
         removed, or a copy or the record cannot be read or written: the call
@@ -6430,6 +6430,7 @@ class _Run:
         dest_table = (str(destination[0]), str(destination[1]), str(destination[2]))
         keep: list[int] = []
         follow: list[_Turned] = []  # rows for a copy of their batch
+        follow_indices: set[int] = set()
         places: dict[tuple[int, bool, bool], dict[str, dict[bytes, float | None]]] = {}  # see _places
         skipped_loaded = 0
         skipped_indices: set[int] = set()
@@ -6667,6 +6668,7 @@ class _Run:
                                 active_delegated.pop((dest_table, row_id), None)
                             continue
                         follow.append(_Turned(row_id, row, line, blocking, joins=False))
+                        follow_indices.add(at)
                         if row_id:
                             seen_co_pending.add(row_id)
                             active_delegated.pop((dest_table, row_id), None)
@@ -6704,6 +6706,7 @@ class _Run:
                             active_delegated.pop((dest_table, row_id), None)
                         continue
                     follow.append(_Turned(row_id, row, line, blocking, joins=False))
+                    follow_indices.add(at)
                     if row_id:
                         seen_co_pending.add(row_id)
                         active_delegated.pop((dest_table, row_id), None)
@@ -6731,6 +6734,7 @@ class _Run:
                 source_line=orig_src_line,
             ):
                 follow.append(turned)
+                follow_indices.add(at)
                 if row_id:
                     seen_co_pending.add(row_id)
                     active_delegated.pop((dest_table, row_id), None)
@@ -6756,6 +6760,7 @@ class _Run:
                 # dealt with, but one that another version has the place of is kept.
                 if on_purpose or (held and not found.shares_batch(pending_prefix)):
                     follow.append(dataclasses.replace(turned, again=not held, joins=not held))
+                    follow_indices.add(at)
                     if row_id:
                         seen_co_pending.add(row_id)
                         active_delegated.pop((dest_table, row_id), None)
@@ -6815,6 +6820,7 @@ class _Run:
                             active_delegated.pop((dest_table, row_id), None)
                         continue
                     follow.append(dataclasses.replace(turned, found=blocking_cand, joins=False))
+                    follow_indices.add(at)
                     if row_id:
                         seen_co_pending.add(row_id)
                         active_delegated.pop((dest_table, row_id), None)
@@ -6833,9 +6839,10 @@ class _Run:
                         seen_co_pending.add(row_id)
                         active_delegated.pop((dest_table, row_id), None)
         if passed_over:
-            if follow:
-                return path, rows, lines, ids
             co_pending_projected_ids = set(prior_proj_set)
+            if follow:
+                keep = sorted(set(keep) | follow_indices)
+                follow = []
         if deferred_in_loop:
             deferred_keep = [at for at in range(len(rows)) if at not in skipped_indices]
             new_co_pending_marked = bool(

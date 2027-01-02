@@ -30995,15 +30995,57 @@ class ChangedContentTest(_ExporterTestBase):
         batch_exporter._save_completed(self.dest, record)
         queue(unrelated)
         queue(same, late, auto_create_table=False)
-        waiting = self.dest / self._pending_names()[-1]
-        before = waiting.read_bytes()
+        queue(late, auto_create_table=False)
+        waiting, all_follow = (self.dest / name for name in self._pending_names()[-2:])
+        before_all_follow = all_follow.read_bytes()
         self.server.reply_done = False
         self._run(force=True, deadline_in=10)
-        self.assertEqual(waiting.read_bytes(), before)
+        after = spool.read_envelope(waiting)
+        self.assertEqual(after["rows"], [late])
+        self.assertNotIn("projected_co_pending_ids", after)
+        self.assertEqual(all_follow.read_bytes(), before_all_follow)
         self.assertEqual(self._uncertain_files(), [])
         self.assertEqual(flush(), ["unrelated"])
         (copy,) = self._uncertain()
         self.assertEqual((copy["rows"], copy["job_id"]), ([late], _JOB0))
+
+    def test_passed_over_import_with_uncertain_row_does_not_reupload_loaded_rows(self) -> None:
+        """Already-loaded rows leave a passed-over file even when another row is uncertain."""
+        unrelated = _row("ev-unrelated", content=json.dumps({"text": "unrelated"}))
+        uncertain_v1 = _row("ev-unc", content=json.dumps({"text": "unc-v1"}))
+        uncertain_v2 = _row("ev-unc", content=json.dumps({"text": "unc-v2"}))
+        loaded_single = [_row("ev-a", content=json.dumps({"text": "a"}))]
+        loaded_many = [
+            _row(f"ev-a-{i}", content=json.dumps({"text": f"a-{i}"})) for i in range(12)
+        ]
+        for label, loaded_rows, code in (
+            ("single_hardlink", loaded_single, None),
+            ("single_eperm", loaded_single, errno.EPERM),
+            ("single_exdev", loaded_single, errno.EXDEV),
+            ("twelve_eperm", loaded_many, errno.EPERM),
+        ):
+            with self.subTest(case=label):
+                self._fresh()
+                queue, flush = self._import_queue()
+                queue(*loaded_rows)
+                self.assertEqual(len(flush()), len(loaded_rows))
+                queue(uncertain_v1)
+                self.server.output_rows = 0
+                try:
+                    flush()
+                finally:
+                    self.server.output_rows = None
+                queue(unrelated)
+                queue(*loaded_rows, uncertain_v2, auto_create_table=False)
+                queue(*loaded_rows, uncertain_v2)
+                with self._hard_links_failing(code):
+                    self.assertEqual(flush(), ["unrelated"])
+                parked_texts = [
+                    json.loads(r["content"])["text"]
+                    for copy in self._uncertain()
+                    for r in copy["rows"]
+                ]
+                self.assertIn("unc-v2", parked_texts)
 
     def test_spooled_file_keeps_its_place_without_hard_links(self) -> None:
         """A claimed file of ``enqueue_rows`` never sorts behind a file written later."""
