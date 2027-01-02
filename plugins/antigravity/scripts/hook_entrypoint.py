@@ -2737,22 +2737,31 @@ def _strip_cmd_result_prefix(text: str) -> str:
   return _CMD_RESULT_PREFIX_RE.sub("", cleaned).strip()
 
 
+def _plain_output(text: str) -> str:
+  """Returns the command output in `text` without headers, marks and spacing."""
+  body = _CMD_RESULT_FOOTER_RE.sub("", _strip_cmd_result_prefix(text))
+  return " ".join(_TRUNCATED_MARK_RE.sub("", body).split())
+
+
 def _hook_output_differs(hook_text: str, step_text: str) -> bool:
   """Returns True when a hook's output is not that of a transcript step.
 
   Either copy may be cut short or have an exit code line added, so they differ
   only if neither starts with the other.
   """
-
-  def _output(text: str) -> str:
-    body = _CMD_RESULT_FOOTER_RE.sub("", _strip_cmd_result_prefix(text))
-    return " ".join(_TRUNCATED_MARK_RE.sub("", body).split())
-
-  hook_out, step_out = _output(hook_text), _output(step_text)
+  hook_out, step_out = _plain_output(hook_text), _plain_output(step_text)
   if not hook_out:
     # An exit code alone tells nothing, but a header without output does.
     return bool(step_out) and "command output:" in hook_text.lower()
   return not (hook_out.startswith(step_out) or step_out.startswith(hook_out))
+
+
+def _same_output(hook_text: str, step: Mapping[str, Any]) -> bool:
+  """Returns True when a hook has output and it is that of a transcript step."""
+  step_text = str(step.get("content") or "")
+  return bool(
+      _plain_output(hook_text) and _plain_output(step_text)
+  ) and not _hook_output_differs(hook_text, step_text)
 
 
 def _exit_code_contradicts_step(
@@ -3644,6 +3653,131 @@ def _peek_new_unread_tool_step(
   return False
 
 
+def _unread_steps(
+    state: Mapping[str, Any], transcript_path: str, *, transcript_mod: Any
+) -> tuple[list[Mapping[str, Any]], bool]:
+  """Returns the unread steps and whether the transcript starts over."""
+  offset = int(state.get("transcript_offset") or 0)
+  inode = int(state.get("transcript_inode") or 0)
+  prev_path = str(state.get("transcript_path") or "")
+  try:
+    st_info = os.stat(transcript_path)
+    starts_over = bool(
+        (prev_path and prev_path != transcript_path)
+        or (inode > 0 and st_info.st_ino != inode)
+        or st_info.st_size < offset
+    )
+    if starts_over:
+      offset = 0
+    unread, _, _ = transcript_mod.iter_transcript_steps(
+        Path(transcript_path),
+        offset=offset,
+        prev_inode=(inode or None) if offset else None,
+    )
+  except Exception:
+    return [], True
+  return [step for step in unread if isinstance(step, Mapping)], starts_over
+
+
+def _unread_lines_are_of_call(
+    state: Mapping[str, Any],
+    transcript_path: str,
+    step_idx: int | None,
+    ended_ms: Any,
+    *,
+    same_id: bool,
+    undrained_user_hash: str,
+    transcript_mod: Any,
+) -> bool:
+  """Returns True if the unread line at `step_idx` is that of a stopped call.
+
+  The ID of the call tells so, or that the line is not from after its end. A line
+  that follows the next prompt and is numbered after it is of a new call.
+  """
+  unread, starts_over = _unread_steps(
+      state, transcript_path, transcript_mod=transcript_mod
+  )
+  found = False
+  prompt_idx: Any = None
+  for step in unread if step_idx is not None else ():
+    if str(step.get("type") or "").upper() == "USER_INPUT":
+      text = transcript_mod.extract_user_request_text(
+          str(step.get("content") or "")
+      )
+      if (
+          undrained_user_hash
+          and text
+          and transcript_mod.user_input_hash(text) == undrained_user_hash
+      ):
+        undrained_user_hash = ""
+      elif not starts_over:
+        prompt_idx = step.get("step_index")
+    elif step.get("step_index") == step_idx and transcript_mod.step_is_tool_step(
+        step
+    ):
+      floor_ms, _ = transcript_mod._created_bounds_ms(step.get("created_at"))
+      if (isinstance(prompt_idx, int) and prompt_idx < step_idx) or not (
+          same_id
+          or (
+              floor_ms is not None
+              and floor_ms <= transcript_mod._nonneg_int(ended_ms)
+          )
+      ):
+        return False
+      found = True
+  return found
+
+
+def _unread_line_of_hook(
+    state: Mapping[str, Any],
+    transcript_path: str,
+    step_idx: int | None,
+    tool_call_id: str,
+    hook_result: str,
+    *,
+    repeats_failure: bool,
+    transcript_mod: Any,
+) -> bool:
+  """Returns True if the active turn has an unread line of the hook's call.
+
+  The line then is no older than the turn and has the hook's ID or output, and
+  not another one. If the hook `repeats_failure` of an older call, only the same
+  output at a time after the turn's start will do.
+  """
+  found = False
+  turn_ms = int(
+      state.get("turn_started_ms") or state.get("invocation_start_ms") or 0
+  )
+  for step in _unread_steps(
+      state, transcript_path, transcript_mod=transcript_mod
+  )[0]:
+    if str(step.get("type") or "").upper() == "USER_INPUT":
+      found = False
+    if not transcript_mod.step_is_tool_step(step):
+      continue
+    line_id = transcript_mod._step_tool_identity(step)[1]
+    if line_id and tool_call_id and line_id != tool_call_id:
+      continue
+    if (
+        step.get("step_index") != step_idx
+        if step_idx is not None
+        else not line_id or line_id != tool_call_id
+    ):
+      continue
+    floor_ms, ceil_ms = transcript_mod._created_bounds_ms(step.get("created_at"))
+    if ceil_ms is not None and ceil_ms < turn_ms:
+      continue
+    if _hook_output_differs(hook_result, str(step.get("content") or "")):
+      continue
+    if _same_output(hook_result, step):
+      found = found or not repeats_failure or (
+          floor_ms is not None and floor_ms >= turn_ms
+      )
+    elif line_id and not repeats_failure:
+      found = True
+  return found
+
+
 def _unread_before_next_prompt(
     state: Mapping[str, Any],
     transcript_path: str,
@@ -3657,29 +3791,14 @@ def _unread_before_next_prompt(
   Returns None without an unread new prompt, for a transcript that starts over,
   and if a tool line follows the prompt at `step_idx`, or anywhere without one.
   """
-  offset = int(state.get("transcript_offset") or 0)
-  inode = int(state.get("transcript_inode") or 0)
-  prev_path = str(state.get("transcript_path") or "")
-  try:
-    st_info = os.stat(transcript_path)
-    if (
-        (prev_path and prev_path != transcript_path)
-        or (inode > 0 and st_info.st_ino != inode)
-        or st_info.st_size < offset
-    ):
-      return None
-    unread, _, _ = transcript_mod.iter_transcript_steps(
-        Path(transcript_path),
-        offset=offset,
-        prev_inode=(inode or None) if offset else None,
-    )
-  except Exception:
+  unread, starts_over = _unread_steps(
+      state, transcript_path, transcript_mod=transcript_mod
+  )
+  if starts_over:
     return None
   before: list[Mapping[str, Any]] = []
   new_prompt = False
   for step in unread:
-    if not isinstance(step, Mapping):
-      continue
     if new_prompt:
       if step_idx in (
           None, step.get("step_index")
@@ -10159,7 +10278,7 @@ def handle_hook(
 
     def _try_handle_earlier_exec_post_tool_use() -> bool:
       pt_exec_early = str(extra_1p.get("execution_id") or "")
-      if not pt_exec_early:
+      if not pt_exec_early and not st.get("prior_stopped_turns"):
         return False
       pt_efp_early = state_mod.execution_hash(pt_exec_early)
       pt_efp12_early = hashlib.sha256(
@@ -10210,8 +10329,21 @@ def handle_hook(
               for q_m in q_list
           ),
       )
+      if not pt_exec_early and (
+          not e_cid
+          or any(
+              isinstance(m, Mapping)
+              and m.get("tool_call_id") == e_cid
+              and m.get("inv_n") is None
+              for m in all_metas_e
+          )
+      ):
+        # Only the ID of a call whose entry a reset dropped tells of its turn. An
+        # entry made for it since then has `inv_n`.
+        return False
       in_active_exec_e = cur_tr_active_e and bool(
-          (cur_efp_e and pt_efp_early == cur_efp_e)
+          not pt_exec_early
+          or (cur_efp_e and pt_efp_early == cur_efp_e)
           or (
               open_tr_e
               and any(
@@ -10232,6 +10364,8 @@ def handle_hook(
       def _lst_matches_exec(cand_lst: Any) -> bool:
         if not isinstance(cand_lst, Mapping) or not (cand_lst.get("i") and cand_lst.get("t") and cand_lst.get("s")):
           return False
+        if not pt_exec_early:
+          return True
         if bool(cand_lst.get("has_x")):
           return bool(cand_lst.get("x") and pt_efp12_early == str(cand_lst.get("x") or ""))
         c_tr = str(cand_lst.get("t") or "")
@@ -10249,15 +10383,46 @@ def handle_hook(
           if isinstance(t, dict) and _lst_matches_exec(t)
       ]
 
-      def _call_failed_in(turn: Mapping[str, Any]) -> bool | None:
-        """Returns whether this call failed in `turn`, or None if not in it."""
-        calls: list[tuple[Any, str, str, bool, bool]] = [
+      e_error = str(payload.get("error") or "")
+      e_result = str(payload.get("result") or "")
+      e_ec = transcript_mod.extract_tool_exit_code(
+          {"content": e_result}, tool_name=e_tname
+      )
+      if e_error and e_ec == 0:
+        e_ec = None
+      e_eh_set, _ = _hook_error_digests(
+          e_error,
+          e_ec,
+          cfg.privacy_mode,
+          sanitize_mod=state_mod.sanitize_mod,
+          schema_mod=schema_mod,
+      )
+
+      def _repeats_failure(entry: Mapping[str, Any]) -> bool | None:
+        """Returns whether the hook repeats the failure in `entry`, if known."""
+        cand_ec = entry.get("ec") or entry.get("exit_code") or None
+        cand_eh_set = _collect_entry_error_digests(
+            entry, privacy_mode=cfg.privacy_mode
+        )
+        if not ((cand_ec and e_ec) or (cand_eh_set and e_eh_set)):
+          return None
+        return _is_exact_failed_replay_match(
+            cand_ec,
+            cand_eh_set,
+            hook_ec=e_ec,
+            hook_eh_set=e_eh_set,
+            hook_has_explicit_error=bool(e_error.strip()),
+        )
+
+      def _call_repeats_in(turn: Mapping[str, Any]) -> list[bool | None]:
+        """Returns `_repeats_failure` of each entry of this call in `turn`."""
+        calls: list[tuple[Any, str, str, bool, bool | None]] = [
             (
                 e.get("st"),
                 str(e.get("id") or ""),
                 str(e.get("n") or ""),
                 bool(e.get("h")),
-                bool(e.get("f")),
+                _repeats_failure(e) if e.get("f") else None,
             )
             for e in turn.get("tl") or ()
             if isinstance(e, Mapping)
@@ -10269,16 +10434,16 @@ def handle_hook(
                   str(m.get("tool_call_id") or ""),
                   str(m.get("tool_name") or ""),
                   True,
-                  _meta_entry_is_failed(m),
+                  _repeats_failure(m) if _meta_entry_is_failed(m) else None,
               )
               for m in transcript_mod._step_meta_candidates(
                   step_tool_meta, step_tool_meta_queue, s_key_e
               )
               if str(m.get("trace_id") or "") == turn.get("t")
           )
-        found = [
-            c_failed
-            for c_step, c_cid, c_name, c_from_hook, c_failed in calls
+        return [
+            c_repeats
+            for c_step, c_cid, c_name, c_from_hook, c_repeats in calls
             if (
                 c_cid == e_cid
                 and (
@@ -10291,22 +10456,33 @@ def handle_hook(
                 and _stopped_tool_compat(c_name, e_tname)
             )
         ]
-        return any(found) if found else None
 
       # Turns may share an execution ID. The newest one with this call is meant,
-      # but a failure may just as well repeat the one of an older turn.
+      # unless the hook repeats the failure of an older one.
       owners_e = [
-          (t, failed_e)
+          (t, repeats_e)
           for t in exec_turns_e
-          for failed_e in (_call_failed_in(t),)
-          if failed_e is not None
+          for repeats_e in (_call_repeats_in(t),)
+          if repeats_e
       ]
-      if in_active_exec_e and not owners_e:
+      owners_e.sort(key=lambda owner: True not in owner[1])
+      if (in_active_exec_e or not pt_exec_early) and not owners_e:
         return False
-      if payload.get("error") or transcript_mod.extract_tool_exit_code(
-          {"content": str(payload.get("result") or "")}, tool_name=e_tname
-      ):
-        owners_e.sort(key=lambda owner: not owner[1])
+      if in_active_exec_e:
+        # A call of this turn without a PreToolUse looks the same, but fails in
+        # another way or has a line here.
+        repeated_e = True in owners_e[0][1]
+        fails_anew_e = not repeated_e and False in owners_e[0][1]
+        if (pt_exec_early and fails_anew_e) or _unread_line_of_hook(
+            st,
+            transcript_path,
+            e_sidx if e_has_sidx else None,
+            e_cid,
+            e_result,
+            repeats_failure=repeated_e,
+            transcript_mod=transcript_mod,
+        ):
+          return False
       matched_lst: dict[str, Any] | None = (
           owners_e[0][0] if owners_e else next(iter(exec_turns_e), None)
       )
@@ -10444,8 +10620,6 @@ def handle_hook(
               privacy_mode=cfg.privacy_mode,
           )
       )
-      if new_step_unread and not pt_exec_id:
-        return False
 
       matching_tl_entries: list[dict[str, Any]] = []
       if tool_call_id:
@@ -10550,6 +10724,34 @@ def handle_hook(
       is_startless = matched_tl is None and matched_meta is None
       if is_startless and not (allow_startless and tool_call_id):
         return False
+      if new_step_unread and not pt_exec_id:
+        call_step = step_idx
+        if not has_step_idx:
+          call_step = (
+              matched_tl.get("st") if matched_meta is None else matched_meta_step
+          )
+        if (
+            str(call_step) in emitted_tool_sigs
+            if matched_meta is None
+            else not _meta_entry_is_unreconciled(
+                matched_meta, reconciled_tool_spans
+            )
+        ) or not _unread_lines_are_of_call(
+            st,
+            transcript_path,
+            call_step,
+            (matched_meta or {}).get("ended_ms"),
+            same_id=bool(tool_call_id)
+            and tool_call_id
+            in (
+                (matched_tl or {}).get("id"),
+                (matched_meta or {}).get("tool_call_id"),
+            ),
+            undrained_user_hash=undrained_lst_uh,
+            transcript_mod=transcript_mod,
+        ):
+          # The call has its step already, or the unread one is a new turn's.
+          return False
 
       hook_error = str(payload.get("error") or "")
       hook_result = str(payload.get("result") or "")
@@ -10577,14 +10779,14 @@ def handle_hook(
 
       lst_dirty = False
       if new_step_unread:
-        if (
+        if pt_exec_id and (
             str(matched_meta.get("exec_fp") or "") != pt_exec_fp_open
             if matched_meta is not None
             else not lst.get("has_x")
         ):
           return False
-        # The hook names the stopped execution, so the call's step is one of the
-        # stopped turn, however late the transcript shows it.
+        # The hook names the stopped execution or one of its calls, so the call's
+        # step is one of the stopped turn, however late the transcript shows it.
         if matched_meta is None or _meta_entry_is_unreconciled(
             matched_meta, reconciled_tool_spans
         ):
@@ -10643,6 +10845,7 @@ def handle_hook(
         else:
           st["last_stopped_turn"] = {**lst, "tl": lst_tl[-32:]}
 
+      lost_failure = False
       if (
           allow_active_turn
           and matched_tl is not None
@@ -10654,7 +10857,15 @@ def handle_hook(
           and str(step_idx) not in step_tool_meta
       ):
         # A reset of the transcript dropped the call's entry. Its late step still
-        # belongs on its span in its turn. The override row tells of a failure.
+        # belongs on its span in its turn. The override row tells of a failure,
+        # also of one that only the dropped entry would have kept.
+        lost_failure = (
+            already_failed
+            and matched_tl["sp"] not in emitted_tool_spans
+            and (hook_failed or not hook_result)
+        )
+        if lost_failure and not hook_failed:
+          hook_ec = matched_tl.get("ec")
         step_tool_meta[str(step_idx)] = {
             "tool_name": str(matched_tl.get("n") or tool_name),
             "tool_call_id": tool_call_id,
@@ -10666,7 +10877,11 @@ def handle_hook(
             "ended_ms": now_ms,
         }
 
-      if not is_startless and (not hook_failed or already_failed):
+      if (
+          not is_startless
+          and (not hook_failed or already_failed)
+          and not lost_failure
+      ):
         if lst_dirty:
           _save_lst_tl()
         return True
@@ -10748,7 +10963,7 @@ def handle_hook(
             is_earlier_replay = True
             break
 
-      if is_earlier_replay:
+      if is_earlier_replay and not lost_failure:
         if lst_dirty:
           _save_lst_tl()
         return True
@@ -14520,8 +14735,10 @@ def handle_hook(
             c_planner, c_emitted, c_used, c_explicit_used = cand_batch_states[
                 cand_pos
             ]
+            # A call with its PreToolUse, or a step with the hook's own output.
             if not (
                 isinstance(span_entry, Mapping)
+                or _same_output(hook_result, new_steps[cand_pos])
                 or transcript_mod.zero_exit_override_allowed(
                     new_steps[cand_pos],
                     meta_entry,

@@ -1734,6 +1734,24 @@ def line_may_be_of_skipped_call(
   return len(calls) > line_count and (
       floor_ms is None
       or floor_ms <= _nonneg_int(calls[-line_count - 1].get("ended_ms"))
+  ) and any(
+      _line_id_allows(line, call, calls[-line_count:])
+      for call in calls[:-line_count]
+  )
+
+
+def _line_id_allows(
+    line: Mapping[str, Any],
+    call: Mapping[str, Any],
+    others: Sequence[Mapping[str, Any]],
+) -> bool:
+  """Returns False if the ID on `line` shows that it is not the line of `call`."""
+  line_id = _step_tool_identity(line)[1]
+  call_id = str(call.get("tool_call_id") or "")
+  if not line_id or line_id == call_id:
+    return True
+  return not call_id and all(
+      str(other.get("tool_call_id") or "") != line_id for other in others
   )
 
 
@@ -3067,6 +3085,7 @@ def steps_to_rows(
         if (
             isinstance(last_call, dict)
             and last_call.get("unsure_failed_line") is True
+            and _line_id_allows(step, last_call, [meta] if meta is not None else [])
             and (
                 _is_timeout_meta(meta)
                 if meta is not None
