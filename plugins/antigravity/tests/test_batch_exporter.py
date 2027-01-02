@@ -31047,6 +31047,172 @@ class ChangedContentTest(_ExporterTestBase):
                 ]
                 self.assertIn("unc-v2", parked_texts)
 
+    def test_superseded_retry_preserves_later_revert(self) -> None:
+        """An older superseded retry does not shed a later intentional revert."""
+        row_a = _row("ev-sup", content=json.dumps({"text": "A"}))
+        row_b = _row("ev-sup", content=json.dumps({"text": "B"}))
+        row_c = _row("ev-sup", content=json.dumps({"text": "C"}))
+        dl_entry = [
+            {
+                "row": _row("ev-dl", content=json.dumps({"text": "DL"})),
+                "errors": [{"reason": "invalid"}],
+            }
+        ]
+
+        for label, retry_rows, retry_extra in (
+            ("cross_file_superseded", [row_a], {"superseded_event_ids": ["ev-sup"]}),
+            ("same_file_superseded", [row_a, row_b], {}),
+        ):
+            with self.subTest(case=label):
+                self._fresh()
+                self.server.reply_done = True
+                retry_path = self._envelope(
+                    "00000000000000000001-1-00000001.json",
+                    retry_rows,
+                    transcript_import=True,
+                    pending_dead_letters=dl_entry,
+                    **retry_extra,
+                )
+                real_read = spool._open_regular_nofollow_read
+
+                def _unreadable_retry(
+                    p: Path,
+                    _orig: Any = real_read,
+                    _target: str = retry_path.name,
+                ) -> bytes:
+                    if p.name == _target:
+                        raise OSError(errno.EACCES, "temporarily unreadable")
+                    return _orig(p)
+
+                # Retry file is temporarily unreadable while another import loads A then B.
+                with mock.patch.object(
+                    spool, "_open_regular_nofollow_read", side_effect=_unreadable_retry
+                ):
+                    self._envelope(
+                        "00000000000000000002-1-00000002.json",
+                        [row_a],
+                        transcript_import=True,
+                    )
+                    self._run(force=True)
+                    self._envelope(
+                        "00000000000000000003-1-00000003.json",
+                        [row_b],
+                        transcript_import=True,
+                    )
+                    self._run(force=True)
+                self.assertEqual(
+                    [row["content"]["text"] for row in self.server.table],
+                    ["A", "B"],
+                )
+
+                # Retry file is readable again; a later intentional revert to A arrives.
+                revert_path = self._envelope(
+                    "00000000000000000004-1-00000004.json",
+                    [row_a],
+                    transcript_import=True,
+                )
+                res = self._run(force=True)
+                dig = res.delegated_digests.get(retry_path.name)
+                snap = batch_exporter.screen_envelope_for_streaming(
+                    retry_path,
+                    self.dest,
+                    self.cfg,
+                    extract_destination=drainer._extract_destination,
+                    stats={},
+                    expected_digest=dig,
+                )
+                self._run(force=True)
+                table_texts = [row["content"]["text"] for row in self.server.table]
+                self.assertEqual(table_texts, ["A", "B", "A"])
+                self.assertFalse(revert_path.exists())
+                kept_rows = snap.envelope.get("rows", []) if snap.envelope else []
+                self.assertEqual(kept_rows, [])
+
+        with self.subTest(case="superseded_callers_agree_with_screen"):
+            self._fresh()
+            self.server.reply_done = True
+            self._envelope(
+                "00000000000000000001-1-00000001.json",
+                [row_a],
+                transcript_import=True,
+            )
+            self._run(force=True)
+            self._envelope(
+                "00000000000000000002-1-00000002.json",
+                [row_b],
+                transcript_import=True,
+            )
+            self._run(force=True)
+            self.assertEqual(
+                [row["content"]["text"] for row in self.server.table],
+                ["A", "B"],
+            )
+            dest_tuple = (_PROJECT, _DATASET, _TABLE, True, None)
+            dest_table = (_PROJECT, _DATASET, _TABLE)
+            p_sup = self._envelope(
+                "00000000000000000003-1-00000003.json",
+                [row_a],
+                transcript_import=True,
+                superseded_event_ids=["ev-sup"],
+            )
+            env_sup = spool.read_envelope(p_sup)
+            env_match = dict(env_sup, rows=[row_a, row_c])
+            env_match.pop("superseded_event_ids", None)
+            lines_match = batch_exporter._lines(env_match["rows"])
+            ids_match = batch_exporter._row_ids(dest_tuple, env_match["rows"], lines_match)
+            target_c = {
+                (dest_table, ids_match[1]): batch_exporter._row_text(row_c, lines_match[1])
+            }
+
+            run = batch_exporter._Run(
+                [],
+                self.dest,
+                self.cfg,
+                self.client,
+                enabled=True,
+                extract_destination=drainer._extract_destination,
+                deadline=self.clock.monotonic() + 60,
+                max_retry_age_s=600,
+                stats={},
+                force=True,
+                ignore_backoff=False,
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+                sleep=lambda _s: None,
+                new_seal_id=lambda: "0" * 32,
+            )
+            comp = spool.read_envelope(self.dest / batch_exporter.COMPLETED_FILENAME)
+            run._index(comp["batches"])
+            self.assertEqual(run._live_delegated_texts(p_sup, env_sup, dest_tuple), ())
+            self.assertEqual(run._unloaded_row_ids(p_sup, env_sup, dest_tuple), ())
+            self.assertTrue(
+                run._matches_delegated_texts(
+                    p_sup, env_match, dest_tuple, env_match["rows"], lines_match, ids_match, target_c
+                )
+            )
+            uncertain_manifest = {
+                "job_id": _JOB0,
+                "outcome": "uncertain",
+                "completed_at": self.clock.wall,
+                "destination": {
+                    "project": _PROJECT,
+                    "dataset": _DATASET,
+                    "table": _TABLE,
+                    "auto_create_table": True,
+                },
+                "files": [
+                    {
+                        "name": "unc.json",
+                        "rows_sha256": _rows_sha256([row_a]),
+                        "rows": 1,
+                        "row_ids": _row_ids([row_a]),
+                        "row_digests": _row_digests([row_a]),
+                        "copied": "",
+                    }
+                ],
+            }
+            self.assertEqual(run._afloat(uncertain_manifest), {})
+
     def test_spooled_file_keeps_its_place_without_hard_links(self) -> None:
         """A claimed file of ``enqueue_rows`` never sorts behind a file written later."""
         stamp = "01800000000000000000-123-"

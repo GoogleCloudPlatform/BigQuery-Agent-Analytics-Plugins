@@ -1849,6 +1849,29 @@ def _needs_filename_origin(envelope: Mapping[str, Any], filename: str) -> bool:
     return not (isinstance(prior_origins, list) and filename in prior_origins)
 
 
+def _superseded_rows(
+    envelope: Mapping[str, Any],
+    destination: Sequence[Any],
+    ids: Sequence[str],
+) -> list[bool]:
+    """Whether each row in ``envelope`` is superseded by a later row or later import file."""
+    last_index_by_id: dict[str, int] = {}
+    for at, row_id in enumerate(ids):
+        if row_id:
+            last_index_by_id[row_id] = at
+    later_ids = envelope.get("superseded_event_ids")
+    later_events = (
+        [{"event_id": event_id} for event_id in later_ids]
+        if isinstance(later_ids, list)
+        else []
+    )
+    in_later_file = set(_row_ids(destination, later_events, [None] * len(later_events)))
+    return [
+        bool(row_id and (at < last_index_by_id.get(row_id, -1) or row_id in in_later_file))
+        for at, row_id in enumerate(ids)
+    ]
+
+
 def _with_filename_origin(
     envelope: Mapping[str, Any],
     filename: str,
@@ -6464,18 +6487,7 @@ class _Run:
             ):
                 record_meta_consumed.append((rid, pending_prefix, None, False))
 
-        last_index_by_id: dict[str, int] = {}
-        for at, row_id in enumerate(ids):
-            if row_id:
-                last_index_by_id[row_id] = at
-        # The events a later file of the same import holds again (see spool.enqueue_rows).
-        later_ids = envelope.get("superseded_event_ids")
-        later_events = (
-            [{"event_id": event_id} for event_id in later_ids]
-            if isinstance(later_ids, list)
-            else []
-        )
-        in_later_file = set(_row_ids(destination, later_events, [None] * len(later_events)))
+        superseded = _superseded_rows(envelope, destination, ids)
         for at, row_id in enumerate(ids):
             orig_row = rows[at]
             orig_line = lines[at]
@@ -6494,10 +6506,7 @@ class _Run:
                 origin_seq=origin_seq,
                 filename=path.name,
                 co_pending=row_co_pending,
-                superseded_in_envelope=bool(
-                    row_id
-                    and (at < last_index_by_id.get(row_id, -1) or row_id in in_later_file)
-                ),
+                superseded_in_envelope=superseded[at],
             )
             if disp == "loaded":
                 if (
@@ -8782,8 +8791,9 @@ class _Run:
         )
         dest_table = (str(destination[0]), str(destination[1]), str(destination[2]))
         live: list[tuple[tuple[str, str, str], str, bytes]] = []
+        superseded = _superseded_rows(envelope, destination, row_ids)
         seen_co_pending: set[str] = set()
-        for row, line, row_id in zip(env_rows, row_lines, row_ids):
+        for row, line, row_id, older in zip(env_rows, row_lines, row_ids, superseded):
             if not row_id:
                 continue
             row_co_pending = row_id in seen_co_pending
@@ -8799,6 +8809,7 @@ class _Run:
                 origin_seq=origin_seq,
                 filename=path.name,
                 co_pending=row_co_pending,
+                superseded_in_envelope=older,
             )
             if disp == "loaded":
                 continue
@@ -8880,8 +8891,9 @@ class _Run:
         origin_at: float | None = None
         origin_seq = -1
         pending_prefix: str | None = None
+        superseded: list[bool] | None = None
         seen_co_pending: set[str] = set()
-        for row, line, row_id in zip(rows, lines, ids):
+        for at, (row, line, row_id) in enumerate(zip(rows, lines, ids)):
             if not row_id:
                 continue
             key = (dest_table, row_id)
@@ -8904,6 +8916,7 @@ class _Run:
                     else (None, -1)
                 )
                 pending_prefix = _outbox_batch_prefix(path.name)
+                superseded = _superseded_rows(envelope, destination, ids)
             row_co_pending = row_id in seen_co_pending
             disp = self._loaded_disposition(
                 row_id,
@@ -8917,6 +8930,7 @@ class _Run:
                 origin_seq=origin_seq,
                 filename=path.name,
                 co_pending=row_co_pending,
+                superseded_in_envelope=superseded[at] if superseded is not None else False,
             )
             if disp == "loaded":
                 continue
@@ -9210,9 +9224,10 @@ class _Run:
             if on_purpose
             else (None, -1)
         )
+        superseded = _superseded_rows(envelope, destination, row_ids)
         unloaded: list[str] = []
         seen_co_pending: set[str] = set()
-        for row, line, row_id in zip(rows, lines, row_ids):
+        for row, line, row_id, older in zip(rows, lines, row_ids, superseded):
             if not row_id:
                 continue
             row_co_pending = bool((taken and row_id in taken) or row_id in seen_co_pending)
@@ -9228,6 +9243,7 @@ class _Run:
                 origin_seq=origin_seq,
                 filename=path.name,
                 co_pending=row_co_pending,
+                superseded_in_envelope=older,
             )
             if disp == "loaded":
                 continue
@@ -10665,9 +10681,11 @@ class _Run:
             if destination is None:
                 continue
             lines = _lines(rows)
+            row_ids = _row_ids(destination, rows, lines)
+            superseded = _superseded_rows(envelope, destination, row_ids)
             pending_prefix = _outbox_batch_prefix(name)
             source: dict[str, Any] | None = None
-            for row, line, row_id in zip(rows, lines, _row_ids(destination, rows, lines)):
+            for row, line, row_id, older in zip(rows, lines, row_ids, superseded):
                 if row_id not in wanted:
                     continue
                 disp = self._loaded_disposition(
@@ -10678,6 +10696,7 @@ class _Run:
                     row=row,
                     envelope=envelope,
                     filename=name,
+                    superseded_in_envelope=older,
                 )
                 if disp == "loaded":
                     continue
