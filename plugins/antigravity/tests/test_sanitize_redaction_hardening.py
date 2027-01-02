@@ -4483,6 +4483,113 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 self.assertIn(keep, row["cmd"])
             self.assertEqual(sanitize.sanitize_value(row), row)
 
+    def test_quote_only_glued_prefix_scales_linearly_and_preserves_stop_boundary(
+        self,
+    ) -> None:
+        class _CountingStripStr(str):
+            def __new__(cls, value: str, counter: list[int]) -> Any:
+                obj = super().__new__(cls, value)
+                obj._counter = counter
+                return obj
+
+            def __getitem__(self, key: Any) -> Any:
+                out = super().__getitem__(key)
+                if isinstance(key, slice):
+                    return _CountingStripStr(out, self._counter)
+                return out
+
+            def strip(self, chars: Any = None) -> str:
+                if chars == "'\"\\ \t":
+                    self._counter[0] += len(self)
+                return super().strip(chars)
+
+        sec = "FirstSecret91"
+        safe = "KeepSafe88"
+        n = 400
+        scaling_cases = (
+            (
+                "ws_empty_pairs",
+                f'["--cookie", "-p" "' + ('   ""' * n) + f'token="&{sec}, "--host", "{safe}"]',
+            ),
+            (
+                "quote_only_tail_flag",
+                "['--password', '-p' " + "'\"\"'''" * n + f"'--token \"&{sec}, \"--host\", \"{safe}\"']",
+            ),
+            (
+                "repeated_ws_empty_flag",
+                f'["--cookie", "-p" "' + ('  ""' * n) + f'--token "&{sec}, "--host", "{safe}"]',
+            ),
+        )
+        for label, payload in scaling_cases:
+            with self.subTest(scaling=label):
+                san_chars = [0]
+                san_spans = [
+                    (s, e)
+                    for s, e, *_ in sanitize._collect_list_flag_spans(
+                        _CountingStripStr(payload, san_chars), ()
+                    )
+                ]
+                diag_chars = [0]
+                diag_spans = bigquery_rest._diag_list_flag_values(
+                    _CountingStripStr(payload, diag_chars)
+                )
+                self.assertEqual(san_spans, diag_spans)
+                self.assertGreater(san_chars[0], 0)
+                self.assertLessEqual(san_chars[0], 2 * len(payload))
+                self.assertGreater(diag_chars[0], 0)
+                self.assertLessEqual(diag_chars[0], 2 * len(payload))
+
+        for label, small in (
+            (
+                "ws_empty_pairs",
+                f'["--cookie", "-p" "' + ('   ""' * 8) + f'token="&{sec}, "--host", "{safe}"]',
+            ),
+            (
+                "quote_only_tail_flag",
+                "['--password', '-p' " + "'\"\"'''" * 8 + f"'--token \"&{sec}, \"--host\", \"{safe}\"']",
+            ),
+            (
+                "repeated_ws_empty_flag",
+                f'["--cookie", "-p" "' + ('  ""' * 8) + f'--token "&{sec}, "--host", "{safe}"]',
+            ),
+        ):
+            for surf, fn in self._surfaces():
+                with self.subTest(surface=surf, kind=label):
+                    got = fn(small)
+                    self.assertNotIn(sec, got)
+                    self.assertIn(safe, got)
+                    self.assertEqual(fn(got), got)
+            row = sanitize.sanitize_value({"cmd": small})
+            self.assertNotIn(sec, row["cmd"])
+            self.assertIn(safe, row["cmd"])
+            self.assertEqual(sanitize.sanitize_value(row), row)
+
+        # Non-quote-only prefix followed by empty quotes must stay non-quote-only.
+        non_quote_glued = f'["--cookie", "-p" "foo""   ""csrftoken={sec}"]'
+        self.assertEqual(
+            [(s, e) for s, e, *_ in sanitize._collect_list_flag_spans(non_quote_glued, ())],
+            bigquery_rest._diag_list_flag_values(non_quote_glued),
+        )
+        for surf, fn in self._surfaces():
+            with self.subTest(surface=surf, kind="non_quote_glued_prefix"):
+                got = fn(non_quote_glued)
+                self.assertNotIn(sec, got)
+                self.assertEqual(fn(got), got)
+
+        # stop=content_end boundary: trailing ':' outside quoted token stays in parity.
+        colon_boundary = f'["--cookie", "-p" "token": "{sec}"]'
+        san_colon = [
+            (s, e)
+            for s, e, *_ in sanitize._collect_list_flag_spans(colon_boundary, ())
+        ]
+        diag_colon = bigquery_rest._diag_list_flag_values(colon_boundary)
+        self.assertEqual(san_colon, [(14, 16), (19, 24)])
+        self.assertEqual(san_colon, diag_colon)
+        for surf, fn in self._surfaces():
+            with self.subTest(surface=surf, kind="stop_colon_boundary"):
+                got = fn(colon_boundary)
+                self.assertEqual(fn(got), got)
+
 
 if __name__ == "__main__":
     unittest.main()

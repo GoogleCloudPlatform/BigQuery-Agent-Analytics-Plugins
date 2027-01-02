@@ -3942,6 +3942,8 @@ def _diag_list_chunk_state(
     quoted_delim_from = -1
     first_iter = True
     empty_prefix_end = quote_at + 1
+    quote_prefix_from = quote_at + 1
+    quote_only_prefix = True
     while closed:
         if quote == "'" and run:
             end, closed = _diag_escaped_quote_end(
@@ -4078,11 +4080,16 @@ def _diag_list_chunk_state(
             ):
                 break
             if (
+                quote_only_prefix
+                and not established
+                and content_end > quote_prefix_from
+            ):
+                if text[quote_prefix_from:content_end].strip("'\"\\ \t"):
+                    quote_only_prefix = False
+                quote_prefix_from = content_end
+            if (
                 content_end == quote_at + 1
-                or (
-                    not established
-                    and not text[quote_at + 1 : content_end].strip("'\"\\ \t")
-                )
+                or (not established and quote_only_prefix)
             ) and _diag_starts_sensitive_flag_or_key(text, glued_at):
                 collided = True
                 break
