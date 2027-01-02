@@ -3872,15 +3872,21 @@ class _Run:
                         self._record_streamed_metadata_only(
                             path, env, rows, _row_ids(destination, rows, _lines(rows))
                         )
-                if (
-                    env is not None
+                if not (
+                    self.privacy_prefixes
+                    and env is not None
                     and isinstance(env.get("rows"), list)
-                    and _needs_filename_origin(env, path.name)
+                    and any(_row_privacy_mode(r) != "metadata_only" for r in env["rows"])
                 ):
-                    env = _with_filename_origin(env, path.name, env["rows"])
-                return StreamingSnapshot(
-                    "send", raw=raw, envelope=env, did_work=self.did_work, path=path
-                )
+                    if (
+                        env is not None
+                        and isinstance(env.get("rows"), list)
+                        and _needs_filename_origin(env, path.name)
+                    ):
+                        env = _with_filename_origin(env, path.name, env["rows"])
+                    return StreamingSnapshot(
+                        "send", raw=raw, envelope=env, did_work=self.did_work, path=path
+                    )
             envelope = _parse_object(raw)
             rows = envelope.get("rows") if envelope is not None else None
             if (
@@ -3903,11 +3909,8 @@ class _Run:
             co_pending: set[str] = set(in_flight)
             if (self.ended or self.privacy_prefixes) and os.path.lexists(self.dest):
                 co_pending.update(self._earlier_pending_row_ids(path, destination))
-            kept = self._screen(
-                path, raw, envelope, destination, taken=co_pending or None
-            )
-            if kept is None:
-                if path.name in self.gone:
+            def _unkept_snapshot(target: Path) -> StreamingSnapshot:
+                if target.name in self.gone:
                     return StreamingSnapshot(
                         "skip",
                         did_work=self.did_work,
@@ -3918,8 +3921,13 @@ class _Run:
                     wake_at=self.wake_at if self.wake_at is not None else self.monotonic(),
                     did_work=self.did_work,
                     rows_already_loaded=self.rows_already_loaded,
-                    path=path,
+                    path=target,
                 )
+
+            before_privacy = self.privacy_prefixes
+            kept = self._screen(path, raw, envelope, destination, taken=co_pending or None)
+            if kept is None:
+                return _unkept_snapshot(path)
             actual_path, kept_rows, kept_lines, kept_ids = kept
             screened_env = self._last_screened_env
             if any(row_id in in_flight for row_id in kept_ids):
@@ -3931,6 +3939,26 @@ class _Run:
                     path=actual_path,
                 )
             self._record_streamed_metadata_only(path, envelope, kept_rows, kept_ids)
+            actual_prefix = _outbox_batch_prefix(actual_path.name)
+            if (
+                self.privacy_prefixes is not before_privacy
+                and actual_prefix is not None
+                and any(
+                    rid
+                    and actual_prefix in self.privacy_prefixes.get(rid, ())
+                    and _row_privacy_mode(r) != "metadata_only"
+                    for r, rid in zip(kept_rows, kept_ids)
+                )
+            ):
+                rescreen_env = screened_env if screened_env is not None else envelope
+                rescreen_raw = _envelope_bytes(screened_env) if screened_env is not None else raw
+                kept = self._screen(
+                    actual_path, rescreen_raw, rescreen_env, destination, taken=co_pending or None
+                )
+                if kept is None:
+                    return _unkept_snapshot(actual_path)
+                actual_path, kept_rows, kept_lines, kept_ids = kept
+                screened_env = self._last_screened_env
             if screened_env is not None:
                 return StreamingSnapshot(
                     "send",
@@ -4266,7 +4294,7 @@ class _Run:
                             is_uncertain
                             or (
                                 pending_prefix is not None
-                                and "row_digests" not in entry
+                                and ("row_digests" not in entry or "metadata_only_ids" not in entry)
                                 and _outbox_batch_prefix(entry["name"]) == pending_prefix
                             )
                         )
@@ -4917,6 +4945,10 @@ class _Run:
             for row_id, founds in list(aside.items()):
                 aside[row_id] = [found for found in founds if not is_over(row_id, found)]
             streamed_after_seq: dict[str, int] = {}
+            stale_latest_ids: set[str] = set()
+            stale_meta_ids: set[str] = set()
+            stale_non_meta_ids: set[str] = set()
+            stale_unc_ids: set[str] = set()
             for row_id, sa_entry in (getattr(self, "streamed_after", None) or {}).items():
                 after_jid = sa_entry.get("after_job_id", "")
                 after_seq = ended_job_seq.get(after_jid, -1) if after_jid else -1
@@ -4932,9 +4964,7 @@ class _Run:
                     continue
                 if row_id in loaded_latest_seq:
                     loaded_latest_digests[row_id] = set()
-                    for key in list(loaded_prefix_digests):
-                        if key[0] == row_id:
-                            loaded_prefix_digests[key] = set()
+                    stale_latest_ids.add(row_id)
                 if row_id in loaded_any:
                     loaded_any.discard(row_id)
                 if loaded_meta_latest_seq.get(row_id, -1) <= after_seq:
@@ -4943,13 +4973,7 @@ class _Run:
                         loaded_meta_without_struct.discard(row_id)
                     if row_id in loaded_meta_all_struct_digests:
                         loaded_meta_all_struct_digests[row_id] = set()
-                    for key in list(loaded_meta_prefix_struct_digests):
-                        if key[0] == row_id:
-                            loaded_meta_prefix_struct_digests[key] = set()
-                    for key in list(loaded_meta_prefix_without_struct):
-                        if key[0] == row_id:
-                            loaded_meta_prefix_without_struct.discard(key)
-                            loaded_meta_prefix_struct_digests[key] = set()
+                    stale_meta_ids.add(row_id)
                 if loaded_non_meta_latest_seq.get(row_id, -1) <= after_seq:
                     if (
                         row_id in loaded_non_meta_struct_digests
@@ -4959,13 +4983,7 @@ class _Run:
                         loaded_non_meta_without_struct.discard(row_id)
                     if row_id in loaded_non_meta_all_struct_digests:
                         loaded_non_meta_all_struct_digests[row_id] = set()
-                    for key in list(loaded_non_meta_prefix_struct_digests):
-                        if key[0] == row_id:
-                            loaded_non_meta_prefix_struct_digests[key] = set()
-                    for key in list(loaded_non_meta_prefix_without_struct):
-                        if key[0] == row_id:
-                            loaded_non_meta_prefix_without_struct.discard(key)
-                            loaded_non_meta_prefix_struct_digests[key] = set()
+                    stale_non_meta_ids.add(row_id)
                 if loaded_unc_latest_seq.get(row_id, -1) <= after_seq:
                     if (
                         row_id in loaded_uncertain_privacy_struct_digests
@@ -4973,14 +4991,26 @@ class _Run:
                     ):
                         loaded_uncertain_privacy_struct_digests[row_id] = set()
                         loaded_uncertain_privacy_without_struct.discard(row_id)
-                    for key in list(loaded_uncertain_privacy_prefix_struct_digests):
-                        if key[0] == row_id:
-                            loaded_uncertain_privacy_prefix_struct_digests[key] = set()
-                    for key in list(loaded_uncertain_privacy_prefix_without_struct):
-                        if key[0] == row_id:
-                            loaded_uncertain_privacy_prefix_without_struct.discard(key)
-                            loaded_uncertain_privacy_prefix_struct_digests[key] = set()
+                    stale_unc_ids.add(row_id)
                 streamed_after_seq[row_id] = after_seq
+            if stale_latest_ids:
+                for key in loaded_prefix_digests:
+                    if key[0] in stale_latest_ids:
+                        loaded_prefix_digests[key] = set()
+            for stale_ids, prefix_map, prefix_without in (
+                (stale_meta_ids, loaded_meta_prefix_struct_digests, loaded_meta_prefix_without_struct),
+                (stale_non_meta_ids, loaded_non_meta_prefix_struct_digests, loaded_non_meta_prefix_without_struct),
+                (stale_unc_ids, loaded_uncertain_privacy_prefix_struct_digests, loaded_uncertain_privacy_prefix_without_struct),
+            ):
+                if not stale_ids:
+                    continue
+                for key in prefix_map:
+                    if key[0] in stale_ids:
+                        prefix_map[key] = set()
+                for key in list(prefix_without):
+                    if key[0] in stale_ids:
+                        prefix_without.discard(key)
+                        prefix_map[key] = set()
             recorded_meta_prefixes: dict[tuple[str, str], frozenset[str]] = {}
             for row_id, by_prefix in getattr(self, "privacy_prefixes", {}).items():
                 for prefix, entry in by_prefix.items():
