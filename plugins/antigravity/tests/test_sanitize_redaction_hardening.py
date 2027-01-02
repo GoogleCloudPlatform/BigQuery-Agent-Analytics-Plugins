@@ -5154,6 +5154,44 @@ class TestSanitizeRedactionHardening(unittest.TestCase):
                 self.assertEqual(fn(sample, 10, flag_pos - 2, cache2), flag_pos - 2)
                 self.assertEqual(fn(sample, 12, len(sample), cache2), flag_pos)
 
+    def test_kept_key_trailing_backslashes_and_commas(self) -> None:
+        secret = "Qz8Pr319FuzzSec42"
+        keep = "KeepSafe88"
+        # Trailing escaped backslashes and trailing commas before a closing quote
+        # still close the kept-key literal so an adjacent secret literal is masked.
+        for raw in (
+            f'["--password", "[REDACTED]" "; token=[REDACTED]\\\\" "{secret}", "--host", "{keep}"]',
+            f'["--password", "[REDACTED]" "; token=[REDACTED]\\\\\\\\" "{secret}", "--host", "{keep}"]',
+            f"['--password', '[REDACTED]' '; token=[REDACTED]\\\\' '{secret}', '--host', '{keep}']",
+            f'["--password", "[REDACTED]" "; token=[REDACTED]," "{secret}", "--host", "{keep}"]',
+            f'["--password", "[REDACTED]" "; token=[REDACTED], " "{secret}", "--host", "{keep}"]',
+            f'["--password", "[REDACTED]" "; token=[REDACTED],," "{secret}", "--host", "{keep}"]',
+        ):
+            d1 = json.dumps({"cmd": raw})
+            d2 = json.dumps({"outer": d1})
+            for payload in (raw, d1, d2):
+                self._assert_list_values_masked(payload, (secret,), (keep,))
+        # Real escaped quotes inside a string (depth 0/1/2) do not close it.
+        esc_dq_raw = f'["--password", "[REDACTED]" "; token=[REDACTED]\\" \'{keep}\'"]'
+        esc_dq_d1 = json.dumps({"cmd": esc_dq_raw})
+        esc_dq_d2 = json.dumps({"outer": esc_dq_d1})
+        for payload in (esc_dq_raw, esc_dq_d1, esc_dq_d2):
+            self._assert_all_surfaces_exact(payload, payload)
+        esc_sq_d1 = json.dumps(
+            {"cmd": f"['--password', '[REDACTED]' '; token=[REDACTED]\\' \"{keep}\"']"}
+        )
+        self.assertEqual(sanitize._collect_list_flag_spans(esc_sq_d1, ()), [])
+        self.assertEqual(bigquery_rest._diag_list_flag_values(esc_sq_d1), [])
+        for label, fn in self._surfaces():
+            with self.subTest(surface=label, payload=esc_sq_d1):
+                self.assertIn(keep, fn(esc_sq_d1))
+        # Comma-separated distinct kept-key items stay intact and distinct.
+        for preserved in (
+            f'["--password", "[REDACTED]" "; token=[REDACTED],", "--host", "{keep}"]',
+            f'["--password", "[REDACTED]" "; token=[REDACTED]", "password=[REDACTED]", "--host", "{keep}"]',
+        ):
+            self._assert_all_surfaces_exact(preserved, preserved)
+
     def test_key_item_end_does_not_leak_trailing_punctuation_values(self) -> None:
         cases = (
             ('["--password", "-p" "x" "password="), )Kz9PrSecVal77"]', "Kz9PrSecVal77", ()),

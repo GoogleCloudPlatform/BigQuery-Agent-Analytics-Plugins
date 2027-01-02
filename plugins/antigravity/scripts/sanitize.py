@@ -23274,7 +23274,8 @@ _KEPT_VALUE_RE = re.compile(
 )
 # What comes after that marker when nothing else of the string was kept.
 _KEPT_KEY_END_RE = re.compile(
-    r"(?:\s|\\+[rnt])*(?:,(?:\s|\\+[rnt])*(?![\w.-]{1,64}[=:])|[)\]}]|--|(\\*['\"])|\Z)"
+    r"(?:\s|\\+[rnt])*(?:(?:,(?:\s|\\+[rnt])*)*(\\*['\"])"
+    r"|,(?:\s|\\+[rnt])*(?![\w.-]{1,64}[=:])|[)\]}]|--|\Z)"
 )
 # An empty string that is all of the value of a key, as no more text touches it.
 _EMPTY_KEY_VALUE_RE = re.compile(
@@ -23418,6 +23419,20 @@ def _before_key_delim(text: str, lo: int, key_at: int) -> int:
   return key_at
 
 
+def _closes_kept_quote(tok: str, opening: str, sq_unit: int = 1) -> bool:
+  """True when quote token ``tok`` closes a string opened by ``opening`` at
+  single-quote backslash unit ``sq_unit``. This is
+  bigquery_rest._diag_closes_kept_quote."""
+  if not opening or not tok or tok[-1] != opening[-1]:
+    return False
+  o_run, bs = len(opening) - 1, len(tok) - 1
+  if opening[-1] == '"':
+    return bs % (2 * (o_run + 1)) == o_run
+  if o_run == 0:
+    return bs % (2 * sq_unit) == 0
+  return bs >= o_run and (bs - o_run) % (4 * o_run) == 0
+
+
 def _is_kept_key(
     text: str,
     pos: int,
@@ -23427,6 +23442,7 @@ def _is_kept_key(
     stop: int,
     state: dict[str, tuple[int, int, bool]],
     opening: str = "",
+    sq_unit: int = 1,
 ) -> bool:
   """Tells whether a secret key comes at ``pos``, or after quotes, spaces, and
   delimiters there, that an earlier pass kept when it cut a string before it (see
@@ -23444,18 +23460,8 @@ def _is_kept_key(
     tok = qm.group()
     if not cur_open:
       cur_open = tok
-    elif tok[-1] == cur_open[-1]:
-      o_run, bs = len(cur_open) - 1, len(tok) - 1
-      if (
-          bs % (2 * (o_run + 1)) == o_run
-          if cur_open[-1] == '"'
-          else (
-              bs % 2 == 0
-              if o_run == 0
-              else bs >= o_run and (bs - o_run) % (4 * o_run) == 0
-          )
-      ):
-        cur_open = ""
+    elif _closes_kept_quote(tok, cur_open, sq_unit):
+      cur_open = ""
   key_end = -1
   # The value of a key may start with another key (`token=token=v`).
   for _ in range(4):
@@ -23471,7 +23477,7 @@ def _is_kept_key(
       key_end_m = _KEPT_KEY_END_RE.match(text, m.end(), stop)
       # Another string after the one that the quote ends is more of the value.
       is_kept = key_end_m is not None and not (
-          key_end_m.group(1) == cur_open
+          _closes_kept_quote(key_end_m.group(1) or "", cur_open, sq_unit)
           and "," not in m.group()
           and _is_list_string_next(text, key_end_m.end(), first, first_run, stop)
       )
@@ -23856,6 +23862,7 @@ def _list_chunk_state(
             stop,
             {},
             glued_empty_opening,
+            1 << around.bit_length(),
         ):
           cut_at = quote_at + 1
         else:
@@ -24153,6 +24160,7 @@ def _collect_list_flag_spans(
               stop,
               kept_key_cache,
               text[next_start : next_quote_at + 1],
+              1 << around.bit_length(),
           ):
             earlier_cut_at = cut_at
         is_stray_quote = False
